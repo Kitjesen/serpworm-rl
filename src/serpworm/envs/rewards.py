@@ -324,6 +324,7 @@ class AutonomousRewardConfig:
     stop_creep_weight: float = 1.10
     stop_act_weight: float = 0.80
     stop_edge_sat_weight: float = 0.45
+    stop_posture_weight: float = 0.45
 
     # 2. Yaw steering & heading tracking
     wz_sigma_ratio: float = 0.42
@@ -395,6 +396,8 @@ def autonomous_phase_reward(
     edge_sat_sq: torch.Tensor | None = None,
     long_mean_yaw_sq: torch.Tensor | None = None,
     free_heading: torch.Tensor | None = None,
+    yaw_angle_sq: torch.Tensor | None = None,
+    stop_tendon_sq: torch.Tensor | None = None,
     policy_dt: float = 0.1,
     clearance_min_m: float = 0.002,
     clearance_soft_m: float = 0.0042,
@@ -446,7 +449,18 @@ def autonomous_phase_reward(
     stop_act_pen = cfg.stop_act_weight * (
         yaw_activity.clamp(0.0, 2.0) + tendon_activity.clamp(0.0, 2.0)
     )
-    stop_score = cfg.stop_lock_weight * stop_vx * stop_wz - cfg.stop_creep_weight * stop_creep - stop_act_pen
+    if (yaw_angle_sq is not None) or (stop_tendon_sq is not None):
+        y_sq = yaw_angle_sq if yaw_angle_sq is not None else zeros
+        t_sq = stop_tendon_sq if stop_tendon_sq is not None else zeros
+        stop_posture_pen = cfg.stop_posture_weight * (y_sq + 0.25 * t_sq).clamp_max(2.0)
+    else:
+        stop_posture_pen = zeros
+    stop_score = (
+        cfg.stop_lock_weight * stop_vx * stop_wz
+        - cfg.stop_creep_weight * stop_creep
+        - stop_act_pen
+        - stop_posture_pen
+    )
     r_vx = torch.where(is_stop, stop_score, move_score)
 
     # 2. Yaw steering & heading tracking (relaxed when blindly navigating curved/right-angle pipes!)

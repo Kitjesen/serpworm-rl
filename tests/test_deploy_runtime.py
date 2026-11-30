@@ -827,3 +827,94 @@ def test_sysid_actuator_net_mini_fit():
     x_sample = torch.randn((4, 6), dtype=torch.float32)
     with torch.inference_mode():
         assert torch.allclose(model(x_sample), traced(x_sample), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 6. FlexWM v9.1 TorchScript Export, Zero-Warning Tracing, Runtime & Latency
+# ---------------------------------------------------------------------------
+
+def test_flexwm_torchscript_export_runtime_parity_and_risk_damping(tmp_path: Path):
+    """Verify FlexWM v9.1 TorchScript export (zero TracerWarning, <1e-5 parity), runtime, risk damping, and 1-thread latency."""
+    import time
+    import warnings
+    from serpworm.rl.train_autonomous import AutonomousTrainConfig, save_v6_checkpoint
+    from serpworm.rl.world_model import ProprioWorldModelActorCritic, WorldModelConfig
+
+    torch.set_num_threads(1)
+    torch.manual_seed(2026)
+    hw = HardwareConfig.v5_realistic(tendon_pairing='independent_10d', terrain='hard')
+    task = AutonomousTaskConfig(include_q_err=True, history_len=16, stage=3)
+    train_cfg = AutonomousTrainConfig(hardware=hw, task=task, arch='flexwm', wm_horizon=10, plan_horizon=2, moe_experts=4)
+    model = ProprioWorldModelActorCritic(
+        frame_size=65,
+        history_len=16,
+        privileged_size=108,
+        est_size=7,
+        action_size=14,
+        config=WorldModelConfig(imagine_horizon=10, plan_horizon=2, num_experts=4),
+    ).eval()
+    model.obs_norm.update(torch.randn(32, 65))
+    # Open wm_gate non-trivially so f_wm path is fully exercised during export parity check!
+    with torch.no_grad():
+        model.wm_gate.fill_(0.35)
+
+    opt = torch.optim.Adam(model.policy_parameters(), lr=3e-4)
+    wm_opt = torch.optim.Adam(model.world_model_parameters(), lr=3e-4)
+    ckpt_path = tmp_path / 'flexwm_v91.pt'
+    save_v6_checkpoint(ckpt_path, model, opt, train_cfg, rollout=10, samples=4096, stage=3, metrics={}, wm_optimizer=wm_opt)
+
+    export_dir = tmp_path / 'flexwm_export'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        report = export_checkpoint_to_torchscript(ckpt_path, export_dir, device='cpu', verify_samples=12, atol=1e-5)
+
+    tracer_warnings = [w for w in caught if issubclass(w.category, torch.jit.TracerWarning)]
+    assert len(tracer_warnings) == 0, f'Unexpected TracerWarnings during FlexWM export: {[str(w.message) for w in tracer_warnings]}'
+    assert report['parity_ok'] is True
+    assert report['model_type'] == 'autonomous_flexwm'
+    assert report['action_max_abs_diff'] < 1e-5
+    assert report['est_max_abs_diff'] < 1e-5
+    assert report['risk_max_abs_diff'] < 1e-5
+
+    # Runtime parity between .pt and exported .ts + deploy_meta.json
+    rt_pt = SerpWormPolicyRuntime(ckpt_path, device='cpu', num_threads=1)
+    rt_ts = SerpWormPolicyRuntime(export_dir / 'policy_actor.ts', meta_path=export_dir / 'deploy_meta.json', device='cpu', num_threads=1)
+    bridge = MockHardwareBridge(MockHardwareConfig(seed=9))
+    with bridge:
+        s0 = bridge.read_sensors()
+        rt_pt.reset(s0, cmd=(0.11, 0.05, 0.0))
+        rt_ts.reset(s0, cmd=(0.11, 0.05, 0.0))
+        for _ in range(3):
+            res_pt = rt_pt.begin_policy_step(cmd=(0.11, 0.05, 0.0))
+            res_ts = rt_ts.begin_policy_step(cmd=(0.11, 0.05, 0.0))
+            assert res_pt.est_pred is not None and res_ts.est_pred is not None
+            assert res_pt.risk_pred is not None and res_ts.risk_pred is not None
+            assert np.allclose(res_pt.raw_action, res_ts.raw_action, atol=1e-5)
+            assert np.allclose(res_pt.est_pred.raw, res_ts.est_pred.raw, atol=1e-5)
+            assert np.allclose(res_pt.risk_pred.raw, res_ts.risk_pred.raw, atol=1e-5)
+
+    # Verify optional O(1) risk-gated damping in SafetyGuard
+    sg_off = SafetyGuard(SafetyConfig(risk_damping_enabled=False))
+    sg_on = SafetyGuard(SafetyConfig(risk_damping_enabled=True, risk_damping_threshold=0.60, risk_damping_min_scale=0.40))
+    from serpworm.deploy.policy_runtime import FlexWMRiskPrediction
+    low_r = FlexWMRiskPrediction.from_raw([0.2, 0.1, 0.3])
+    high_r = FlexWMRiskPrediction.from_raw([0.9, 0.1, 0.3])
+    assert sg_off.compute_risk_scale(high_r) == pytest.approx(1.0)
+    assert sg_on.compute_risk_scale(low_r) == pytest.approx(1.0)
+    assert sg_on.compute_risk_scale(high_r) == pytest.approx(1.0 - ((0.9 - 0.6) / 0.4) * 0.6)
+
+    # 1-thread CPU TorchScript latency check (optimize_for_inference on reloaded .ts)
+    reloaded = torch.jit.optimize_for_inference(torch.jit.load(str(export_dir / 'policy_actor.ts'), map_location='cpu').eval())
+    x_bench = torch.randn(1, 16, 65)
+    with torch.inference_mode():
+        for _ in range(25):
+            reloaded(x_bench)
+        lat_ms = []
+        for _ in range(150):
+            t0 = time.perf_counter()
+            reloaded(x_bench)
+            lat_ms.append((time.perf_counter() - t0) * 1000.0)
+    lat_ms.sort()
+    p10, p50 = lat_ms[15], lat_ms[75]
+    print(f'\n[FlexWM v9.1 TS 1-thread CPU K_plan=2] min={lat_ms[0]:.3f}ms p10={p10:.3f}ms p50={p50:.3f}ms')
+    assert p10 < 5.0  # generous CI guard on shared hosts; expected ~1.0-1.5 ms dedicated 1-thread CPU

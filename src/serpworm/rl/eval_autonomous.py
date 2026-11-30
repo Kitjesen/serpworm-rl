@@ -23,7 +23,7 @@ from serpworm.physics.pipe_geometry import (
     make_z_duct,
     pipe_arc_progress_np,
 )
-from serpworm.rl.models import ProprioceptiveEstimatorActorCritic
+from serpworm.rl.world_model import build_autonomous_model_from_ckpt
 
 __all__ = ['EVAL_V6_TRACKS', 'EVAL_V7_CURVED_TRACKS', 'EVAL_V8_DIVERSE_TRACKS', 'evaluate_autonomous_v6', 'main']
 
@@ -103,15 +103,7 @@ def evaluate_autonomous_v6(
         device=device, plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
         noise=False, forced_regime=0,
     )
-    model = ProprioceptiveEstimatorActorCritic(
-        frame_size=ckpt['frame_size'],
-        history_len=ckpt['history_len'],
-        privileged_size=ckpt['privileged_size'],
-        est_size=ckpt['est_size'],
-        action_size=ckpt['action_size'],
-    ).to(device)
-    model.load_state_dict(ckpt['model'])
-    model.eval()
+    model = build_autonomous_model_from_ckpt(ckpt, device=device)
 
     # Configure deterministic test tracks explicitly
     env.c.wall_cfg.zero_()
@@ -208,6 +200,9 @@ def evaluate_autonomous_v6(
         env._apply_terrain_ids(m_carp, torch.full((n,), 1, device=device, dtype=torch.long))
         env.cmd[8] = torch.tensor([0.100, 0.0, 0.0], device=device, dtype=env.dtype)
 
+    if task.vx_max_mm_s < 175.0:
+        env.cmd[:, 0].mul_(min(1.0, float(task.vx_max_mm_s) / 175.0))
+
     _, _, _, _, pkt = env._read_sensors(torch.ones(n, device=device, dtype=torch.bool))
     env.history.copy_(env._build_frame(pkt)[:, None, :])
     obs = env.history.clone()
@@ -226,6 +221,8 @@ def evaluate_autonomous_v6(
     est_pred_buf = torch.empty((steps, n, 7), device=device, dtype=torch.float32)
     est_tgt_buf = torch.empty((steps, n, 7), device=device, dtype=torch.float32)
     clr_buf = torch.empty((steps, n), device=device, dtype=torch.float64)
+    rlock_buf = torch.empty((steps, n), device=device, dtype=torch.float64)
+    has_rlock = False
     failed_buf = torch.zeros(n, device=device, dtype=torch.bool)
     x_rec = torch.empty((steps, n, env.c.D, 7), device=device, dtype=torch.float32) if save_traj else None
     p0_gpu = env.c.x[:, :10, :3].clone()
@@ -250,6 +247,9 @@ def evaluate_autonomous_v6(
             in_pipe_buf[k].copy_(info['in_pipe'])
             post_pipe_buf[k].copy_(info['post_pipe'])
             clr_buf[k].copy_(info['clearance'] * 1000.0)
+            if 'ratchet_lock_pct' in info:
+                rlock_buf[k].copy_(info['ratchet_lock_pct'] * 100.0)
+                has_rlock = True
 
     p0 = p0_gpu.cpu().numpy()
     p1 = env.c.x[:, :10, :3].cpu().numpy()
@@ -266,6 +266,7 @@ def evaluate_autonomous_v6(
     ep_h = est_pred_buf.cpu().numpy()
     et_h = est_tgt_buf.cpu().numpy()
     cl_h = clr_buf.cpu().numpy()
+    rl_h = rlock_buf.cpu().numpy() if has_rlock else None
     fl = failed_buf.cpu().numpy()
 
     vx_scale_mm = max(50.0, task.vx_max_mm_s)
@@ -287,6 +288,7 @@ def evaluate_autonomous_v6(
             'mean_yaw_rms_deg': round(float(yw_h[steps // 4:, i].mean()), 1),
             'mean_ten_act': round(float(te_h[steps // 4:, i].mean()), 2),
             'mean_slip_mm_s': round(float(sl_h[steps // 4:, i].mean()), 1),
+            'mean_ratchet_lock_pct': round(float(rl_h[steps // 4:, i].mean()), 1) if rl_h is not None else None,
             'min_clr_mm': round(float(cl_h[:, i].min()), 2),
             'min_strip_z_mm': round(float(sz_h[:, i].min()), 1),
             'est_vx_mae_mm_s': round(float(np.abs(ep_h[:, i, 0] - et_h[:, i, 0]).mean() * vx_scale_mm), 2),
@@ -304,6 +306,7 @@ def evaluate_autonomous_v6(
             row['in_pipe_wall_n'] = round(float(wl_h[inp, i].mean()), 2) if inp.any() else None
             row['in_pipe_strip_wall_n'] = round(float(sw_h[inp, i].mean()), 2) if inp.any() else None
             row['in_pipe_slip_mm_s'] = round(float(sl_h[inp, i].mean()), 1) if inp.any() else None
+            row['in_pipe_ratchet_lock_pct'] = round(float(rl_h[inp, i].mean()), 1) if (rl_h is not None and inp.any()) else None
             row['post_pipe_vx_mm_s'] = round(float(vx_h[pst, i].mean()), 1) if pst.any() else None
             row['post_pipe_yaw_deg'] = round(float(yw_h[pst, i].mean()), 1) if pst.any() else None
             row['exited_pipe'] = bool(pst.any())

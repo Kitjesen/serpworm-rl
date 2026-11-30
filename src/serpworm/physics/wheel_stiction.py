@@ -111,9 +111,11 @@ def arpc_tangential_contact(
     rut_lat_k=0.0,
     static_mu_ratio=1.0,
     wheel_mass=0.009,
+    clutch_drag_nm=0.0,
 ):
     """Anisotropic Ratchet-Patch Contact (ARPC) tangential force, backlash spin, Stribeck stiction,
-    pivoting torque, and implicit tangents. Supports both scalar and per-env tensor parameters.
+    pivoting torque, constant one-way clutch drag, and implicit tangents. Supports both scalar and
+    per-env tensor parameters.
 
     Returns:
         (force_2d, omega, new_memory, new_play, reaction, slip, tau_z, ct_fwd_tan, ct_lat_tan, c_piv_tan)
@@ -130,9 +132,10 @@ def arpc_tangential_contact(
     zeros = torch.zeros_like(normal)
     bl_t = torch.as_tensor(backlash_rad, device=play.device, dtype=play.dtype)
     has_bl = bl_t > 0.0
+    t0_t = torch.as_tensor(clutch_drag_nm, device=normal.device, dtype=normal.dtype).clamp_min(0.0)
 
     base = -stiffness * memory - gain * tangent_v
-    limit = rolling * normal * radius
+    limit = rolling * normal * radius + t0_t
     omega_min = torch.where(has_bl, -play / dt, zeros)
 
     n_drive = inv_dt_inertia * spin - radius * base[..., 0]
@@ -193,7 +196,8 @@ def arpc_tangential_contact(
     c_piv_tan = (piv_cap / 0.15) * (1.0 - th_wz * th_wz).clamp_min(0.0)
 
     # Positive tangential damping tangents for implicit Contact-Schur stabilization
-    free_rolling = (n_drive.abs() > limit) & (omega_unc > omega_min)
+    # Evaluated post-clip so lightly-loaded stalled/skidding wheels (mu*N*r < T_0 -> omega=0) use accurate tangent.
+    free_rolling = (n_drive_sat.abs() > limit) & (omega > omega_min)
     g_roll = gain * (denom_sat / denom_coup)
     g_fwd = torch.where(free_rolling, torch.full_like(normal, g_roll), torch.full_like(normal, gain))
     ct_fwd_tan = g_fwd * scale

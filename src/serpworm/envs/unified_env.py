@@ -216,6 +216,8 @@ class UnifiedSerpWormEnv:
         self.gravity_rot = torch.eye(3, device=self.device, dtype=self.dtype)[None].repeat(self.n, 1, 1)
         self.servo_gain_env = torch.full((self.n, 1), self.servo_gain, device=self.device, dtype=self.dtype)
         self.yaw_gain_env = torch.full((self.n, 1), self.yaw_gain, device=self.device, dtype=self.dtype)
+        self.servo_slew_env = torch.full((self.n, 1), self.servo_slew, device=self.device, dtype=self.dtype)
+        self.yaw_slew_env = torch.full((self.n, 1), self.yaw_slew, device=self.device, dtype=self.dtype)
         self._push_interval_steps = (
             max(1, round(float(getattr(self.dr, 'push_interval_s', 0.0)) / self.policy_dt))
             if float(getattr(self.dr, 'push_interval_s', 0.0)) > 0.0 else 0
@@ -313,6 +315,7 @@ class UnifiedSerpWormEnv:
                 self.hw.tendon_slack_m,
                 self.hw.yaw_static_friction_nm,
                 self.hw.servo_deadband_rad,
+                self.hw.wheel_clutch_drag_nm,
             ],
             device=self.device, dtype=self.dtype,
         )[None]
@@ -332,6 +335,8 @@ class UnifiedSerpWormEnv:
             self.c.servo_speed_limit.copy_(torch.where(mask, self.hw.servo_speed_limit_rad_s, self.c.servo_speed_limit))
             self.servo_gain_env.copy_(torch.where(mask[:, None], self.servo_gain, self.servo_gain_env))
             self.yaw_gain_env.copy_(torch.where(mask[:, None], self.yaw_gain, self.yaw_gain_env))
+            self.servo_slew_env.copy_(torch.where(mask[:, None], self.servo_slew, self.servo_slew_env))
+            self.yaw_slew_env.copy_(torch.where(mask[:, None], self.yaw_slew, self.yaw_slew_env))
             self.joint_bias.copy_(torch.where(mask[:, None], 0.0, self.joint_bias))
             self.gyro_bias.copy_(torch.where(mask[:, None], 0.0, self.gyro_bias))
             self.gravity_rot.copy_(torch.where(mask[:, None, None], eye3, self.gravity_rot))
@@ -413,7 +418,12 @@ class UnifiedSerpWormEnv:
         yaw_sf = _sample(*_interp(*getattr(self.dr, 'yaw_static_friction_range', (0.0, 0.18)), self.hw.yaw_static_friction_nm)).clamp_min(0.0)
         db_lo, db_hi = getattr(self.dr, 'servo_deadband_deg_range', (0.0, 1.8))
         sv_db = _sample(*_interp(math.radians(db_lo), math.radians(db_hi), self.hw.servo_deadband_rad)).clamp_min(0.0)
-        dyn_new = torch.stack((backlash, static_mu_r, patch_r, cap_mt, slack_new, yaw_sf, sv_db), dim=-1)
+        if self.hw.wheel_clutch_drag_nm > 0.0 and self.hw.contact_model != 'kelvin':
+            cd_lo, cd_hi = getattr(self.dr, 'clutch_drag_nm_range', (0.0006, 0.0040))
+            clutch_drag = _sample(*_interp(cd_lo, cd_hi, self.hw.wheel_clutch_drag_nm)).clamp_min(0.0)
+        else:
+            clutch_drag = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        dyn_new = torch.stack((backlash, static_mu_r, patch_r, cap_mt, slack_new, yaw_sf, sv_db, clutch_drag), dim=-1)
 
         kps = _sample(*_interp(*self.dr.yaw_kp_scale_range, 1.0))
         kds = _sample(*_interp(*getattr(self.dr, 'yaw_kd_scale_range', (0.70, 1.30)), 1.0))
@@ -422,6 +432,7 @@ class UnifiedSerpWormEnv:
         tau_s = _sample(*_interp(*getattr(self.dr, 'filter_tau_scale_range', (0.70, 1.45)), 1.0)).clamp_min(0.25)
         sg_new = (1.0 - torch.exp(-self.sensor_dt / (max(self.hw.servo_filter_tau_s, 1e-4) * tau_s)))[:, None]
         yg_new = (1.0 - torch.exp(-self.sensor_dt / (max(self.hw.yaw_filter_tau_s, 1e-4) * tau_s)))[:, None]
+        ss_col = ss[:, None]
 
         self.c.wheel_mu.copy_(torch.where(mask[:, None, None], mu[:, None, None], self.c.wheel_mu))
         self.c.env_terrain.copy_(torch.where(mask[:, None], terr_new, self.c.env_terrain))
@@ -439,6 +450,8 @@ class UnifiedSerpWormEnv:
         self.c.servo_speed_limit.copy_(torch.where(mask, self.hw.servo_speed_limit_rad_s * ss, self.c.servo_speed_limit))
         self.servo_gain_env.copy_(torch.where(mask[:, None], sg_new, self.servo_gain_env))
         self.yaw_gain_env.copy_(torch.where(mask[:, None], yg_new, self.yaw_gain_env))
+        self.servo_slew_env.copy_(torch.where(mask[:, None], self.servo_slew * ss_col, self.servo_slew_env))
+        self.yaw_slew_env.copy_(torch.where(mask[:, None], self.yaw_slew * ss_col, self.yaw_slew_env))
 
         # --- Axis 4: Sensors & IMU Mounting Bias DR ---
         jb_rad = scale * math.radians(float(getattr(self.dr, 'joint_bias_deg', 0.0)))
@@ -680,8 +693,8 @@ class UnifiedSerpWormEnv:
                 y_cmd = torch.where(d_mask, self.yaw_targets, yaw_des)
             else:
                 s_cmd, y_cmd = servo_des, yaw_des
-            self.servo_targets.add_((self.servo_gain_env * (s_cmd - self.servo_targets)).clamp(-self.servo_slew, self.servo_slew))
-            self.yaw_targets.add_((self.yaw_gain_env * (y_cmd - self.yaw_targets)).clamp(-self.yaw_slew, self.yaw_slew))
+            self.servo_targets.add_((self.servo_gain_env * (s_cmd - self.servo_targets)).clamp(-self.servo_slew_env, self.servo_slew_env))
+            self.yaw_targets.add_((self.yaw_gain_env * (y_cmd - self.yaw_targets)).clamp(-self.yaw_slew_env, self.yaw_slew_env))
             c.target.copy_(self.servo_targets)
             c.yaw.copy_(self.yaw_targets)
             c.advance_steps(self.substeps_per_sensor)

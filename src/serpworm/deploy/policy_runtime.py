@@ -7,6 +7,7 @@ exact bit-compatible sensor preprocessing, live EstNet telemetry, and hardware s
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, field, fields as dc_fields
 from enum import IntFlag
 import json
@@ -22,6 +23,7 @@ from torch import nn
 from serpworm.config import HardwareConfig
 from serpworm.deploy.hardware_io import HardwareBridge, SensorReading, TelemetryRecorder
 from serpworm.rl.models import ProprioceptiveEstimatorActorCritic, TemporalActorCritic
+from serpworm.rl.world_model import ProprioWorldModelActorCritic, build_autonomous_model_from_ckpt
 
 __all__ = [
     'SafetyFault',
@@ -30,11 +32,13 @@ __all__ = [
     'SafetyGuard',
     'LatencyTracker',
     'EstNetPrediction',
+    'FlexWMRiskPrediction',
     'DeployMetadata',
     'PolicyStepResult',
     'ServoTickResult',
     'DeployableTemporalActor',
     'DeployableEstimatorActor',
+    'DeployableFlexWMActor',
     'SerpWormPolicyRuntime',
     'export_checkpoint_to_torchscript',
     'load_checkpoint_model_and_meta',
@@ -68,6 +72,9 @@ class SafetyConfig:
     neutral_ramp_rate_rad_s: float = 1.5
     estop_on_joint_limit: bool = True
     estop_on_tilt: bool = True
+    risk_damping_enabled: bool = False
+    risk_damping_threshold: float = 0.65
+    risk_damping_min_scale: float = 0.45
 
     @classmethod
     def from_hardware(cls, hw: HardwareConfig, **overrides: Any) -> SafetyConfig:
@@ -271,6 +278,18 @@ class SafetyGuard:
         )
         return s_out, y_out, status
 
+    def compute_risk_scale(self, risk_pred: FlexWMRiskPrediction | None) -> float:
+        """O(1) deterministic risk-gated action-damping multiplier in ``[min_scale, 1.0]``."""
+        if (not self.cfg.risk_damping_enabled) or risk_pred is None:
+            return 1.0
+        peak = max(float(risk_pred.wall_force_norm), float(risk_pred.clearance_risk))
+        thresh = float(self.cfg.risk_damping_threshold)
+        if peak <= thresh:
+            return 1.0
+        frac = min(1.0, (peak - thresh) / max(1.0 - thresh, 1e-6))
+        min_s = min(1.0, max(0.05, float(self.cfg.risk_damping_min_scale)))
+        return 1.0 - frac * (1.0 - min_s)
+
 
 class LatencyTracker:
     """Lightweight rolling-window per-tick execution latency telemetry (ms)."""
@@ -396,17 +415,64 @@ class EstNetPrediction:
         }
 
 
+@dataclass(frozen=True)
+class FlexWMRiskPrediction:
+    """Anticipatory 3D safety-risk summary predicted over ``K_plan`` steps by FlexWM."""
+
+    wall_force_norm: float
+    slip_norm: float
+    clearance_risk: float
+    raw: tuple[float, float, float]
+
+    @classmethod
+    def from_raw(cls, raw_vec: Sequence[float] | np.ndarray) -> FlexWMRiskPrediction:
+        arr = np.asarray(raw_vec, dtype=np.float64).reshape(-1)
+        if arr.size < 3:
+            raise ValueError(f'Expected 3D FlexWM risk prediction, got shape {arr.shape}')
+        r0, r1, r2 = float(arr[0]), float(arr[1]), float(arr[2])
+        return cls(
+            wall_force_norm=r0,
+            slip_norm=r1,
+            clearance_risk=r2,
+            raw=(r0, r1, r2),
+        )
+
+    @property
+    def wall_force_n(self) -> float:
+        return self.wall_force_norm * 4.0
+
+    @property
+    def slip_mm_s(self) -> float:
+        return self.slip_norm * 80.0
+
+    @property
+    def max_risk(self) -> float:
+        return max(self.wall_force_norm, self.slip_norm, self.clearance_risk)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'wall_force_norm': self.wall_force_norm,
+            'wall_force_n': self.wall_force_n,
+            'slip_norm': self.slip_norm,
+            'slip_mm_s': self.slip_mm_s,
+            'clearance_risk': self.clearance_risk,
+            'max_risk': self.max_risk,
+            'raw': list(self.raw),
+        }
+
+
 @dataclass
 class DeployMetadata:
     """Self-contained deployment contract serialized alongside exported TorchScript ``.ts``."""
 
     schema: str = 'serpworm_deploy_v1'
-    model_type: Literal['autonomous_est', 'unified_temporal'] = 'autonomous_est'
+    model_type: Literal['autonomous_est', 'autonomous_flexwm', 'unified_temporal'] = 'autonomous_est'
     source_schema: str = 'serpworm_autonomous_v6'
     frame_size: int = 65
     history_len: int = 16
     action_size: int = 14
     est_size: int = 7
+    risk_size: int = 0
     include_q_err: bool = True
     tendon_pairing: Literal['paired_5d', 'independent_10d'] = 'independent_10d'
     action_mode: Literal['delta', 'absolute'] = 'delta'
@@ -422,6 +488,7 @@ class DeployMetadata:
     hardware: dict[str, Any] = field(
         default_factory=lambda: HardwareConfig.v5_realistic(tendon_pairing='independent_10d').to_dict()
     )
+    wm_config: dict[str, Any] | None = None
     torchscript_file: str = 'policy_actor.ts'
     rollout: int = -1
     stage: int = 3
@@ -468,6 +535,7 @@ class PolicyStepResult:
     yaw_des_rad: np.ndarray
     est_pred: EstNetPrediction | None
     latency_ms: float
+    risk_pred: FlexWMRiskPrediction | None = None
 
 
 @dataclass
@@ -505,7 +573,7 @@ class DeployableTemporalActor(nn.Module):
 
 
 class DeployableEstimatorActor(nn.Module):
-    """Critic-free deployable wrapper for ``ProprioceptiveEstimatorActorCritic`` (v6/v7)."""
+    """Critic-free deployable wrapper for ``ProprioceptiveEstimatorActorCritic`` (v6/v7/v8)."""
 
     def __init__(self, model: ProprioceptiveEstimatorActorCritic):
         super().__init__()
@@ -544,16 +612,156 @@ class DeployableEstimatorActor(nn.Module):
         return action, est_pred
 
 
+class DeployableFlexWMActor(nn.Module):
+    """Critic-free, TorchScript-traceable deploy wrapper for ``ProprioWorldModelActorCritic`` (v9.0/v9.1).
+
+    Freezes Welford ``obs_norm`` stats into FP32 buffers, pins causal TCN padding statically for
+    zero ``TracerWarning``, batches step-0 + ``K_plan`` physics/risk decoding into one GEMM, and
+    returns pure tensors ``(action, est_pred, future_risk_max)``.
+    """
+
+    def __init__(self, model: ProprioWorldModelActorCritic):
+        super().__init__()
+        self.obs_clip = float(model.obs_norm.clip)
+        self.history_len = int(model.history_len)
+        self.frame_size = int(model.frame_size)
+        self.est_size = int(model.est_size)
+        self.risk_size = int(model.risk_size)
+        self.action_size = int(model.action_size)
+        self.cmd_dim = int(model.cmd_dim)
+        self.plan_horizon = int(model.cfg.plan_horizon)
+        self.raw_skip_frames = int(model.raw_skip_frames)
+        self.use_wm_gate = bool(model.use_wm_gate and model.wm_gate is not None and model.f_wm_norm is not None)
+        self.prev_act_end = self.frame_size - self.cmd_dim
+        self.prev_act_start = self.prev_act_end - self.action_size
+        self.has_prev_act = self.frame_size >= (self.action_size + self.cmd_dim)
+
+        mean_f32 = model.obs_norm.mean.detach().to(dtype=torch.float32)
+        inv_std_f32 = model.obs_norm.var.detach().clamp_min(1e-8).rsqrt().to(dtype=torch.float32)
+        self.register_buffer('obs_mean', mean_f32)
+        self.register_buffer('obs_inv_std', inv_std_f32)
+
+        # Deep-copy context_tcn and freeze static left-padding for fixed history_len -> zero TracerWarning
+        self.context_tcn = copy.deepcopy(model.context_tcn)
+        l1 = self.history_len
+        l2 = math.ceil(l1 / 2)
+        for branch in (self.context_tcn.fast_branch, self.context_tcn.slow_branch):
+            branch[0].set_fixed_input_len(l1)
+            branch[2].set_fixed_input_len(l2)
+
+        self.encoder_trunk = model.encoder_trunk
+        self.init_h_head = model.init_h_head
+        self.latent_head = model.latent_head
+        self.dyn_in_proj = model.dyn_in_proj
+        self.dyn_gru = model.dyn_gru
+        self.dyn_delta = model.dyn_delta
+        self.dyn_z_norm = model.dyn_z_norm
+        self.est_head = model.est_head
+        self.risk_head = model.risk_head
+        self.latent_action_head = model.latent_action_head
+        self.raw_skip_proj = model.raw_skip_proj
+        self.f_wm_norm = model.f_wm_norm
+        self.wm_gate = model.wm_gate
+        self.actor_moe = model.actor_moe
+
+    def _activate_est(self, raw: torch.Tensor) -> torch.Tensor:
+        if self.est_size == 7:
+            vel = raw[..., :3]
+            w_conf = torch.sigmoid(raw[..., 3:4])
+            w_side = torch.tanh(raw[..., 4:5])
+            drag_slip = torch.sigmoid(raw[..., 5:7])
+            return torch.cat((vel, w_conf, w_side, drag_slip), dim=-1)
+        return raw
+
+    def forward(self, obs_seq: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        seq_n = ((obs_seq - self.obs_mean) * self.obs_inv_std).clamp(-self.obs_clip, self.obs_clip)
+        tcn_feat = self.context_tcn(seq_n.transpose(1, 2))
+        ctx_enc = torch.cat((tcn_feat.flatten(1), seq_n[:, -1, :]), dim=-1)
+        trunk = self.encoder_trunk(ctx_enc)
+        h0 = torch.tanh(self.init_h_head(trunk))
+        z0 = self.latent_head(trunk)
+        hz0 = torch.cat((h0, z0), dim=-1)
+
+        if self.plan_horizon > 0:
+            if self.cmd_dim > 0:
+                cmd = obs_seq[:, -1, -self.cmd_dim :]
+            else:
+                cmd = obs_seq[:, -1, :0]
+            if self.has_prev_act:
+                pa_cur = obs_seq[:, -1, self.prev_act_start : self.prev_act_end]
+            else:
+                pa_cur = torch.zeros((obs_seq.shape[0], self.action_size), device=obs_seq.device, dtype=obs_seq.dtype)
+
+            h_cur, z_cur = h0, z0
+            hz_list: list[torch.Tensor] = [hz0]
+            z_list: list[torch.Tensor] = []
+            for _ in range(self.plan_horizon):
+                if self.cmd_dim > 0:
+                    la_in = torch.cat((h_cur, z_cur, cmd, pa_cur), dim=-1)
+                else:
+                    la_in = torch.cat((h_cur, z_cur, pa_cur), dim=-1)
+                a_k = torch.tanh(self.latent_action_head(la_in))
+                pa_cur = a_k
+                inp = self.dyn_in_proj(torch.cat((z_cur, a_k), dim=-1))
+                h_cur = self.dyn_gru(inp, h_cur)
+                dz = self.dyn_delta(torch.cat((h_cur, z_cur, a_k), dim=-1))
+                z_cur = self.dyn_z_norm(z_cur + dz)
+                hz_list.append(torch.cat((h_cur, z_cur), dim=-1))
+                z_list.append(z_cur)
+
+            hz_all = torch.cat(hz_list, dim=0)  # [(1 + K_plan) * B, D_h + D_z]
+            est_all = self._activate_est(self.est_head(hz_all)).view(1 + self.plan_horizon, -1, self.est_size)
+            risk_all = torch.sigmoid(self.risk_head(hz_all)).view(1 + self.plan_horizon, -1, self.risk_size)
+            est0 = est_all[0]
+            fut_z_mean = torch.stack(z_list, dim=0).mean(dim=0)
+            fut_risk_max = risk_all[1:].amax(dim=0)
+            fut_est_end = est_all[-1]
+            f_wm = torch.cat((fut_z_mean, fut_risk_max, fut_est_end), dim=-1)
+        else:
+            est0 = self._activate_est(self.est_head(hz0))
+            fut_risk_max = torch.sigmoid(self.risk_head(hz0))
+            f_wm = torch.cat((z0, fut_risk_max, est0), dim=-1)
+
+        if self.use_wm_gate and self.wm_gate is not None and self.f_wm_norm is not None:
+            f_wm_eff = torch.tanh(self.wm_gate) * self.f_wm_norm(f_wm)
+        else:
+            f_wm_eff = f_wm
+
+        if self.raw_skip_proj is not None and self.raw_skip_frames > 0:
+            if self.history_len >= self.raw_skip_frames:
+                win = seq_n[:, -self.raw_skip_frames :, :]
+            else:
+                pad_n = self.raw_skip_frames - self.history_len
+                win = torch.cat((seq_n[:, :1, :].expand(-1, pad_n, -1), seq_n), dim=1)
+            raw_skip = self.raw_skip_proj(win.reshape(-1, self.raw_skip_frames * self.frame_size))
+            actor_in = torch.cat((raw_skip, ctx_enc, h0, z0, est0, f_wm_eff), dim=-1)
+        else:
+            actor_in = torch.cat((ctx_enc, h0, z0, est0, f_wm_eff), dim=-1)
+
+        mean, _ = self.actor_moe(actor_in)
+        action = mean.float().tanh()
+        return action, est0, fut_risk_max
+
+
 def load_checkpoint_model_and_meta(
     ckpt_path: str | Path,
     device: str | torch.device = 'cpu',
-) -> tuple[TemporalActorCritic | ProprioceptiveEstimatorActorCritic, DeployMetadata]:
-    """Load any v3/v5/v6/v7 ``.pt`` checkpoint and construct its ``DeployMetadata``."""
+) -> tuple[TemporalActorCritic | ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic, DeployMetadata]:
+    """Load any v3/v5/v6/v7/v8/v9 ``.pt`` checkpoint and construct its ``DeployMetadata``."""
     path = Path(ckpt_path)
     ckpt = torch.load(path, map_location=device, weights_only=False)
     state_dict = ckpt['model']
     source_schema = str(ckpt.get('schema', ''))
-    is_autonomous = ('est_size' in ckpt) or ('est_tcn.0.weight' in state_dict) or ('autonomous' in source_schema)
+    arch = str(ckpt.get('arch', '')).lower()
+    is_flexwm = (
+        (arch == 'flexwm')
+        or (ckpt.get('wm_config') is not None)
+        or ('flexwm' in source_schema.lower())
+        or ('actor_moe.router.weight' in state_dict)
+    )
+    is_autonomous = (not is_flexwm) and (
+        ('est_size' in ckpt) or ('est_tcn.0.weight' in state_dict) or ('autonomous' in source_schema)
+    )
 
     hw_dict = dict(ckpt['hardware'])
     task_dict = dict(ckpt['task'])
@@ -562,11 +770,44 @@ def load_checkpoint_model_and_meta(
     privileged_size = int(ckpt['privileged_size'])
     action_size = int(ckpt['action_size'])
 
-    if is_autonomous:
+    if is_flexwm:
+        model: TemporalActorCritic | ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic = (
+            build_autonomous_model_from_ckpt(ckpt, device=device)
+        )
+        assert isinstance(model, ProprioWorldModelActorCritic)
+        est_size = int(model.est_size)
+        include_q_err = bool(ckpt.get('include_q_err', task_dict.get('include_q_err', frame_size >= 65)))
+        meta = DeployMetadata(
+            model_type='autonomous_flexwm',
+            source_schema=source_schema or 'serpworm_autonomous_v9_flexwm',
+            frame_size=frame_size,
+            history_len=history_len,
+            action_size=action_size,
+            est_size=est_size,
+            risk_size=int(model.risk_size),
+            include_q_err=include_q_err,
+            tendon_pairing='independent_10d',
+            action_mode=str(task_dict.get('action_mode', 'delta')),  # type: ignore[arg-type]
+            delta_step_scale=float(task_dict.get('delta_step_scale', 0.50)),
+            mean_bound=float(model.mean_bound),
+            policy_dt_s=float(task_dict.get('policy_dt_s', 0.10)),
+            sensor_dt_s=float(task_dict.get('sensor_dt_s', 0.02)),
+            vx_max_mm_s=float(task_dict.get('vx_max_mm_s', 175.0)),
+            wz_max_rad_s=float(task_dict.get('wz_max_rad_s', 0.26)),
+            vx_scale_floor=0.05,
+            dq_ema_alpha=0.35,
+            frame_flip=(-1.0, -1.0, 1.0),
+            hardware=hw_dict,
+            wm_config=asdict(model.cfg),
+            rollout=int(ckpt.get('rollout', -1)),
+            stage=int(ckpt.get('stage', 3)),
+            source_checkpoint=str(path),
+        )
+    elif is_autonomous:
         est_size = int(ckpt.get('est_size', 7))
         mean_bound = float(ckpt.get('mean_bound', 4.0))
         include_q_err = bool(ckpt.get('include_q_err', task_dict.get('include_q_err', frame_size >= 65)))
-        model: TemporalActorCritic | ProprioceptiveEstimatorActorCritic = ProprioceptiveEstimatorActorCritic(
+        model = ProprioceptiveEstimatorActorCritic(
             frame_size=frame_size,
             history_len=history_len,
             privileged_size=privileged_size,
@@ -583,6 +824,7 @@ def load_checkpoint_model_and_meta(
             history_len=history_len,
             action_size=action_size,
             est_size=est_size,
+            risk_size=0,
             include_q_err=include_q_err,
             tendon_pairing='independent_10d',
             action_mode=str(task_dict.get('action_mode', 'delta')),  # type: ignore[arg-type]
@@ -617,6 +859,7 @@ def load_checkpoint_model_and_meta(
             history_len=history_len,
             action_size=action_size,
             est_size=0,
+            risk_size=0,
             include_q_err=False,
             tendon_pairing=pairing,  # type: ignore[arg-type]
             action_mode=str(task_dict.get('action_mode', 'delta')),  # type: ignore[arg-type]
@@ -653,8 +896,10 @@ def export_checkpoint_to_torchscript(
     model, meta = load_checkpoint_model_and_meta(ckpt_path, device=device)
     model.eval()
 
-    if isinstance(model, ProprioceptiveEstimatorActorCritic):
-        deploy_mod: nn.Module = DeployableEstimatorActor(model).to(device).eval()
+    if isinstance(model, ProprioWorldModelActorCritic):
+        deploy_mod: nn.Module = DeployableFlexWMActor(model).to(device).eval()
+    elif isinstance(model, ProprioceptiveEstimatorActorCritic):
+        deploy_mod = DeployableEstimatorActor(model).to(device).eval()
     else:
         deploy_mod = DeployableTemporalActor(model).to(device).eval()
 
@@ -676,10 +921,18 @@ def export_checkpoint_to_torchscript(
 
     action_max_diff = 0.0
     est_max_diff = 0.0
+    risk_max_diff = 0.0
     with torch.inference_mode():
         for i in range(test_obs.shape[0]):
             x = test_obs[i:i + 1]
-            if isinstance(model, ProprioceptiveEstimatorActorCritic):
+            if isinstance(model, ProprioWorldModelActorCritic):
+                ref_act, ref_ws, _ = model.action_with_world_model(x)
+                ref_risk = ref_ws.future_risk.amax(dim=1) if model.cfg.plan_horizon > 0 else ref_ws.risk_pred
+                ts_act, ts_est, ts_risk = reloaded(x)
+                action_max_diff = max(action_max_diff, float((ref_act - ts_act).abs().max().item()))
+                est_max_diff = max(est_max_diff, float((ref_ws.est_pred - ts_est).abs().max().item()))
+                risk_max_diff = max(risk_max_diff, float((ref_risk - ts_risk).abs().max().item()))
+            elif isinstance(model, ProprioceptiveEstimatorActorCritic):
                 ref_act, ref_est = model.action_with_estimate(x)
                 ts_act, ts_est = reloaded(x)
                 action_max_diff = max(action_max_diff, float((ref_act - ts_act).abs().max().item()))
@@ -689,10 +942,12 @@ def export_checkpoint_to_torchscript(
                 ts_act = reloaded(x)
                 action_max_diff = max(action_max_diff, float((ref_act - ts_act).abs().max().item()))
 
-    if action_max_diff >= atol or (meta.model_type == 'autonomous_est' and est_max_diff >= atol):
+    has_est = meta.model_type in ('autonomous_est', 'autonomous_flexwm')
+    has_risk = meta.model_type == 'autonomous_flexwm'
+    if action_max_diff >= atol or (has_est and est_max_diff >= atol) or (has_risk and risk_max_diff >= atol):
         raise RuntimeError(
             f'TorchScript export parity failed (atol={atol}): '
-            f'action_max_diff={action_max_diff:.3e}, est_max_diff={est_max_diff:.3e}'
+            f'action_max_diff={action_max_diff:.3e}, est_max_diff={est_max_diff:.3e}, risk_max_diff={risk_max_diff:.3e}'
         )
 
     return {
@@ -705,9 +960,11 @@ def export_checkpoint_to_torchscript(
         'action_size': meta.action_size,
         'include_q_err': meta.include_q_err,
         'est_size': meta.est_size,
+        'risk_size': meta.risk_size,
         'verify_samples': int(verify_samples),
         'action_max_abs_diff': action_max_diff,
-        'est_max_abs_diff': est_max_diff if meta.model_type == 'autonomous_est' else None,
+        'est_max_abs_diff': est_max_diff if has_est else None,
+        'risk_max_abs_diff': risk_max_diff if has_risk else None,
         'parity_ok': True,
     }
 
@@ -751,7 +1008,9 @@ class SerpWormPolicyRuntime:
             raw_model, self.meta = load_checkpoint_model_and_meta(path, device=self.device)
             self._backend = 'pytorch'
             self._raw_model = raw_model
-            if isinstance(raw_model, ProprioceptiveEstimatorActorCritic):
+            if isinstance(raw_model, ProprioWorldModelActorCritic):
+                self._runner = DeployableFlexWMActor(raw_model).to(self.device).eval()
+            elif isinstance(raw_model, ProprioceptiveEstimatorActorCritic):
                 self._runner = DeployableEstimatorActor(raw_model).to(self.device).eval()
             else:
                 self._runner = DeployableTemporalActor(raw_model).to(self.device).eval()
@@ -761,7 +1020,7 @@ class SerpWormPolicyRuntime:
     @classmethod
     def from_model(
         cls,
-        model: TemporalActorCritic | ProprioceptiveEstimatorActorCritic,
+        model: TemporalActorCritic | ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic,
         meta: DeployMetadata,
         *,
         device: str = 'cpu',
@@ -780,7 +1039,9 @@ class SerpWormPolicyRuntime:
         obj.meta = meta
         obj._backend = 'pytorch'
         obj._raw_model = model.to(obj.device).eval()
-        if isinstance(model, ProprioceptiveEstimatorActorCritic):
+        if isinstance(model, ProprioWorldModelActorCritic):
+            obj._runner = DeployableFlexWMActor(model).to(obj.device).eval()
+        elif isinstance(model, ProprioceptiveEstimatorActorCritic):
             obj._runner = DeployableEstimatorActor(model).to(obj.device).eval()
         else:
             obj._runner = DeployableTemporalActor(model).to(obj.device).eval()
@@ -796,7 +1057,9 @@ class SerpWormPolicyRuntime:
         self.frame_size = int(self.meta.frame_size)
         self.action_size = int(self.meta.action_size)
         self.include_q_err = bool(self.meta.include_q_err)
-        self.has_estnet = (self.meta.model_type == 'autonomous_est') and (self.meta.est_size > 0)
+        self.has_flexwm = (self.meta.model_type == 'autonomous_flexwm')
+        self.has_estnet = (self.meta.model_type in ('autonomous_est', 'autonomous_flexwm')) and (self.meta.est_size > 0)
+        self.last_risk: FlexWMRiskPrediction | None = None
 
         # Exact filter gains & slew limits per sensor tick (matching AutonomousPhaseEnv / UnifiedSerpWormEnv)
         self.servo_gain = 1.0 - math.exp(-self.sensor_dt / max(self.hw.servo_filter_tau_s, 1e-4))
@@ -921,6 +1184,7 @@ class SerpWormPolicyRuntime:
         self.cmd = np.asarray(cmd, dtype=np.float64).reshape(3).copy()
         self.mode_id = int(mode_id)
         self.last_est = None
+        self.last_risk = None
         self.last_safety = None
         self.policy_latency.reset()
         self.tick_latency.reset()
@@ -967,20 +1231,29 @@ class SerpWormPolicyRuntime:
         return servo_des, yaw_des, phys_act
 
     def infer_action(self, history_override: np.ndarray | None = None) -> tuple[np.ndarray, EstNetPrediction | None, float]:
-        """Run deterministic policy (+ EstNet) inference on ``[1, H, D]`` causal history."""
+        """Run deterministic policy (+ EstNet / FlexWM) inference on ``[1, H, D]`` causal history."""
         hist = self.history if history_override is None else np.asarray(history_override, dtype=np.float32)
         t0 = time.perf_counter()
         self._obs_tensor[0].copy_(torch.from_numpy(hist))
         with torch.inference_mode():
-            if self.has_estnet:
+            if self.has_flexwm:
+                act_t, est_t, risk_t = self._runner(self._obs_tensor)
+                act_np = act_t[0].detach().cpu().numpy().astype(np.float64)
+                est_np = est_t[0].detach().cpu().numpy().astype(np.float64)
+                risk_np = risk_t[0].detach().cpu().numpy().astype(np.float64)
+                est_pred: EstNetPrediction | None = EstNetPrediction.from_raw(est_np, self.vx_scale, self.wz_scale)
+                self.last_risk = FlexWMRiskPrediction.from_raw(risk_np)
+            elif self.has_estnet:
                 act_t, est_t = self._runner(self._obs_tensor)
                 act_np = act_t[0].detach().cpu().numpy().astype(np.float64)
                 est_np = est_t[0].detach().cpu().numpy().astype(np.float64)
-                est_pred: EstNetPrediction | None = EstNetPrediction.from_raw(est_np, self.vx_scale, self.wz_scale)
+                est_pred = EstNetPrediction.from_raw(est_np, self.vx_scale, self.wz_scale)
+                self.last_risk = None
             else:
                 act_t = self._runner(self._obs_tensor)
                 act_np = act_t[0].detach().cpu().numpy().astype(np.float64)
                 est_pred = None
+                self.last_risk = None
         lat_ms = (time.perf_counter() - t0) * 1000.0
         self.policy_latency.record(lat_ms)
         return act_np, est_pred, lat_ms
@@ -1016,19 +1289,23 @@ class SerpWormPolicyRuntime:
             self._sync_latest_frame_command()
 
         raw_act, est_pred, lat_ms = self.infer_action()
-        servo_des, yaw_des, phys_act = self.map_action(raw_act, self.mode_id)
+        risk_pred = self.last_risk
+        risk_scale = self.safety.compute_risk_scale(risk_pred)
+        eff_raw_act = raw_act * risk_scale if risk_scale < 1.0 else raw_act
+        servo_des, yaw_des, phys_act = self.map_action(eff_raw_act, self.mode_id)
         self.servo_des = servo_des
         self.yaw_des = yaw_des
         self._pending_phys_action = phys_act
-        self._last_raw_action = raw_act
+        self._last_raw_action = eff_raw_act
         self.last_est = est_pred
         return PolicyStepResult(
-            raw_action=raw_act,
+            raw_action=eff_raw_act,
             physical_action=phys_act,
             servo_des_rad=servo_des.copy(),
             yaw_des_rad=yaw_des.copy(),
             est_pred=est_pred,
             latency_ms=lat_ms,
+            risk_pred=risk_pred,
         )
 
     def compute_servo_command(
