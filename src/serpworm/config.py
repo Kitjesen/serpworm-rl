@@ -112,6 +112,7 @@ class HardwareConfig:
     ground_rut_lat_k: float = 400.0     # lateral rut-wall bulldozing stiffness (N / m)
     wheel_mu_lat_ratio: float = 1.0     # mu_lat / mu_fwd anisotropy ratio
     wheel_rolling: float = 0.06         # rolling resistance coefficient
+    wheel_clutch_drag_nm: float = 0.0   # load-independent one-way needle-clutch drag torque T_0 (N*m)
     wheel_mass_kg: float = 0.009        # single passive ratchet wheel mass for spin inertia (kg; real measured=0.0179)
     wheel_patch_radius_m: float = 0.0   # rubber contact-patch radius for vertical pivoting torque (m)
     wheel_pivot_mu: float = 0.65        # vertical pivoting friction coefficient
@@ -302,6 +303,59 @@ class HardwareConfig:
         )
 
     @classmethod
+    def v9_needle_clutch(
+        cls,
+        tendon_pairing: TendonPairing = 'independent_10d',
+        terrain: Literal['kelvin', 'hard', 'carpet', 'soft_soil'] = 'hard',
+        ratchet_backlash_deg: float = 1.5,
+        wheel_rolling: float | None = None,
+        clutch_drag_nm: float | None = None,
+    ) -> HardwareConfig:
+        """Option-1 metal drawn-cup one-way needle-roller clutch (INA HF/EWC) preset.
+
+        Builds on ``v5_realistic`` (UTM-calibrated steel, Exp 126-128 crank tendons,
+        asymmetric 2.76 kg mass profile, Capstan + gearbox stiction) and upgrades:
+        - Load-independent needle-clutch spring/grease drag ``T_0 = 1.8 mN*m`` separated
+          from rubber-tire rolling hysteresis ``C_rr_tire = 0.030`` on hard floor
+          (nominal ``C_eff = 0.030 + 0.0018 / (1.35 * 0.018) = 0.104``).
+        - Metal needle-clutch backlash ``1.5 deg`` (~0.47 mm rim lock-up vs 10 deg pawl).
+        - Bench-loaded bus-servo slew limits (``yaw=4.5 rad/s``, ``servo=5.0 rad/s``,
+          internal motor speed cap ``6.5 rad/s``).
+        """
+        base = cls.v5_realistic(
+            tendon_pairing=tendon_pairing,
+            terrain=terrain,
+            ratchet_backlash_deg=ratchet_backlash_deg,
+        )
+        terrain_tire = {
+            'hard': (0.030, 0.68, 1.00, 0.0045),
+            'carpet': (0.110, 0.85, 1.15, 0.0080),
+            'soft_soil': (0.190, 0.65, 1.30, 0.0100),
+            'kelvin': (0.030, 0.68, 1.00, 0.0),
+        }
+        if terrain not in terrain_tire:
+            raise ValueError(f'Unknown terrain preset: {terrain!r}')
+        t_roll, t_mu, t_lat, t_pr = terrain_tire[terrain]
+        roll = t_roll if wheel_rolling is None else float(wheel_rolling)
+        t0 = 0.0018 if clutch_drag_nm is None else float(clutch_drag_nm)
+        return replace(
+            base,
+            name=f'v9_needle_clutch_{terrain}',
+            wheel_rolling=roll,
+            wheel_clutch_drag_nm=max(t0, 0.0),
+            wheel_mu=t_mu,
+            wheel_mu_lat_ratio=t_lat,
+            wheel_static_mu_ratio=1.15,
+            wheel_patch_radius_m=t_pr,
+            wheel_mass_kg=0.0179,
+            ratchet_backlash_rad=math.radians(float(ratchet_backlash_deg)),
+            yaw_slew_rad_s=4.5,
+            servo_slew_rad_s=5.0,
+            yaw_speed_limit_rad_s=6.5,
+            servo_speed_limit_rad_s=6.5,
+        )
+
+    @classmethod
     def legacy_v5(cls) -> HardwareConfig:
         """Exact v5 contract parameters for numerical parity tests."""
         return cls(
@@ -364,6 +418,7 @@ class DomainRandConfig:
     ground_hc_k_scale_range: tuple[float, float] = (0.15, 1.50)
     wheel_patch_radius_range: tuple[float, float] = (0.004, 0.013)
     ratchet_backlash_deg_range: tuple[float, float] = (4.0, 18.0)
+    clutch_drag_nm_range: tuple[float, float] = (0.0006, 0.0040)
     mixed_soil_prob: float = 0.25       # fraction of hard-floor envs mixed with light compliant/plastic soil
     mixed_soil_unload_range: tuple[float, float] = (1.3, 3.0)
     mixed_soil_rut_lat_k_range: tuple[float, float] = (100.0, 550.0)
@@ -400,6 +455,21 @@ class DomainRandConfig:
     push_prob: float = 0.50             # probability of impulse on each check
     push_xy_vel_max: float = 0.06       # max planar velocity perturbation (m/s)
     push_yaw_vel_max: float = 0.25      # max whole-body yaw velocity perturbation (rad/s)
+
+    @classmethod
+    def v9_needle_clutch(cls, enabled: bool = False, dr_ramp_rollouts: int = 20) -> DomainRandConfig:
+        """Option-1 metal drawn-cup one-way needle-roller clutch (INA HF/EWC) DR ranges."""
+        return cls(
+            enabled=bool(enabled),
+            dr_ramp_rollouts=int(dr_ramp_rollouts),
+            wheel_mu_range=(0.45, 0.95),
+            wheel_rolling_range=(0.015, 0.050),
+            wheel_mu_lat_ratio_range=(0.90, 1.15),
+            wheel_static_mu_ratio_range=(1.00, 1.30),
+            wheel_patch_radius_range=(0.0025, 0.0065),
+            ratchet_backlash_deg_range=(0.5, 3.0),
+            clutch_drag_nm_range=(0.0006, 0.0040),
+        )
 
 
 @dataclass

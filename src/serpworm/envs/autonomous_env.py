@@ -31,6 +31,7 @@ __all__ = [
     'REGIME_NAMES_V8',
     'TERRAIN_NAMES',
     'TERRAIN_PROFILES',
+    'TERRAIN_PROFILES_V9_NEEDLE',
     'AutonomousTaskConfig',
     'AutonomousPhaseEnv',
     'mirror_autonomous_batch',
@@ -52,6 +53,17 @@ TERRAIN_PROFILES = {
     'gravel':    (0.175, 3.2e4, 2.00, 280.0, 0.92, 0.62),  # loose crushed pebbles + micro-bumps
     'grass':     (0.195, 1.5e4, 1.35, 140.0, 1.25, 0.68),  # compliant turf + blade rolling drag
 }
+
+# Option-1 metal needle-clutch tire-only terrain profiles (constant bearing drag T_0 lives in env_dynamics[:, 7])
+TERRAIN_PROFILES_V9_NEEDLE = {
+    'hard':      (0.030, 1.6e5, 1.00,   0.0, 1.00, 0.68),
+    'carpet':    (0.110, 1.8e4, 1.00,   0.0, 1.15, 0.85),
+    'soft_soil': (0.190, 1.2e4, 3.50, 650.0, 1.30, 0.65),
+    'gravel':    (0.150, 3.2e4, 2.00, 280.0, 0.92, 0.60),
+    'grass':     (0.170, 1.5e4, 1.35, 140.0, 1.20, 0.65),
+}
+
+_LEGACY_DR_DEFAULTS = DomainRandConfig()
 
 _PAIR_SWAP_10 = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8)
 _TENSION_SWAP_20 = tuple(4 * s + k for s in range(5) for k in (2, 3, 0, 1))
@@ -182,7 +194,6 @@ class AutonomousPhaseEnv:
         self.n = int(n)
         if hardware is None:
             hardware = HardwareConfig.v5_realistic(tendon_pairing='independent_10d', terrain='hard')
-            hardware.yaw_slew_rad_s = 6.8
         if hardware.tendon_pairing != 'independent_10d':
             raise ValueError('AutonomousPhaseEnv requires 14D independent_10d hardware')
         self.hw = hardware
@@ -273,6 +284,7 @@ class AutonomousPhaseEnv:
         self.post_pipe_soil = torch.zeros(self.n, device=self.device, dtype=torch.bool)
         self.has_entered_pipe = torch.zeros(self.n, device=self.device, dtype=torch.bool)
         self.has_exited_pipe = torch.zeros(self.n, device=self.device, dtype=torch.bool)
+        self.last_in_pipe = torch.zeros(self.n, device=self.device, dtype=torch.bool)
 
         # Sensing & kinematics buffers
         self.prev_angles = torch.zeros((self.n, 14), device=self.device, dtype=self.dtype)
@@ -304,6 +316,8 @@ class AutonomousPhaseEnv:
         self.gravity_rot = torch.eye(3, device=self.device, dtype=self.dtype)[None].repeat(self.n, 1, 1)
         self.servo_gain_env = torch.full((self.n, 1), self.servo_gain, device=self.device, dtype=self.dtype)
         self.yaw_gain_env = torch.full((self.n, 1), self.yaw_gain, device=self.device, dtype=self.dtype)
+        self.servo_slew_env = torch.full((self.n, 1), self.servo_slew, device=self.device, dtype=self.dtype)
+        self.yaw_slew_env = torch.full((self.n, 1), self.yaw_slew, device=self.device, dtype=self.dtype)
         self.base_wheel_mu = torch.full((self.n,), self.hw.wheel_mu, device=self.device, dtype=self.dtype)
         self.dr_mu_scale = torch.ones((self.n,), device=self.device, dtype=self.dtype)
         self.dr_terr_scale = torch.ones((self.n, 5), device=self.device, dtype=self.dtype)
@@ -316,7 +330,9 @@ class AutonomousPhaseEnv:
         # 51D = 14 q + 14 dq + 3 gyro + 3 proj_g + 14 prev_act + 3 cmd
         # 65D = 51D + 14 q_err (pure software target - encoder)
         self.frame_size = 51 + (14 if self.include_q_err else 0)
-        self.privileged_size = 108  # 102 core v6 + 6 extended DR/physics (backlash, capstan, yaw_sf, beta, slope_x, slope_y)
+        self._has_clutch_drag = bool(self.hw.wheel_clutch_drag_nm > 0.0)
+        # 108 legacy (102 core v6 + 6 DR/physics); +1 clutch_drag_nm when Option-1 needle clutch is active
+        self.privileged_size = 109 if self._has_clutch_drag else 108
         self.history = torch.zeros((self.n, self.history_len, self.frame_size), device=self.device, dtype=torch.float32)
 
         self.angle_scale = torch.tensor(
@@ -342,15 +358,27 @@ class AutonomousPhaseEnv:
 
         # Prebuild terrain table [5, 6] on device (hard, carpet, soft_soil, gravel, grass)
         self._use_gpipe_mode = bool(self.task.curved_pipes or self.task.diverse_v8)
-        self._hard_rolling_nom = float(self.hw.wheel_rolling) if self._use_gpipe_mode else float(TERRAIN_PROFILES['hard'][0])
-        hard_prof = (self._hard_rolling_nom, *TERRAIN_PROFILES['hard'][1:])
+        terr_src = TERRAIN_PROFILES_V9_NEEDLE if self._has_clutch_drag else TERRAIN_PROFILES
+        self._hard_rolling_nom = (
+            float(self.hw.wheel_rolling)
+            if (self._use_gpipe_mode or self._has_clutch_drag)
+            else float(terr_src['hard'][0])
+        )
+        hard_prof = (
+            self._hard_rolling_nom,
+            terr_src['hard'][1],
+            terr_src['hard'][2],
+            terr_src['hard'][3],
+            float(self.hw.wheel_mu_lat_ratio) if self._has_clutch_drag else terr_src['hard'][4],
+            float(self.hw.wheel_mu) if self._has_clutch_drag else terr_src['hard'][5],
+        )
         self._terrain_table = torch.tensor(
             [
                 hard_prof,
-                TERRAIN_PROFILES['carpet'],
-                TERRAIN_PROFILES['soft_soil'],
-                TERRAIN_PROFILES['gravel'],
-                TERRAIN_PROFILES['grass'],
+                terr_src['carpet'],
+                terr_src['soft_soil'],
+                terr_src['gravel'],
+                terr_src['grass'],
             ],
             device=self.device, dtype=self.dtype,
         )
@@ -392,7 +420,9 @@ class AutonomousPhaseEnv:
         prof = self._terrain_table[terr_ids]  # [B, 6]
         self.terrain_id.copy_(torch.where(mask, terr_ids, self.terrain_id))
         terr_eff = prof[:, :5] * self.dr_terr_scale
-        if self._use_gpipe_mode:
+        if self._has_clutch_drag:
+            terr_eff[:, 0] = terr_eff[:, 0].clamp(0.012, 0.280)
+        elif self._use_gpipe_mode:
             terr_eff[:, 0] = terr_eff[:, 0].clamp(0.020, 0.280)
         terr_eff[:, 2] = torch.where(prof[:, 2] <= 1.0 + 1e-6, prof[:, 2], terr_eff[:, 2].clamp_min(1.05))
         self.c.env_terrain.copy_(torch.where(mask[:, None], terr_eff, self.c.env_terrain))
@@ -761,8 +791,15 @@ class AutonomousPhaseEnv:
         vx_lo = self.task.vx_min_mm_s * 1e-3
         vx_hi = self.task.vx_max_mm_s * 1e-3
         vx = vx_lo + (vx_hi - vx_lo) * self._rand(self.n)
-        # Keep pipe episodes brisk enough (70..175 mm/s) that exiting into open space rewards speed recovery
-        vx_pipe = 0.070 + (vx_hi - 0.070) * self._rand(self.n)
+        if self._has_clutch_drag:
+            # Physically attainable pipe speed envelope under needle-clutch drag (e.g. 55..108 mm/s at vx_hi=135)
+            pipe_lo = min(0.055, 0.50 * vx_hi)
+            pipe_hi = max(pipe_lo + 1e-3, 0.80 * vx_hi)
+            vx_pipe = pipe_lo + (pipe_hi - pipe_lo) * self._rand(self.n)
+        else:
+            # Legacy v5-v8: brisk pipe episodes (70..vx_hi) that reward post-exit speed recovery
+            pipe_lo = min(0.070, vx_hi)
+            vx_pipe = pipe_lo + (vx_hi - pipe_lo) * self._rand(self.n)
         vx = torch.where(in_or_before_pipe, vx_pipe, vx)
 
         is_stop = (self._rand(self.n) < self.task.stop_fraction) & (~in_or_before_pipe)
@@ -789,6 +826,7 @@ class AutonomousPhaseEnv:
                 self.hw.tendon_slack_m,
                 self.hw.yaw_static_friction_nm,
                 self.hw.servo_deadband_rad,
+                self.hw.wheel_clutch_drag_nm,
             ],
             device=self.device, dtype=self.dtype,
         )[None]
@@ -808,6 +846,8 @@ class AutonomousPhaseEnv:
             self.c.servo_speed_limit.copy_(torch.where(mask, self.hw.servo_speed_limit_rad_s, self.c.servo_speed_limit))
             self.servo_gain_env.copy_(torch.where(mask[:, None], self.servo_gain, self.servo_gain_env))
             self.yaw_gain_env.copy_(torch.where(mask[:, None], self.yaw_gain, self.yaw_gain_env))
+            self.servo_slew_env.copy_(torch.where(mask[:, None], self.servo_slew, self.servo_slew_env))
+            self.yaw_slew_env.copy_(torch.where(mask[:, None], self.yaw_slew, self.yaw_slew_env))
             self.joint_bias.copy_(torch.where(mask[:, None], 0.0, self.joint_bias))
             self.gyro_bias.copy_(torch.where(mask[:, None], 0.0, self.gyro_bias))
             self.gravity_rot.copy_(torch.where(mask[:, None, None], eye3, self.gravity_rot))
@@ -820,24 +860,44 @@ class AutonomousPhaseEnv:
         def _sample(lo: float, hi: float) -> torch.Tensor:
             return lo + (hi - lo) * self._rand(self.n)
 
-        mus = _sample(*_interp(0.70, 1.25, 1.0))
-        roll_lo, roll_hi = (0.42, 1.65) if self._use_gpipe_mode else (0.75, 1.35)
+        def _dr_range(name: str, v9_default: tuple[float, float], fallback: tuple[float, float]) -> tuple[float, float]:
+            val = getattr(self.dr, name, fallback)
+            if self._has_clutch_drag and val == getattr(_LEGACY_DR_DEFAULTS, name):
+                return v9_default
+            return val
+
+        if self._has_clutch_drag:
+            mu_lo, mu_hi = _dr_range('wheel_mu_range', (0.45, 0.95), (0.45, 0.95))
+            r_lo_abs, r_hi_abs = _dr_range('wheel_rolling_range', (0.015, 0.050), (0.015, 0.050))
+            lat_lo_abs, lat_hi_abs = _dr_range('wheel_mu_lat_ratio_range', (0.90, 1.15), (0.90, 1.15))
+            hard_mu_nom = max(float(self._terrain_table[0, 5]), 1e-6)
+            hard_roll_nom = max(float(self._terrain_table[0, 0]), 1e-6)
+            hard_lat_nom = max(float(self._terrain_table[0, 4]), 1e-6)
+            mus = _sample(*_interp(mu_lo / hard_mu_nom, mu_hi / hard_mu_nom, 1.0))
+            roll_lo, roll_hi = r_lo_abs / hard_roll_nom, r_hi_abs / hard_roll_nom
+            lat_lo, lat_hi = lat_lo_abs / hard_lat_nom, lat_hi_abs / hard_lat_nom
+        else:
+            mus = _sample(*_interp(0.70, 1.25, 1.0))
+            roll_lo, roll_hi = (0.42, 1.65) if self._use_gpipe_mode else (0.75, 1.35)
+            lat_lo, lat_hi = 0.85, 1.20
         terr_s = torch.stack(
             (
                 _sample(*_interp(roll_lo, roll_hi, 1.0)),
                 _sample(*_interp(0.65, 1.45, 1.0)),
                 _sample(*_interp(0.75, 1.30, 1.0)),
                 _sample(*_interp(0.60, 1.40, 1.0)),
-                _sample(*_interp(0.85, 1.20, 1.0)),
+                _sample(*_interp(lat_lo, lat_hi, 1.0)),
             ),
             dim=-1,
         )
 
-        bl_lo, bl_hi = getattr(self.dr, 'ratchet_backlash_deg_range', (4.0, 18.0))
+        bl_lo, bl_hi = _dr_range('ratchet_backlash_deg_range', (0.5, 3.0), (4.0, 18.0))
         backlash = _sample(*_interp(math.radians(bl_lo), math.radians(bl_hi), self.hw.ratchet_backlash_rad)).clamp_min(0.0)
-        static_mu_r = _sample(*_interp(*getattr(self.dr, 'wheel_static_mu_ratio_range', (1.0, 1.35)), self.hw.wheel_static_mu_ratio)).clamp_min(1.0)
+        smr_lo, smr_hi = _dr_range('wheel_static_mu_ratio_range', (1.00, 1.30), (1.00, 1.35))
+        static_mu_r = _sample(*_interp(smr_lo, smr_hi, self.hw.wheel_static_mu_ratio)).clamp_min(1.0)
         if self.hw.wheel_patch_radius_m > 0.0:
-            patch_r = _sample(*_interp(*getattr(self.dr, 'wheel_patch_radius_range', (0.004, 0.013)), self.hw.wheel_patch_radius_m)).clamp_min(0.0)
+            pr_lo, pr_hi = _dr_range('wheel_patch_radius_range', (0.0025, 0.0065), (0.004, 0.013))
+            patch_r = _sample(*_interp(pr_lo, pr_hi, self.hw.wheel_patch_radius_m)).clamp_min(0.0)
         else:
             patch_r = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         cap_mt = _sample(*_interp(*getattr(self.dr, 'capstan_mu_theta_range', (0.04, 0.36)), self.hw.tendon_capstan_mu_theta)).clamp(0.0, 0.6)
@@ -846,7 +906,12 @@ class AutonomousPhaseEnv:
         yaw_sf = _sample(*_interp(*getattr(self.dr, 'yaw_static_friction_range', (0.0, 0.18)), self.hw.yaw_static_friction_nm)).clamp_min(0.0)
         db_lo, db_hi = getattr(self.dr, 'servo_deadband_deg_range', (0.0, 1.8))
         sv_db = _sample(*_interp(math.radians(db_lo), math.radians(db_hi), self.hw.servo_deadband_rad)).clamp_min(0.0)
-        dyn_new = torch.stack((backlash, static_mu_r, patch_r, cap_mt, slack_new, yaw_sf, sv_db), dim=-1)
+        if self._has_clutch_drag:
+            cd_lo, cd_hi = getattr(self.dr, 'clutch_drag_nm_range', (0.0006, 0.0040))
+            clutch_drag = _sample(*_interp(cd_lo, cd_hi, self.hw.wheel_clutch_drag_nm)).clamp_min(0.0)
+        else:
+            clutch_drag = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        dyn_new = torch.stack((backlash, static_mu_r, patch_r, cap_mt, slack_new, yaw_sf, sv_db, clutch_drag), dim=-1)
 
         ms = _sample(*_interp(*self.dr.mass_scale_range, 1.0))
         pm_jit = float(getattr(self.dr, 'plate_mass_jitter', 0.0)) * scale
@@ -896,6 +961,9 @@ class AutonomousPhaseEnv:
         self.c.servo_speed_limit.copy_(torch.where(mask, self.hw.servo_speed_limit_rad_s * ss, self.c.servo_speed_limit))
         self.servo_gain_env.copy_(torch.where(mask[:, None], sg_new, self.servo_gain_env))
         self.yaw_gain_env.copy_(torch.where(mask[:, None], yg_new, self.yaw_gain_env))
+        ss_col = ss[:, None]
+        self.servo_slew_env.copy_(torch.where(mask[:, None], self.servo_slew * ss_col, self.servo_slew_env))
+        self.yaw_slew_env.copy_(torch.where(mask[:, None], self.yaw_slew * ss_col, self.yaw_slew_env))
 
         jb_rad = scale * math.radians(float(getattr(self.dr, 'joint_bias_deg', 0.0)))
         gb_rad_s = scale * float(getattr(self.dr, 'gyro_bias_rad_s', 0.0))
@@ -1012,15 +1080,23 @@ class AutonomousPhaseEnv:
     def _build_est_target(self) -> torch.Tensor:
         vx_scale = max(0.05, self.task.vx_max_mm_s * 1e-3)
         wz_scale = max(0.10, self.task.wz_max_rad_s)
+        free_heading = (self.c.pipe_cfg[:, 0] > 1.5) & (self.c.pipe_cfg[:, 10] > 0.0) & self.last_in_pipe
+        vx_est = torch.where(free_heading, self.filtered_v_arc, self.filtered_vel[:, 0])
         vel_n = torch.stack((
-            self.filtered_vel[:, 0] / vx_scale,
+            vx_est / vx_scale,
             self.filtered_vel[:, 1] / 0.04,
             self.filtered_vel[:, 2] / wz_scale,
         ), -1).clamp(-3.0, 3.0)
         wall_conf = (self.wall_ema / 4.0).clamp(0.0, 1.0)
         wall_side = (self.wall_signed_ema / 4.0).clamp(-1.0, 1.0)
-        drag_denom = max(0.22 - self._hard_rolling_nom, 0.05) if self._use_gpipe_mode else 0.20
-        terr_drag = ((self.c.env_terrain[:, 0] - self._hard_rolling_nom) / drag_denom).clamp(0.0, 1.0)
+        if self._has_clutch_drag:
+            # Effective dimensionless rolling drag: tire C_rr + needle-clutch drag T_0 / (N_nom * r_wheel)
+            # N_nom * r_wheel = (2.757 kg * 9.81 / 20) * 0.018 m ~= 0.0243 N*m
+            c_eff = self.c.env_terrain[:, 0] + self.c.env_dynamics[:, 7] / 0.0243
+            terr_drag = ((c_eff - 0.055) / 0.25).clamp(0.0, 1.0)
+        else:
+            drag_denom = max(0.22 - self._hard_rolling_nom, 0.05) if self._use_gpipe_mode else 0.20
+            terr_drag = ((self.c.env_terrain[:, 0] - self._hard_rolling_nom) / drag_denom).clamp(0.0, 1.0)
         slip_n = (self.last_slip_scalar / 0.08).clamp(0.0, 1.0)
         return torch.cat((vel_n, wall_conf[:, None], wall_side[:, None], terr_drag[:, None], slip_n[:, None]), -1).float()
 
@@ -1045,7 +1121,7 @@ class AutonomousPhaseEnv:
         dy_center = torch.where(in_pipe, (lat_off.mean(-1) / 0.05).clamp(-2.0, 2.0), torch.zeros_like(w[:, 0]))
 
         z_g_plates, _ = self.c.ground_height_and_normal(x[:, :, :2])
-        return torch.cat((
+        parts = (
             self.last_body_vel / vscale,                     # 0..2
             self.filtered_vel / vscale,                      # 3..5
             vel_err,                                         # 6..8
@@ -1074,7 +1150,10 @@ class AutonomousPhaseEnv:
             (self.c.rayleigh_beta_env[:, None] - 0.0005) / 0.001,     # 105 rayleigh_beta
             self.c.ground_geom[:, 0:1] / 0.10,                        # 106 slope_x
             self.c.ground_geom[:, 1:2] / 0.10,                        # 107 slope_y
-        ), -1).float()
+        )
+        if self._has_clutch_drag:
+            parts = parts + (self.c.env_dynamics[:, 7:8] / 0.004,)    # 108 clutch_drag_nm
+        return torch.cat(parts, -1).float()
 
     def map_action(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Mode-free 14D action mapping: ALL 10 tendons + 4 yaw servos always open."""
@@ -1143,6 +1222,8 @@ class AutonomousPhaseEnv:
             buf1.copy_(torch.where(mask, 0.0, buf1))
         arc0 = self._pipe_arc_body(self.c.x[:, :10])
         self.prev_pipe_arc.copy_(torch.where(mask, arc0, self.prev_pipe_arc))
+        in_pipe0 = self._in_pipe_mask(self.c.x[:, :10])
+        self.last_in_pipe.copy_(torch.where(mask, in_pipe0, self.last_in_pipe))
         self.last_min_strip_z.copy_(torch.where(mask, 0.05, self.last_min_strip_z))
         self.step_count.copy_(torch.where(mask, 0, self.step_count))
         self.last_clearance.copy_(torch.where(mask, 0.03, self.last_clearance))
@@ -1194,6 +1275,8 @@ class AutonomousPhaseEnv:
         strip_wall_sum = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         wall_signed_sum = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         min_strip_z = torch.full((self.n,), 1.0, device=self.device, dtype=self.dtype)
+        lock_engaged_sum = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        lock_active_sum = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         packet = None
         for sub in range(self.steps_per_action):
             prev_sv = c.servo.clone()
@@ -1203,12 +1286,17 @@ class AutonomousPhaseEnv:
                 y_cmd = torch.where(d_mask, self.yaw_targets, yaw_des)
             else:
                 s_cmd, y_cmd = servo_des, yaw_des
-            self.servo_targets.add_((self.servo_gain_env * (s_cmd - self.servo_targets)).clamp(-self.servo_slew, self.servo_slew))
-            self.yaw_targets.add_((self.yaw_gain_env * (y_cmd - self.yaw_targets)).clamp(-self.yaw_slew, self.yaw_slew))
+            self.servo_targets.add_((self.servo_gain_env * (s_cmd - self.servo_targets)).clamp(-self.servo_slew_env, self.servo_slew_env))
+            self.yaw_targets.add_((self.yaw_gain_env * (y_cmd - self.yaw_targets)).clamp(-self.yaw_slew_env, self.yaw_slew_env))
             c.target.copy_(self.servo_targets)
             c.yaw.copy_(self.yaw_targets)
             c.advance_steps(self.substeps_per_sensor)
             x, v, R, q, packet = self._read_sensors(self.no_reset)
+
+            act_w = c.support > 1e-6
+            locked_w = act_w & (c.spin <= 1e-3) & ((c.env_dynamics[:, 0:1, None] <= 0.0) | (c.ratchet_play <= 1e-4))
+            lock_engaged_sum.add_(locked_w.to(self.dtype).sum((1, 2)))
+            lock_active_sum.add_(act_w.to(self.dtype).sum((1, 2)))
 
             # Aggregate wall normal forces across all 10 plates + all 600 steel-strip beam nodes
             wf_plates = c.last_wall_force  # [B, 10]
@@ -1226,9 +1314,20 @@ class AutonomousPhaseEnv:
 
             rate = ((v[:, 2:10:2, 3:] - v[:, 1:9:2, 3:]) * R[:, 1:9:2, :, 2]).sum(-1)
             yaw_work = (c.last_yaw_torque * rate).abs().sum(-1) * self.sensor_dt
-            sv_load = c.tension.reshape(self.n, 10, 2).sum(-1) * self.hw.tendon_horn_radius_m
-            tendon_work = (sv_load * (c.servo - prev_sv).abs()).sum(-1)
-            work += yaw_work + tendon_work
+            radius = c.horn_radius
+            guide = c.guide_dist
+            chord = torch.sqrt(guide ** 2 + radius ** 2 - 2.0 * guide * radius * torch.cos(c.servo)).clamp_min(1e-9)
+            if c.tendon_crank_mode:
+                lever = (radius * guide * torch.sin(c.servo).abs() / chord).clamp_max(radius)
+            else:
+                alpha = math.acos(min(1.0, radius / max(guide, 1e-9)))
+                lever = torch.where(c.servo <= alpha, radius * guide * torch.sin(c.servo).abs() / chord, radius)
+            cap_mt = c.env_dynamics[:, 3:4].clamp(0.0, 0.6)
+            sv_torque = c.tension.reshape(self.n, 10, 2).sum(-1) * lever * torch.exp(cap_mt)
+            tendon_work = (sv_torque * (c.servo - prev_sv).abs()).sum(-1)
+            # DC-servo static copper Joule heating P_J = (R / K_t^2) * tau^2 (~2.5 W/Nm^2 for 25 kg*cm 6V servos)
+            joule_work = 2.5 * (c.last_yaw_torque.square().sum(-1) + sv_torque.square().sum(-1)) * self.sensor_dt
+            work += yaw_work + tendon_work + joule_work
 
         wall_mean = wall_sum / float(self.steps_per_action)
         strip_wall_mean = strip_wall_sum / float(self.steps_per_action)
@@ -1256,6 +1355,7 @@ class AutonomousPhaseEnv:
 
         # Track dynamic pipe entry & pipe exit -> trigger post-pipe terrain / high-speed incentive!
         in_pipe_now = self._in_pipe_mask(x)
+        self.last_in_pipe.copy_(in_pipe_now)
         self.has_entered_pipe.logical_or_(in_pipe_now)
         just_exited = self.has_entered_pipe & (~in_pipe_now) & (~self.has_exited_pipe) & self._is_pipe_regime()
         if bool(just_exited.any()):
@@ -1273,7 +1373,8 @@ class AutonomousPhaseEnv:
                     self._apply_terrain_ids(to_soil, torch.full_like(self.terrain_id, 2))
             fast_open = just_exited & (~self.post_pipe_soil)
             if bool(fast_open.any()):
-                vx_boost = 0.135 + 0.040 * self._rand(self.n)
+                vx_hi = self.task.vx_max_mm_s * 1e-3
+                vx_boost = (0.77 + 0.23 * self._rand(self.n)) * vx_hi
                 self.cmd[:, 0] = torch.where(fast_open, vx_boost, self.cmd[:, 0])
                 if self.stage >= 2:
                     wz_post = (2.0 * self._rand(self.n) - 1.0) * (0.75 * self.task.wz_max_rad_s)
@@ -1298,6 +1399,9 @@ class AutonomousPhaseEnv:
         stop_force_max = (50000.0 * (self.hw.plate_stop_gap_m - gap).clamp_min(0.0)).amax(-1)
         edge_sat_sq = ((phys_act.abs() - 0.90).clamp_min(0.0) / 0.10).square().mean(-1)
         long_mean_yaw_sq = (self.long_mean_yaw / y_span).square().mean(-1)
+        yaw_angle_sq = (q / y_span).square().mean(-1)
+        stop_tendon_sq = ((c.servo - self.servo_neutral) / (0.5 * s_span)).square().mean(-1)
+        ratchet_lock_pct = lock_engaged_sum / lock_active_sum.clamp_min(1.0)
 
         centers_f32 = (x[:, :, None, :3] + torch.einsum('bpij,psj->bpsi', R, c.mounts)).reshape(self.n, 20, 3).float()
         wheel_axes_f32 = R[..., :, 1].repeat_interleave(2, dim=1).float()
@@ -1333,6 +1437,8 @@ class AutonomousPhaseEnv:
             edge_sat_sq=edge_sat_sq,
             long_mean_yaw_sq=long_mean_yaw_sq,
             free_heading=free_heading,
+            yaw_angle_sq=yaw_angle_sq,
+            stop_tendon_sq=stop_tendon_sq,
             policy_dt=self.policy_dt,
             clearance_min_m=self.hw.wheel_clearance_min_m,
             clearance_soft_m=self.hw.wheel_clearance_soft_m,
@@ -1407,5 +1513,7 @@ class AutonomousPhaseEnv:
             'max_yaw_deg': (q.abs().amax(-1) * (180.0 / math.pi)).detach().clone(),
             'ten_act': ten_act.detach().clone(),
             'slip': slip.detach().clone(),
+            'ratchet_lock_pct': ratchet_lock_pct.detach().clone(),
+            'power_w': (work / self.policy_dt).detach().clone(),
         }
         return self.obs, self.critic_obs, self.est_target, reward.float(), terminated, truncated, terminal_obs, terminal_priv, info

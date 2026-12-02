@@ -1105,7 +1105,7 @@ __global__ void external_kernel_v3(
     const double* __restrict__ env_terrain,// (B, 5): [roll, hc_k, unload_r, rut_lat_k, mu_lat_r]
     const double* __restrict__ wall_cfg,   // (B, 5): [y_center, y_allow, x_entry, x_exit, k_wall]
     double* __restrict__ last_wall_force,  // (B, P)
-    const double* __restrict__ env_dynamics,// (B, 7): [backlash, static_mu_r, patch_r, capstan_mt, slack, yaw_sf, sv_db]
+    const double* __restrict__ env_dynamics,// (B, 8): [backlash, static_mu_r, patch_r, capstan_mt, slack, yaw_sf, sv_db, clutch_drag_nm]
     const double* __restrict__ ground_geom, // (B, 5): [slope_x, slope_y, wave_amp, wave_kx, wave_ky]
     const double* __restrict__ pipe_cfg,    // (B, 12): generalized analytical pipe/bend/S/L-duct
     double wheel_mass_kg
@@ -1125,7 +1125,7 @@ __global__ void external_kernel_v3(
 
     const double* xb = active_thread ? (x + (int64_t)b * D * 7) : nullptr;
     const double* vb = active_thread ? (v + (int64_t)b * D * 6) : nullptr;
-    const double* dyn = active_thread ? (env_dynamics + (int64_t)b * 7) : nullptr;
+    const double* dyn = active_thread ? (env_dynamics + (int64_t)b * 8) : nullptr;
 
     if (active_thread) {
         qmat(xb + p * 7 + 3, sh_Rp[local_env][p]);
@@ -1369,6 +1369,7 @@ __global__ void external_kernel_v3(
         const double env_backlash = dyn[0];
         const double env_static_mu_r = dyn[1];
         const double env_patch_r = dyn[2];
+        const double env_clutch_drag = fmax(dyn[7], 0.0);
         const double* gg = ground_geom + (int64_t)b * 5;
         const double g_sx = gg[0], g_sy = gg[1], g_amp = gg[2], g_kx = gg[3], g_ky = gg[4];
 
@@ -1610,7 +1611,7 @@ __global__ void external_kernel_v3(
 
                 double b0 = -wstiff * m0 - wgain * tv0;
                 double b1 = -wstiff * m1 - wgain * tv1;
-                double limit = env_roll * normal * wrad;
+                double limit = env_roll * normal * wrad + env_clutch_drag;
                 double omega_min = (env_backlash > 0.0) ? (-play / h) : 0.0;
 
                 double n_drive = inv_dt_I * sp - wrad * b0;
@@ -1671,7 +1672,7 @@ __global__ void external_kernel_v3(
                     c_piv_tan = (piv_cap / 0.15) * fmax(1.0 - th_wz * th_wz, 0.0);
                 }
 
-                bool free_rolling = (fabs(n_drive) > limit) && (omega_unc > omega_min);
+                bool free_rolling = (fabs(n_drive_sat) > limit) && (om > omega_min);
                 double g_fwd = free_rolling ? (wgain * (denom_sat / denom_coup)) : wgain;
                 double ct_fwd_tan = g_fwd * scale;
                 double ct_lat_tan = wgain * scale + c_rut_lat;
@@ -1686,7 +1687,15 @@ __global__ void external_kernel_v3(
                     ratchet_play[wid] = new_play;
                 } else {
                     mem_w[0] = mem_w[1] = mem_w[2] = 0.0;
-                    spin[wid] = sp * coast_decay;
+                    if (env_clutch_drag > 0.0) {
+                        double n_air = inv_dt_I * sp;
+                        double sgn_na = (n_air > 0.0) ? 1.0 : ((n_air < 0.0) ? -1.0 : 0.0);
+                        double sp_air = fmax(sgn_na * fmax(fabs(n_air) - env_clutch_drag, 0.0) / denom_sat, omega_min);
+                        spin[wid] = sp_air;
+                        ratchet_play[wid] = (env_backlash > 0.0) ? fmin(fmax(play + sp_air * h, 0.0), env_backlash) : 0.0;
+                    } else {
+                        spin[wid] = sp * coast_decay;
+                    }
                 }
                 angle[wid] += h * spin[wid];
                 support[wid] = normal;

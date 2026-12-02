@@ -21,8 +21,16 @@ from serpworm.envs.autonomous_env import AutonomousPhaseEnv, AutonomousTaskConfi
 from serpworm.envs.rewards import AutonomousRewardConfig
 from serpworm.rl.models import ProprioceptiveEstimatorActorCritic
 from serpworm.rl.ppo import advantages, write_json
+from serpworm.rl.world_model import (
+    ProprioWorldModelActorCritic,
+    WorldFeatureCache,
+    WorldModelConfig,
+    compute_risk_targets,
+    extract_valid_sequence_chunks,
+    mirror_world_model_chunks,
+)
 
-__all__ = ['AutonomousTrainConfig', 'save_v6_checkpoint', 'train_autonomous', 'main']
+__all__ = ['AutonomousTrainConfig', 'build_train_config_from_cli', 'save_v6_checkpoint', 'train_autonomous', 'main']
 
 
 @dataclass
@@ -31,6 +39,18 @@ class AutonomousTrainConfig:
     task: AutonomousTaskConfig = field(default_factory=AutonomousTaskConfig)
     dr: DomainRandConfig = field(default_factory=DomainRandConfig)
     reward: AutonomousRewardConfig = field(default_factory=AutonomousRewardConfig)
+
+    arch: str = 'estnet'             # 'estnet' (v6-v8) or 'flexwm' (v9.1 1.0s CDP-RSSM + 4-Expert MoE)
+    wm_horizon: int = 10             # K = 10 steps @ 10 Hz = 1.0 s future prediction
+    plan_horizon: int = 2            # K_plan = 2 steps (0.2 s) deployment anticipation
+    moe_experts: int = 4             # MoE-Loco / WM-LOCO lightweight Soft-MoE experts
+    wm_lr: float = 3e-4
+    wm_epochs: int = 2
+    wm_chunks: int = 4096
+    wm_mb_size: int = 512
+    wm_rec_coef: float = 0.0         # 0.0 = decoder-free Dreamer-CDP default
+    moe_bal_coef: float = 2e-3       # Gentle Switch/CV^2 MoE load-balancing weight
+    moe_z2_coef: float = 0.05        # Z2 mirror invariance weight on MoE router weights
 
     envs: int = 1024
     horizon: int = 48
@@ -60,20 +80,34 @@ class AutonomousTrainConfig:
     eval_every: int = 25
 
 
+def _schema_name(cfg: AutonomousTrainConfig) -> str:
+    if cfg.arch.lower() == 'flexwm':
+        return 'serpworm_autonomous_v9_flexwm'
+    if cfg.task.diverse_v8:
+        return 'serpworm_autonomous_v8'
+    if cfg.task.curved_pipes:
+        return 'serpworm_autonomous_v7'
+    return 'serpworm_autonomous_v6'
+
+
 def save_v6_checkpoint(
     path: Path,
-    model: ProprioceptiveEstimatorActorCritic,
+    model: ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic,
     optimizer: torch.optim.Optimizer,
     cfg: AutonomousTrainConfig,
     rollout: int,
     samples: int,
     stage: int,
     metrics: dict,
+    wm_optimizer: torch.optim.Optimizer | None = None,
 ) -> None:
     payload = {
-        'schema': 'serpworm_autonomous_v8' if cfg.task.diverse_v8 else ('serpworm_autonomous_v7' if cfg.task.curved_pipes else 'serpworm_autonomous_v6'),
+        'schema': _schema_name(cfg),
+        'arch': cfg.arch.lower(),
+        'wm_config': asdict(model.cfg) if isinstance(model, ProprioWorldModelActorCritic) else None,
         'model': model.state_dict(),
         'optimizer': optimizer.state_dict(),
+        'wm_optimizer': wm_optimizer.state_dict() if wm_optimizer is not None else None,
         'frame_size': model.frame_size,
         'history_len': model.history_len,
         'privileged_size': model.privileged_size,
@@ -144,15 +178,40 @@ def train_autonomous(
         seed=cfg.seed,
         noise=True,
     )
-    model = ProprioceptiveEstimatorActorCritic(
-        frame_size=env.frame_size,
-        history_len=env.history_len,
-        privileged_size=env.privileged_size,
-        est_size=env.est_size,
-        action_size=env.action_size,
-        initial_std=cfg.initial_std,
-    ).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+    is_flexwm = cfg.arch.lower() == 'flexwm'
+    if is_flexwm:
+        wm_cfg = WorldModelConfig(
+            imagine_horizon=int(cfg.wm_horizon),
+            plan_horizon=int(cfg.plan_horizon),
+            num_experts=int(cfg.moe_experts),
+            moe_bal_coef=float(cfg.moe_bal_coef),
+            moe_z2_coef=float(cfg.moe_z2_coef),
+            rec_coef=float(cfg.wm_rec_coef),
+        )
+        model: ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic = ProprioWorldModelActorCritic(
+            frame_size=env.frame_size,
+            history_len=env.history_len,
+            privileged_size=env.privileged_size,
+            est_size=env.est_size,
+            action_size=env.action_size,
+            initial_std=cfg.initial_std,
+            config=wm_cfg,
+        ).to(device)
+        optimizer = torch.optim.Adam(model.policy_parameters(), lr=cfg.lr, eps=1e-5)
+        wm_optimizer: torch.optim.Optimizer | None = torch.optim.Adam(
+            model.world_model_parameters(), lr=cfg.wm_lr, eps=1e-5
+        )
+    else:
+        model = ProprioceptiveEstimatorActorCritic(
+            frame_size=env.frame_size,
+            history_len=env.history_len,
+            privileged_size=env.privileged_size,
+            est_size=env.est_size,
+            action_size=env.action_size,
+            initial_std=cfg.initial_std,
+        ).to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+        wm_optimizer = None
 
     start_rollout = 0
     total_samples = 0
@@ -161,11 +220,15 @@ def train_autonomous(
         model.load_state_dict(ckpt['model'])
         if 'optimizer' in ckpt:
             optimizer.load_state_dict(ckpt['optimizer'])
+        if wm_optimizer is not None and ckpt.get('wm_optimizer') is not None:
+            wm_optimizer.load_state_dict(ckpt['wm_optimizer'])
         start_rollout = int(ckpt.get('rollout', 0))
         total_samples = int(ckpt.get('samples', 0))
         env.set_stage(int(ckpt.get('stage', cfg.task.stage)))
     elif init_from is not None:
         _load_warm_start(model, init_from, device, cfg.initial_std)
+        if isinstance(model, ProprioWorldModelActorCritic):
+            model.update_ema_target(momentum=0.0)
 
     fast_model = torch.compile(model) if (cfg.compile_model and device == 'cuda') else model
     amp_ctx = (
@@ -175,7 +238,10 @@ def train_autonomous(
     )
 
     write_json(out / 'config.json', {
-        'schema': 'serpworm_autonomous_v8' if cfg.task.diverse_v8 else ('serpworm_autonomous_v7' if cfg.task.curved_pipes else 'serpworm_autonomous_v6'),
+        'schema': _schema_name(cfg),
+        'arch': cfg.arch.lower(),
+        'wm_config': asdict(model.cfg) if isinstance(model, ProprioWorldModelActorCritic) else None,
+        'param_summary': model.parameter_summary() if isinstance(model, ProprioWorldModelActorCritic) else None,
         'include_q_err': bool(cfg.task.include_q_err),
         'hardware': cfg.hardware.to_dict(),
         'task': asdict(cfg.task),
@@ -197,6 +263,11 @@ def train_autonomous(
     priv_buf = torch.empty((H, N, env.privileged_size), device=device, dtype=torch.float32)
     est_buf = torch.empty((H, N, env.est_size), device=device, dtype=torch.float32)
     lat_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32)
+    act_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32) if is_flexwm else None
+    mu_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32) if is_flexwm else None
+    risk_buf = torch.empty((H, N, 3), device=device, dtype=torch.float32) if is_flexwm else None
+    next_risk_buf = torch.empty((H, N, 3), device=device, dtype=torch.float32) if is_flexwm else None
+    cur_risk = torch.zeros((N, 3), device=device, dtype=torch.float32) if is_flexwm else None
     rew_buf = torch.empty((H, N), device=device, dtype=torch.float32)
     val_buf = torch.empty((H, N), device=device, dtype=torch.float32)
     nval_buf = torch.empty((H, N), device=device, dtype=torch.float32)
@@ -259,6 +330,8 @@ def train_autonomous(
         b_ten = torch.zeros(nb, device=device, dtype=torch.float64)
         b_wall = torch.zeros(nb, device=device, dtype=torch.float64)
         b_slip = torch.zeros(nb, device=device, dtype=torch.float64)
+        b_rlock = torch.zeros(nb, device=device, dtype=torch.float64)
+        has_rlock = False
         min_strip_z_roll = 1.0
         guard_totals = torch.zeros(len(guard_names), device=device, dtype=torch.long)
 
@@ -266,7 +339,11 @@ def train_autonomous(
             for t in range(H):
                 model.obs_norm.update(obs[:, -1, :])
                 model.priv_norm.update(priv)
-                act, latent, _lp, val = fast_model.sample(obs, priv)
+                if is_flexwm:
+                    act, latent, _lp, val, det_act = fast_model.sample_with_mean(obs, priv)
+                else:
+                    act, latent, _lp, val = fast_model.sample(obs, priv)
+                    det_act = None
                 nobs, npriv, nest, rew, term, trunc, tobs, tpriv, info = env.step(act)
                 nv = fast_model.value(tobs, tpriv)
 
@@ -274,6 +351,21 @@ def train_autonomous(
                 priv_buf[t] = priv
                 est_buf[t] = est_tgt
                 lat_buf[t] = latent
+                if is_flexwm:
+                    assert (
+                        act_buf is not None
+                        and mu_buf is not None
+                        and risk_buf is not None
+                        and next_risk_buf is not None
+                        and cur_risk is not None
+                        and det_act is not None
+                    )
+                    act_buf[t] = act
+                    mu_buf[t] = det_act
+                    risk_buf[t] = cur_risk
+                    next_risk = compute_risk_targets(info['wall_mean_n'], info['slip'], info['clearance'])
+                    next_risk_buf[t] = next_risk
+                    cur_risk = torch.where((term | trunc)[:, None], 0.0, next_risk)
                 rew_buf[t] = rew
                 val_buf[t] = val
                 nval_buf[t] = nv
@@ -324,6 +416,9 @@ def train_autonomous(
                     open_hard = (info['terrain_id'] == 0) & (~in_pipe) & (~post_pipe)
                     masks = (open_hard & moving, in_pipe & moving, post_pipe & moving, on_soil & moving)
                 arc_buckets = (2, 3, 4, 5, 6, 7, 8) if cfg.task.diverse_v8 else (2, 3, 4)
+                rlock_t = info.get('ratchet_lock_pct')
+                if rlock_t is not None:
+                    has_rlock = True
                 for bi, mk in enumerate(masks):
                     mf = mk.to(torch.float64)
                     b_cnt[bi].add_(mf.sum())
@@ -334,6 +429,8 @@ def train_autonomous(
                     b_ten[bi].add_((info['ten_act'] * mf).sum())
                     b_wall[bi].add_((info['wall_mean_n'] * mf).sum())
                     b_slip[bi].add_((info['slip'] * mf).sum())
+                    if rlock_t is not None:
+                        b_rlock[bi].add_((rlock_t * 100.0 * mf).sum())
                 for gi, gname in enumerate(guard_names):
                     gmask = env.last_guard_reasons.get(gname)
                     if gmask is not None:
@@ -373,6 +470,17 @@ def train_autonomous(
         mb_size = max(64, total_b // cfg.minibatches)
         t_opt0 = time.monotonic()
 
+        # Precompute reference policy stats (+ once-per-rollout detached WM feature cache for FlexWM!)
+        wm_cache: WorldFeatureCache | None = None
+        if is_flexwm:
+            assert isinstance(model, ProprioWorldModelActorCritic)
+            c_ctx = torch.empty((total_b, model.ctx_in), device=device, dtype=torch.float32)
+            c_h = torch.empty((total_b, model.deter_dim), device=device, dtype=torch.float32)
+            c_z = torch.empty((total_b, model.latent_dim), device=device, dtype=torch.float32)
+            c_est = torch.empty((total_b, model.est_size), device=device, dtype=torch.float32)
+            c_fwm = torch.empty((total_b, model.f_wm_dim), device=device, dtype=torch.float32)
+            c_skip_empty = torch.empty((total_b, 0), device=device, dtype=torch.float32)
+
         with torch.no_grad():
             f_logp = torch.empty(total_b, device=device, dtype=torch.float32)
             f_val = torch.empty(total_b, device=device, dtype=torch.float32)
@@ -381,18 +489,46 @@ def train_autonomous(
             for start in range(0, total_b, mb_size):
                 end = min(total_b, start + mb_size)
                 with amp_ctx():
-                    lp_ref, _, v_ref, loc_ref, std_ref, _ = fast_model.evaluate_full_dist(
-                        f_obs[start:end], f_priv[start:end], f_lat[start:end]
-                    )
+                    if is_flexwm:
+                        assert isinstance(model, ProprioWorldModelActorCritic)
+                        wc_mb = model.cache_world_features(f_obs[start:end], include_raw_skip=False)
+                        c_ctx[start:end] = wc_mb.ctx_enc.float()
+                        c_h[start:end] = wc_mb.h.float()
+                        c_z[start:end] = wc_mb.z.float()
+                        c_est[start:end] = wc_mb.est_pred.float()
+                        c_fwm[start:end] = wc_mb.f_wm.float()
+                        lp_ref, _, v_ref, loc_ref, std_ref, _, _ = fast_model.evaluate_from_world_cache(
+                            f_obs[start:end], f_priv[start:end], f_lat[start:end], wc_mb
+                        )
+                    else:
+                        lp_ref, _, v_ref, loc_ref, std_ref, _ = fast_model.evaluate_full_dist(
+                            f_obs[start:end], f_priv[start:end], f_lat[start:end]
+                        )
                 f_logp[start:end] = lp_ref.float()
                 f_val[start:end] = v_ref.float()
                 if start < base_b:
                     o_end = min(base_b, end)
                     f_loc[start:o_end] = loc_ref[:o_end - start]
                     f_std[start:o_end] = std_ref[:o_end - start]
+        if is_flexwm:
+            wm_cache = WorldFeatureCache(
+                ctx_enc=c_ctx,
+                h=c_h,
+                z=c_z,
+                est_pred=c_est,
+                f_wm=c_fwm,
+                raw_skip=c_skip_empty,
+            )
 
         opt_stats = torch.zeros(8, device=device, dtype=torch.float64)
         opt_steps = 0
+        moe_usage_acc = (
+            torch.zeros(model.cfg.num_experts, device=device, dtype=torch.float64)
+            if isinstance(model, ProprioWorldModelActorCritic)
+            else None
+        )
+        moe_ent_acc = torch.zeros((), device=device, dtype=torch.float64)
+        moe_z2_acc = torch.zeros((), device=device, dtype=torch.float64)
         half_mb = max(1, min(base_b, mb_size // 2))
         stop_early = False
         for ep in range(cfg.epochs):
@@ -416,9 +552,16 @@ def train_autonomous(
                     k_sub = sub.shape[0]
 
                 with amp_ctx():
-                    new_logp_r, ent_r, new_val_r, loc_r, std_r, est_r = fast_model.evaluate_full_dist(
-                        f_obs[idx], f_priv[idx], f_lat[idx]
-                    )
+                    if is_flexwm:
+                        assert wm_cache is not None
+                        new_logp_r, ent_r, new_val_r, loc_r, std_r, est_r, router_w_r = fast_model.evaluate_from_world_cache(
+                            f_obs[idx], f_priv[idx], f_lat[idx], wm_cache.index_select(idx)
+                        )
+                    else:
+                        new_logp_r, ent_r, new_val_r, loc_r, std_r, est_r = fast_model.evaluate_full_dist(
+                            f_obs[idx], f_priv[idx], f_lat[idx]
+                        )
+                        router_w_r = None
 
                 new_logp = new_logp_r.float()
                 ent = ent_r.float()
@@ -447,26 +590,51 @@ def train_autonomous(
                 v_loss = 0.5 * torch.maximum((new_val - f_ret[idx]).square(), (val_clip - f_ret[idx]).square()).mean()
                 ent_mean = ent[:k_sub].mean()
 
-                # Supervised proprioceptive EstNet loss on both orig + mirrored halves
+                # Supervised proprioceptive EstNet loss (for legacy estnet; FlexWM updates world model separately!)
                 est_loss = F.smooth_l1_loss(est_pred, f_est[idx], beta=0.15)
                 est_w = cfg.est_coef * (0.5 if env.stage >= 3 else 1.0)
-                loss = pol_loss + cfg.value_coef * v_loss + est_w * est_loss - ent_coef * ent_mean
+                if is_flexwm:
+                    loss = pol_loss + cfg.value_coef * v_loss - ent_coef * ent_mean
+                else:
+                    loss = pol_loss + cfg.value_coef * v_loss + est_w * est_loss - ent_coef * ent_mean
 
                 if cfg.symmetry_aug:
                     # Enforce mirror equivariance directly on unsquashed Gaussian loc (prevents tanh saturation drift!)
                     loc_orig, loc_mirr = loc[:k_sub], loc[k_sub:]
                     loc_tgt = loc_orig[:, sym_perm] * sym_sign
-                    est_orig, est_mirr = est_pred[:k_sub], est_pred[k_sub:]
                     sym_loss = (
                         (loc_mirr - loc_tgt).square().mean()
                         + 0.25 * (new_val[k_sub:] - new_val[:k_sub]).square().mean()
-                        + 0.25 * (est_mirr - est_orig * est_sym_sign).square().mean()
                     )
+                    if not is_flexwm:
+                        est_orig, est_mirr = est_pred[:k_sub], est_pred[k_sub:]
+                        sym_loss = sym_loss + 0.25 * (est_mirr - est_orig * est_sym_sign).square().mean()
                     loss = loss + 0.50 * sym_loss
+
+                if is_flexwm and router_w_r is not None:
+                    assert isinstance(model, ProprioWorldModelActorCritic) and moe_usage_acc is not None
+                    router_orig = router_w_r[:k_sub].float()
+                    p_bar = router_orig.mean(dim=0)
+                    moe_bal_loss = float(model.cfg.num_experts) * p_bar.square().sum() - 1.0
+                    loss = loss + float(model.cfg.moe_bal_coef) * moe_bal_loss
+                    if cfg.symmetry_aug:
+                        router_mirr = router_w_r[k_sub:].float()
+                        moe_z2_loss = (router_mirr - router_orig.detach()).square().mean()
+                        loss = loss + float(model.cfg.moe_z2_coef) * moe_z2_loss
+                        moe_z2_mb = (router_mirr - router_orig).abs().mean().detach()
+                    else:
+                        moe_z2_mb = torch.zeros((), device=device, dtype=torch.float32)
+                    with torch.no_grad():
+                        moe_usage_acc.add_(p_bar.detach().to(torch.float64))
+                        r_ent = -(router_orig * router_orig.clamp_min(1e-8).log()).sum(dim=-1).mean()
+                        r_ent_norm = r_ent / max(math.log(max(model.cfg.num_experts, 2)), 1e-6)
+                        moe_ent_acc.add_(r_ent_norm.detach().to(torch.float64))
+                        moe_z2_acc.add_(moe_z2_mb.to(torch.float64))
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+                grad_params = model.policy_parameters() if is_flexwm else model.parameters()
+                nn.utils.clip_grad_norm_(grad_params, cfg.max_grad_norm)
                 optimizer.step()
                 model.logstd.data.clamp_(-2.6, logstd_ceil)
 
@@ -484,6 +652,87 @@ def train_autonomous(
                     break
             if stop_early:
                 break
+
+        # Dedicated multi-step K-horizon (default 1.0 s) FlexWM world-model optimization (strict WMR separation)
+        wm_summary: dict[str, float] | None = None
+        if is_flexwm and wm_optimizer is not None and H > cfg.wm_horizon:
+            assert isinstance(model, ProprioWorldModelActorCritic)
+            assert act_buf is not None and mu_buf is not None and risk_buf is not None and next_risk_buf is not None
+            done_buf = term_buf | trunc_buf
+            wm_acc = torch.zeros(12, device=device, dtype=torch.float64)
+            wm_steps = 0
+            # Smooth EMA momentum & closed-loop rollout warmup over rollouts 1..20 (resume-safe!)
+            warmup_ramp = min(1.0, max(0.0, (rollout - 1) / 20.0))
+            ema_m = 0.95 + (model.cfg.ema_momentum - 0.95) * warmup_ramp
+            cl_scale = warmup_ramp
+            wm_params = model.world_model_parameters()
+            per_ep_chunks = max(16, cfg.wm_chunks // 2) if cfg.symmetry_aug else max(16, cfg.wm_chunks)
+            for _wm_ep in range(max(1, cfg.wm_epochs)):
+                chunks = extract_valid_sequence_chunks(
+                    obs_buf, act_buf, est_buf, risk_buf, rew_buf, done_buf,
+                    horizon=cfg.wm_horizon, max_chunks=per_ep_chunks,
+                    next_risk_buf=next_risk_buf, det_act_buf=mu_buf,
+                )
+                if chunks is None:
+                    break
+                if cfg.symmetry_aug:
+                    m_chunks = mirror_world_model_chunks(chunks, include_q_err=cfg.task.include_q_err)
+                    chunks = {k: torch.cat((chunks[k], m_chunks[k]), dim=0) for k in chunks}
+                m_tot = chunks['obs_seq_chunks'].shape[0]
+                wm_perm = torch.randperm(m_tot, device=device)
+                wm_mb = max(16, min(m_tot, int(cfg.wm_mb_size)))
+                for ws0 in range(0, m_tot, wm_mb):
+                    widx = wm_perm[ws0 : ws0 + wm_mb]
+                    with amp_ctx():
+                        wm_loss, wm_m = model.compute_world_model_losses(
+                            chunks['obs_seq_chunks'][widx],
+                            chunks['actions'][widx],
+                            chunks['est_targets'][widx],
+                            risk_targets=chunks['risk_targets'][widx],
+                            rew_targets=chunks['rew_targets'][widx],
+                            valid_mask=chunks['valid_mask'][widx],
+                            det_actions=chunks['det_actions'][widx] if 'det_actions' in chunks else None,
+                            next_risk_targets=chunks['next_risk_targets'][widx] if 'next_risk_targets' in chunks else None,
+                            valid_incl_term=chunks['valid_incl_term'][widx] if 'valid_incl_term' in chunks else None,
+                            cl_coef_scale=cl_scale,
+                        )
+                    wm_optimizer.zero_grad(set_to_none=True)
+                    wm_loss.backward()
+                    nn.utils.clip_grad_norm_(wm_params, cfg.max_grad_norm)
+                    wm_optimizer.step()
+                    model.update_ema_target(momentum=ema_m)
+                    wm_acc.add_(torch.stack((
+                        wm_m['wm_total_loss'],
+                        wm_m['cdp_loss'],
+                        wm_m['fut_est_loss'],
+                        wm_m['fut_risk_loss'],
+                        wm_m['fut_rew_loss'],
+                        wm_m['latent_act_loss'],
+                        wm_m['vx_mae_k1'] * vx_scale_mm,
+                        wm_m['vx_mae_kmid'] * vx_scale_mm,
+                        wm_m['vx_mae_kend'] * vx_scale_mm,
+                        wm_m['cl_vx_mae_kend'] * vx_scale_mm,
+                        wm_m['risk_spike_mae'],
+                        wm_m['clearance_risk_mae'],
+                    )).to(torch.float64))
+                    wm_steps += 1
+            if wm_steps > 0:
+                wvals = (wm_acc / float(wm_steps)).cpu().tolist()
+                wm_summary = {
+                    'wm_loss': round(wvals[0], 4),
+                    'cdp_loss': round(wvals[1], 4),
+                    'fut_est_loss': round(wvals[2], 4),
+                    'fut_risk_loss': round(wvals[3], 4),
+                    'fut_rew_loss': round(wvals[4], 4),
+                    'latent_act_loss': round(wvals[5], 4),
+                    'vx_mae_0.1s_mm_s': round(wvals[6], 2),
+                    'vx_mae_0.5s_mm_s': round(wvals[7], 2),
+                    'vx_mae_1.0s_mm_s': round(wvals[8], 2),
+                    'cl_vx_mae_1.0s_mm_s': round(wvals[9], 2),
+                    'risk_spike_mae': round(wvals[10], 4),
+                    'clearance_risk_mae': round(wvals[11], 4),
+                    'cl_coef': round(float(model.cfg.cl_rollout_coef) * cl_scale, 4),
+                }
 
         if device == 'cuda':
             torch.cuda.synchronize()
@@ -509,7 +758,9 @@ def train_autonomous(
         total_guards = int(term_buf.sum().item())
         guard_counts = {gname: int(val) for gname, val in zip(guard_names, guard_totals.cpu().tolist())}
 
-        bc, bvx, byw, bte, bwl, bsl = (x.cpu().tolist() for x in (b_cnt, b_vx, b_yaw, b_ten, b_wall, b_slip))
+        bc, bvx, byw, bte, bwl, bsl, brl = (
+            x.cpu().tolist() for x in (b_cnt, b_vx, b_yaw, b_ten, b_wall, b_slip, b_rlock)
+        )
         regimes = {}
         for bi, bname in enumerate(b_names):
             if bc[bi] > 0:
@@ -519,9 +770,10 @@ def train_autonomous(
                     'ten_act': round(bte[bi] / bc[bi], 2),
                     'wall_n': round(bwl[bi] / bc[bi], 2),
                     'slip_mm_s': round(bsl[bi] / bc[bi] * 1000.0, 1),
+                    'ratchet_lock_pct': round(brl[bi] / bc[bi], 1) if has_rlock else None,
                 }
 
-        rec = {
+        rec: dict = {
             'rollout': rollout,
             'samples': total_samples,
             'stage': env.stage,
@@ -536,11 +788,24 @@ def train_autonomous(
             'est_vx_mae_mm_s': round(est_vx_mae, 2),
             'est_wall_mae': round(est_wall_mae, 3),
             'est_drag_mae': round(est_drag_mae, 3),
+            'world_model': wm_summary,
             'min_strip_z_mm': round(min_strip_z_roll * 1000.0, 1) if (cfg.task.curved_pipes or cfg.task.diverse_v8) else None,
             'guards': total_guards,
             'guard_breakdown': guard_counts,
             'regimes': regimes,
         }
+        if is_flexwm and isinstance(model, ProprioWorldModelActorCritic) and moe_usage_acc is not None:
+            denom = float(max(1, opt_steps))
+            rec['moe_usage'] = [round(float(v), 4) for v in (moe_usage_acc / denom).cpu().tolist()]
+            rec['moe_entropy'] = round(float((moe_ent_acc / denom).item()), 4)
+            rec['moe_z2_diff'] = round(float((moe_z2_acc / denom).item()), 5)
+            if model.wm_gate is not None:
+                g_abs = torch.tanh(model.wm_gate.detach()).abs()
+                rec['wm_gate_abs_mean'] = round(float(g_abs.mean().item()), 4)
+                rec['wm_gate_max'] = round(float(g_abs.max().item()), 4)
+            else:
+                rec['wm_gate_abs_mean'] = None
+                rec['wm_gate_max'] = None
         history_log.append(rec)
 
         pipe_keys = {'pipe', 'straight', 'bend90', 'scurve', 'L_duct', 'str', 'b90', 'scv', 'L90', 'U180', 'tap', 'Z2L', 'W3'}
@@ -556,19 +821,31 @@ def train_autonomous(
                 for k, v in regimes.items()
             )
         sz_str = f" sz={min_strip_z_roll*1000.0:.0f}mm" if (cfg.task.curved_pipes or cfg.task.diverse_v8) else ""
+        wm_str = (
+            f" wm(cdp={wm_summary['cdp_loss']:.3f},v0.1={wm_summary['vx_mae_0.1s_mm_s']:.1f},"
+            f"v0.5={wm_summary['vx_mae_0.5s_mm_s']:.1f},v1.0={wm_summary['vx_mae_1.0s_mm_s']:.1f})"
+            if wm_summary is not None
+            else ""
+        )
+        moe_str = (
+            f" moe(H={rec['moe_entropy']:.2f},g={rec['wm_gate_abs_mean']:.2f})"
+            if is_flexwm and rec.get('wm_gate_abs_mean') is not None
+            else ""
+        )
+        arch_tag = 'FlexWM' if is_flexwm else ('65D' if cfg.task.include_q_err else '51D')
         print(
-            f"[r{rollout:04d}|S{env.stage}|{'65D' if cfg.task.include_q_err else '51D'}] "
+            f"[r{rollout:04d}|S{env.stage}|{arch_tag}] "
             f"rew={mean_rew:+.4f} sps={sps:.0f} kl={mean_kl:.4f} std={rec['std_mean']:.2f} "
-            f"est(v={est_vx_mae:.1f}mm/s,w={est_wall_mae:.2f},d={est_drag_mae:.2f}) g={total_guards}{sz_str} | {reg_str}",
+            f"est(v={est_vx_mae:.1f}mm/s,w={est_wall_mae:.2f},d={est_drag_mae:.2f}){wm_str}{moe_str} g={total_guards}{sz_str} | {reg_str}",
             flush=True,
         )
 
-        save_v6_checkpoint(out / 'latest.pt', model, optimizer, cfg, rollout, total_samples, env.stage, rec)
+        save_v6_checkpoint(out / 'latest.pt', model, optimizer, cfg, rollout, total_samples, env.stage, rec, wm_optimizer=wm_optimizer)
         if mean_rew > best_reward:
             best_reward = mean_rew
-            save_v6_checkpoint(out / 'best.pt', model, optimizer, cfg, rollout, total_samples, env.stage, rec)
+            save_v6_checkpoint(out / 'best.pt', model, optimizer, cfg, rollout, total_samples, env.stage, rec, wm_optimizer=wm_optimizer)
         if cfg.eval_every > 0 and rollout % cfg.eval_every == 0:
-            save_v6_checkpoint(out / f'ckpt_r{rollout:04d}.pt', model, optimizer, cfg, rollout, total_samples, env.stage, rec)
+            save_v6_checkpoint(out / f'ckpt_r{rollout:04d}.pt', model, optimizer, cfg, rollout, total_samples, env.stage, rec, wm_optimizer=wm_optimizer)
         write_json(out / 'progress.json', {
             'elapsed_s': round(time.monotonic() - t_start, 1),
             'latest': rec,
@@ -578,11 +855,24 @@ def train_autonomous(
     return {'out': str(out), 'elapsed_s': round(time.monotonic() - t_start, 1), 'latest': history_log[-1] if history_log else None}
 
 
-def main(argv=None) -> None:
-    p = argparse.ArgumentParser(description='SerpWorm-RL v6 Mode-Free Pure-Proprioceptive Autonomous Phase-Transition Trainer')
+def build_train_config_from_cli(argv=None) -> tuple[AutonomousTrainConfig, argparse.Namespace]:
+    p = argparse.ArgumentParser(description='SerpWorm-RL Mode-Free Pure-Proprioceptive Autonomous Phase-Transition Trainer (v6-v9.1)')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--resume', type=Path, default=None)
     p.add_argument('--init-from', type=Path, default=None, help='Warm-start Actor+EstNet+Critic prefix from prior checkpoint')
+    p.add_argument('--hardware-preset', choices=('v5_realistic', 'v9_needle_clutch'), default='v5_realistic',
+                   help='Hardware physics profile (v5_realistic legacy vs v9_needle_clutch Option-1 calibrated)')
+    p.add_argument('--arch', choices=('estnet', 'flexwm'), default='estnet', help='Policy architecture: legacy estnet (v6-v8) or flexwm (v9.1 1.0s CDP-RSSM + 4-Expert MoE)')
+    p.add_argument('--wm-horizon', type=int, default=10, help='FlexWM imagination horizon K (10 @ 10Hz = 1.0 s)')
+    p.add_argument('--plan-horizon', type=int, default=2, help='FlexWM closed-loop deploy anticipation steps (default 2 = 0.2 s)')
+    p.add_argument('--moe-experts', type=int, default=4, help='FlexWM Soft-MoE actor expert count')
+    p.add_argument('--moe-bal-coef', type=float, default=2e-3, help='FlexWM gentle MoE load-balancing penalty weight')
+    p.add_argument('--moe-z2-coef', type=float, default=0.05, help='FlexWM Z2 router mirror invariance penalty weight')
+    p.add_argument('--wm-lr', type=float, default=3e-4, help='FlexWM dedicated world-model optimizer learning rate')
+    p.add_argument('--wm-epochs', type=int, default=2, help='FlexWM world-model chunk passes per rollout')
+    p.add_argument('--wm-chunks', type=int, default=4096, help='FlexWM sequence chunks sampled per world-model epoch')
+    p.add_argument('--wm-mb-size', type=int, default=512, help='FlexWM world-model minibatch size')
+    p.add_argument('--wm-rec-coef', type=float, default=0.0, help='Optional step-1 sensor decoder weight (0.0 = decoder-free Dreamer-CDP)')
     p.add_argument('--start-stage', type=int, default=1, help='Initial curriculum stage (e.g. 2 when warm-starting)')
     p.add_argument('--initial-std', type=float, default=0.45)
     p.add_argument('--include-q-err', action=argparse.BooleanOptionalAction, default=False, help='Ablation: add 14D pure-software q_target-q (65D vs 51D)')
@@ -607,10 +897,13 @@ def main(argv=None) -> None:
     p.add_argument('--dr-ramp-rollouts', type=int, default=20)
     p.add_argument('--eval-every', type=int, default=25)
     p.add_argument('--vx-min-mm-s', type=float, default=35.0)
-    p.add_argument('--vx-max-mm-s', type=float, default=175.0)
+    p.add_argument('--vx-max-mm-s', type=float, default=None,
+                   help='Max forward speed command (mm/s); defaults to preset value (175.0 for v5_realistic, 135.0 for v9_needle_clutch)')
     p.add_argument('--wz-max-rad-s', type=float, default=0.26)
-    p.add_argument('--delta-step-scale', type=float, default=0.50)
-    p.add_argument('--yaw-slew-rad-s', type=float, default=6.8)
+    p.add_argument('--delta-step-scale', type=float, default=None,
+                   help='Per-step delta action scale; defaults to preset value (0.50 for v5_realistic, 0.35 for v9_needle_clutch)')
+    p.add_argument('--yaw-slew-rad-s', type=float, default=None,
+                   help='Override yaw slew rate limit (rad/s); defaults to preset value (6.8 for v5_realistic, 4.5 for v9_needle_clutch)')
     p.add_argument('--est-coef', type=float, default=1.0)
     p.add_argument('--lr', type=float, default=5e-4)
     p.add_argument('--target-kl', type=float, default=0.015)
@@ -620,11 +913,26 @@ def main(argv=None) -> None:
     p.add_argument('--symmetry-aug', action=argparse.BooleanOptionalAction, default=True)
     args = p.parse_args(argv)
 
-    hw = HardwareConfig.v5_realistic(
-        tendon_pairing='independent_10d', terrain='hard', ratchet_backlash_deg=10.0,
-        wheel_rolling=args.wheel_rolling,
-    )
-    hw.yaw_slew_rad_s = float(args.yaw_slew_rad_s)
+    if args.hardware_preset == 'v9_needle_clutch':
+        hw = HardwareConfig.v9_needle_clutch(
+            tendon_pairing='independent_10d',
+            terrain='hard',
+            wheel_rolling=args.wheel_rolling,
+        )
+        if args.yaw_slew_rad_s is not None:
+            hw.yaw_slew_rad_s = float(args.yaw_slew_rad_s)
+        vx_max_default = 135.0
+        delta_step_default = 0.35
+        dr = DomainRandConfig.v9_needle_clutch(enabled=False, dr_ramp_rollouts=int(args.dr_ramp_rollouts))
+    else:
+        hw = HardwareConfig.v5_realistic(
+            tendon_pairing='independent_10d', terrain='hard', ratchet_backlash_deg=10.0,
+            wheel_rolling=args.wheel_rolling,
+        )
+        hw.yaw_slew_rad_s = float(6.8 if args.yaw_slew_rad_s is None else args.yaw_slew_rad_s)
+        vx_max_default = 175.0
+        delta_step_default = 0.50
+        dr = DomainRandConfig(enabled=False, dr_ramp_rollouts=int(args.dr_ramp_rollouts))
     hw.strip_node_contact = bool((args.curved_pipes or args.diverse_v8) if args.strip_node_contact is None else args.strip_node_contact)
     hw.strip_thin_shell_compat = bool(args.strip_thin_shell)
     hw.strip_prestress_frac = float(args.strip_prestress)
@@ -638,9 +946,9 @@ def main(argv=None) -> None:
         diverse_v8=bool(args.diverse_v8),
         episode_seconds=float(args.episode_seconds),
         vx_min_mm_s=float(args.vx_min_mm_s),
-        vx_max_mm_s=float(args.vx_max_mm_s),
+        vx_max_mm_s=float(vx_max_default if args.vx_max_mm_s is None else args.vx_max_mm_s),
         wz_max_rad_s=float(args.wz_max_rad_s),
-        delta_step_scale=float(args.delta_step_scale),
+        delta_step_scale=float(delta_step_default if args.delta_step_scale is None else args.delta_step_scale),
         stage=int(args.start_stage),
     )
     if args.curved_probs is not None:
@@ -653,18 +961,26 @@ def main(argv=None) -> None:
         if len(vp) != 10:
             raise ValueError('--v8-probs expects 10 comma-separated floats')
         task.diverse_v8_probs = vp
-    dr = DomainRandConfig(enabled=False, dr_ramp_rollouts=int(args.dr_ramp_rollouts))
     reward = AutonomousRewardConfig()
     if args.work_weight is not None:
         reward.work_weight = float(args.work_weight)
     cfg = AutonomousTrainConfig(
         hardware=hw, task=task, dr=dr, reward=reward,
+        arch=args.arch, wm_horizon=args.wm_horizon, plan_horizon=args.plan_horizon,
+        moe_experts=args.moe_experts, moe_bal_coef=args.moe_bal_coef, moe_z2_coef=args.moe_z2_coef,
+        wm_lr=args.wm_lr, wm_epochs=args.wm_epochs,
+        wm_chunks=args.wm_chunks, wm_mb_size=args.wm_mb_size, wm_rec_coef=args.wm_rec_coef,
         envs=args.envs, horizon=args.horizon, minibatches=args.minibatches, rollouts=args.rollouts,
         stage2_rollout=args.stage2_rollout, stage3_rollout=args.stage3_rollout,
         eval_every=args.eval_every, est_coef=args.est_coef,
         lr=args.lr, target_kl=args.target_kl, initial_std=args.initial_std, seed=args.seed,
         plate_solver=args.plate_solver, amp_bf16=args.amp, symmetry_aug=args.symmetry_aug,
     )
+    return cfg, args
+
+
+def main(argv=None) -> None:
+    cfg, args = build_train_config_from_cli(argv)
     train_autonomous(cfg, args.out, resume=args.resume, init_from=args.init_from)
 
 

@@ -29,7 +29,7 @@ if str(SRC) not in sys.path:
 from serpworm.config import DomainRandConfig, HardwareConfig
 from serpworm.envs.autonomous_env import AutonomousPhaseEnv, AutonomousTaskConfig
 from serpworm.rl.him_dreamwaq import GroupEquivariantPolicyWrapper
-from serpworm.rl.models import ProprioceptiveEstimatorActorCritic
+from serpworm.rl.world_model import build_autonomous_model_from_ckpt
 
 
 def build_steady_tracks() -> list[dict]:
@@ -85,15 +85,7 @@ def load_ckpt_and_model(ckpt_path: Path, device: str):
     t_fields = {f.name for f in dc_fields(AutonomousTaskConfig)}
     td = {k: v for k, v in ckpt['task'].items() if k in t_fields}
 
-    model = ProprioceptiveEstimatorActorCritic(
-        frame_size=int(ckpt['frame_size']),
-        history_len=int(ckpt['history_len']),
-        privileged_size=int(ckpt['privileged_size']),
-        est_size=int(ckpt.get('est_size', 7)),
-        action_size=int(ckpt['action_size']),
-    ).to(device)
-    model.load_state_dict(ckpt['model'])
-    model.eval()
+    model = build_autonomous_model_from_ckpt(ckpt, device=device)
     return ckpt, hw, td, model
 
 

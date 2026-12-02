@@ -23,11 +23,13 @@ from torch import nn
 __all__ = [
     'ReboundFitResult',
     'SlopeContactParams',
+    'TwoMassTiltResult',
     'CapstanFitResult',
     'ActuatorTrainResult',
     'ActuatorNet',
     'fit_rebound_rayleigh_beta',
     'fit_slope_contact_params',
+    'fit_two_mass_tilt_clutch',
     'fit_capstan_from_pull_release',
     'build_actuator_features',
     'train_actuator_net',
@@ -307,6 +309,114 @@ def fit_slope_contact_params(
         wheel_mu_std=float(np.std(mu_k_samples, ddof=1)) if mu_k_samples.size > 1 else 0.0,
         wheel_static_mu_ratio_std=float(np.std(ratio_samples, ddof=1)) if ratio_samples.size > 1 else 0.0,
         n_trials=int(max(angles.size, f_stat.size, f_kin.size)),
+        warnings=tuple(warnings_list),
+    )
+
+
+@dataclass(frozen=True)
+class TwoMassTiltResult:
+    """Separated rubber-tire rolling hysteresis ``C_rr_tire`` and needle-clutch drag ``T_0``.
+
+    Identified via ordinary least squares on two-mass (or multi-mass) tilt-board trials:
+      ``m_i * g * sin(theta_i) = C_rr_tire * (m_i * g * cos(theta_i)) + (n_wheels / r) * T_0``.
+    """
+
+    wheel_rolling: float
+    wheel_clutch_drag_nm: float
+    clutch_force_intercept_n: float
+    c_eff_at_min_mass: float
+    c_eff_at_max_mass: float
+    r2: float
+    force_rmse_n: float
+    n_trials: int
+    n_wheels: int
+    wheel_radius_m: float
+    warnings: tuple[str, ...] = ()
+
+    def to_hardware_overrides(self) -> dict[str, float]:
+        """Return exact ``HardwareConfig`` keyword overrides."""
+        return {
+            'wheel_rolling': self.wheel_rolling,
+            'wheel_clutch_drag_nm': self.wheel_clutch_drag_nm,
+        }
+
+
+def fit_two_mass_tilt_clutch(
+    masses_kg: Sequence[float] | np.ndarray,
+    roll_angles_deg: Sequence[float] | np.ndarray,
+    *,
+    n_wheels: int = 20,
+    wheel_radius_m: float = 0.018,
+    g: float = 9.80665,
+) -> TwoMassTiltResult:
+    """Separate load-dependent tire rolling ``C_rr_tire`` from constant clutch drag ``T_0``.
+
+    At breakaway tilt angle ``theta_i`` for total mass ``m_i`` on ``n_wheels`` passive wheels
+    of radius ``r``:
+      ``F_par = m_i * g * sin(theta_i) = C_rr_tire * (m_i * g * cos(theta_i)) + (n_wheels / r) * T_0``.
+    Requires at least two distinct masses (e.g., unweighted 2.76 kg and +1.5 kg ballast).
+    """
+    nw = int(n_wheels)
+    wrad = float(wheel_radius_m)
+    grav = float(g)
+    if nw < 1 or wrad <= 0.0 or grav <= 0.0:
+        raise ValueError('n_wheels >= 1, wheel_radius_m > 0, and g > 0 are required')
+
+    m_arr = np.asarray(masses_kg, dtype=np.float64).reshape(-1)
+    a_arr = np.asarray(roll_angles_deg, dtype=np.float64).reshape(-1)
+    if m_arr.size != a_arr.size or m_arr.size < 2:
+        raise ValueError('masses_kg and roll_angles_deg must be 1D sequences of equal length >= 2')
+    if not (np.all(np.isfinite(m_arr)) and np.all(np.isfinite(a_arr))):
+        raise ValueError('masses_kg and roll_angles_deg must contain only finite values')
+    if np.any(m_arr <= 0.0):
+        raise ValueError('masses_kg must be strictly positive')
+    if np.any((a_arr <= 0.0) | (a_arr >= 85.0)):
+        raise ValueError('roll_angles_deg must lie strictly in (0, 85) degrees')
+
+    theta = np.deg2rad(a_arr)
+    normal_n = m_arr * grav * np.cos(theta)
+    f_par = m_arr * grav * np.sin(theta)
+    if float(np.ptp(normal_n)) <= 1e-6 * max(float(np.mean(normal_n)), 1e-12):
+        raise ValueError('At least two distinct masses are required to separate C_rr_tire and T_0')
+
+    design = np.column_stack((normal_n, np.ones_like(normal_n)))
+    coef, _, _, _ = np.linalg.lstsq(design, f_par, rcond=None)
+    raw_c_rr = float(coef[0])
+    raw_f0 = float(coef[1])
+
+    warnings_list: list[str] = []
+    if raw_c_rr < 0.0:
+        warnings_list.append(f'OLS tire rolling slope {raw_c_rr:.5f} < 0; clamping to 0.0')
+    if raw_f0 < 0.0:
+        warnings_list.append(f'OLS clutch drag intercept {raw_f0:.5f} N < 0; clamping T_0 to 0.0')
+
+    wheel_rolling = max(0.0, raw_c_rr)
+    f0_n = max(0.0, raw_f0)
+    clutch_drag_nm = f0_n * wrad / float(nw)
+
+    pred = wheel_rolling * normal_n + f0_n
+    resid = f_par - pred
+    ss_res = float(np.dot(resid, resid))
+    ss_tot = float(np.sum((f_par - float(np.mean(f_par))) ** 2))
+    r2 = 1.0 - ss_res / max(ss_tot, 1e-18) if ss_tot > 1e-18 else 1.0
+    rmse = math.sqrt(ss_res / float(f_par.size))
+
+    n_min = float(np.min(m_arr)) * grav
+    n_max = float(np.max(m_arr)) * grav
+    c_eff_min = wheel_rolling + f0_n / max(n_min, 1e-12)
+    c_eff_max = wheel_rolling + f0_n / max(n_max, 1e-12)
+
+    return TwoMassTiltResult(
+        wheel_rolling=float(wheel_rolling),
+        wheel_clutch_drag_nm=float(clutch_drag_nm),
+        clutch_force_intercept_n=float(f0_n),
+        c_eff_at_min_mass=float(c_eff_min),
+        c_eff_at_max_mass=float(c_eff_max),
+        r2=float(r2),
+        force_rmse_n=float(rmse),
+        n_trials=int(m_arr.size),
+        n_wheels=nw,
+        wheel_radius_m=wrad,
         warnings=tuple(warnings_list),
     )
 

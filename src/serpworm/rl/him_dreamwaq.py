@@ -148,12 +148,29 @@ class _RightAlignedCausalConv1d(_CausalConv1d):
     """Right-aligned causal strided 1D conv extending ``_CausalConv1d`` so the newest frame ``t=H-1``
     always lands on the final output slot (zero future leakage, zero dropped recent frames for even ``H``)."""
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def __init__(self, *args, fixed_input_len: int | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fixed_left_pad: int | None = None
+        if fixed_input_len is not None:
+            self.set_fixed_input_len(fixed_input_len)
+
+    def set_fixed_input_len(self, input_len: int | None) -> None:
+        if input_len is None:
+            self._fixed_left_pad = None
+            return
         stride = self.stride[0]
         k = self.kernel_size[0]
-        # Align stride grid to x[..., -1]: for stride=2 & even length, left_pad = k - 2 preserves
-        # exact output length ceil(L / 2) while ensuring the rightmost window ends at t = L - 1.
-        left_pad = self._left_pad - 1 if (stride == 2 and k >= 2 and (x.shape[-1] % 2 == 0)) else self._left_pad
+        self._fixed_left_pad = self._left_pad - 1 if (stride == 2 and k >= 2 and (int(input_len) % 2 == 0)) else self._left_pad
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._fixed_left_pad is not None:
+            left_pad = self._fixed_left_pad
+        else:
+            stride = self.stride[0]
+            k = self.kernel_size[0]
+            # Align stride grid to x[..., -1]: for stride=2 & even length, left_pad = k - 2 preserves
+            # exact output length ceil(L / 2) while ensuring the rightmost window ends at t = L - 1.
+            left_pad = self._left_pad - 1 if (stride == 2 and k >= 2 and (int(x.shape[-1]) % 2 == 0)) else self._left_pad
         return F.conv1d(F.pad(x, (left_pad, 0)), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
 
 
