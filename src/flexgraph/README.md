@@ -13,6 +13,8 @@ Independent, zero-regression generalization of the `SerpWorm-RL` bipartite physi
 | [`solver.py`](solver.py) | Layer 3 | Lossless FP64 `GraphSchurSolver`: batched 6×6 Block-Thomas (clamped-clamped & free cantilever) + adaptive rigid Schur solve + Dirichlet fixed bases |
 | [`policy.py`](policy.py) | Layer 4 | Morphology-agnostic `TokenizedHIMDreamWaQ` (variable actuator count $N$ + fault masking) and `FiniteGroupEquivariantWrapper` (exact Reynolds averaging for arbitrary finite groups) |
 | [`env.py`](env.py) | Layers 4–5 | Closed-loop `FlexGraphEnv` (entity tokens with universal `q_err`, live fault injection, SDF arc progress) + `UniversalSafetyGuard` + `RobotManifest` export |
+| [`trainer.py`](trainer.py) | Layer 5 | Multi-morphology asymmetric PPO + HIM-DreamWaQ trainer (`FlexGraphPPOTrainer`) with round-robin/mixed scheduling, GAE truncation bootstrapping, symmetry regularization, and fault curriculum |
+| [`rust_backend.py`](rust_backend.py) | Backend | Unified `fg_ffi` C-ABI bridge (all 36 v2 symbols) with zero-crash fallback to `GraphSchurSolver` when the compiled Rust library is absent |
 
 ## Quick Start
 

@@ -7,8 +7,8 @@
 ## Table 1: Single-Segment System Identification — UTM 5-Cycle Compression & Exp 126–128 Dual-Laser Calibration
 
 **Verified Sources**:
-- [`runs/utm_validation/utm_validation_summary.json`](../../runs/utm_validation/utm_validation_summary.json)
-- [`runs/bench_exp126_128/bench_summary.json`](../../runs/bench_exp126_128/bench_summary.json)
+- `runs/utm_validation/utm_validation_summary.json`
+- `runs/bench_exp126_128/bench_summary.json`
 
 ### Markdown Table (1a: UTM 5-Cycle Axial Compression, 0–45 mm)
 
@@ -66,8 +66,8 @@ Exp.~126 & Right Only & 35.64 & 35.2 & 11.96 & 13.2 & 23.80 / 24.2 ($-0.40$) & $
 ## Table 2: Contact Formulation Comparison & RTX 5090 Fused-CUDA Throughput (`B = 1024`)
 
 **Verified Sources**:
-- [`runs/demos/contact_demo_metrics.json`](../../runs/demos/contact_demo_metrics.json) (`dt = 1.0 ms`, `E = 16`, `fused_cuda`)
-- [`runs/demos/rtx5090_arpc_benchmark.json`](../../runs/demos/rtx5090_arpc_benchmark.json) (RTX 5090, 1024 parallel 5-segment environments)
+- `runs/demos/contact_demo_metrics.json` (`dt = 1.0 ms`, `E = 16`, `fused_cuda`)
+- `runs/demos/rtx5090_arpc_benchmark.json` (RTX 5090, 1024 parallel 5-segment environments)
 
 ### Markdown Table (2a: 4-Terrain Contact Stability & Locomotion Dynamics at `dt = 1.0 ms`)
 
@@ -128,9 +128,9 @@ PyTorch \texttt{segment\_lu} & 16 & 0.50 & Kelvin & 330.52 & 31.0 & 1.00$\times$
 ## Table 3: Multi-Track RL Policy Ablation (`v6a` 51D vs `v6b` 65D vs `v6.1` 65D+Elec & `v5` Mode-Conditioned Reference)
 
 **Verified Sources**:
-- [`runs/v6_ablation_eval.json`](../../runs/v6_ablation_eval.json) (`v6a_51d_pure/best.pt` @ r116, `v6b_65d_qerr/best.pt` @ r194, plus `latest.pt` @ r200; matches `runs/v6a_51d_pure/eval_best_summary.json` & `runs/v6b_65d_qerr/eval_best_summary.json` identically)
-- [`runs/v6_1_65d_elec/eval_v6_1_all.json`](../../runs/v6_1_65d_elec/eval_v6_1_all.json) (`best.pt` @ r200, electrical Joule power `work_weight = 0.012`, `vx_overshoot_weight = 1.85`)
-- [`runs/unified_v5_hispeed_14d/eval_v5_full.json`](../../runs/unified_v5_hispeed_14d/eval_v5_full.json) (`best.pt` @ r185, mode-conditioned `snake`/`worm`/`mixed` on `arpc_hard`, `carpet`, `soft_soil`)
+- `runs/v6_ablation_eval.json` (`v6a_51d_pure/best.pt` @ r116, `v6b_65d_qerr/best.pt` @ r194, plus `latest.pt` @ r200; matches `runs/v6a_51d_pure/eval_best_summary.json` & `runs/v6b_65d_qerr/eval_best_summary.json` identically)
+- `runs/v6_1_65d_elec/eval_v6_1_all.json` (`best.pt` @ r200, electrical Joule power `work_weight = 0.012`, `vx_overshoot_weight = 1.85`)
+- `runs/unified_v5_hispeed_14d/eval_v5_full.json` (`best.pt` @ r185, mode-conditioned `snake`/`worm`/`mixed` on `arpc_hard`, `carpet`, `soft_soil`)
 
 ### Markdown Table (3a: 6-Track Mode-Free Autonomous Ablation, 28 s Deterministic Evaluation, 0% Failure Across All Policies)
 
@@ -229,8 +229,8 @@ Track & Policy & Obs & Mean $v_x$ & In-Pipe $v_x$ & Pipe Wall $F_w$ & Post-Pipe 
 ## Table 4: Continuous 3-Zone Autonomous Phase Transition (`v6b` Mode-Free vs `v5` Fixed Snake Baseline)
 
 **Verified Sources**:
-- [`runs/v6b_65d_qerr/v6b_autonomous_pipe_traj.json`](../../runs/v6b_65d_qerr/v6b_autonomous_pipe_traj.json)
-- [`runs/v6b_65d_qerr/v6b_autonomous_pipe_traj.npz`](../../runs/v6b_65d_qerr/v6b_autonomous_pipe_traj.npz) (`duration = 25.96 s`, 650 frames @ 25 Hz; Zone I Hard Floor `0.00–2.60 s`, Zone II Narrow Pipe ID 236 mm `x ∈ [-1.35, -2.35] m`, Zone III Soft Soil `x < -2.42 m`)
+- `runs/v6b_65d_qerr/v6b_autonomous_pipe_traj.json`
+- `runs/v6b_65d_qerr/v6b_autonomous_pipe_traj.npz` (`duration = 25.96 s`, 650 frames @ 25 Hz; Zone I Hard Floor `0.00–2.60 s`, Zone II Narrow Pipe ID 236 mm `x ∈ [-1.35, -2.35] m`, Zone III Soft Soil `x < -2.42 m`)
 
 ### Markdown Table 4
 
@@ -322,3 +322,35 @@ Axis & Parameter (Symbol) & Nominal (\texttt{v5\_realistic}) & Randomization Ran
 \end{tabular}
 \end{table*}
 ```
+
+---
+
+## Table 6: Option-1 Metal Needle-Clutch Physics (`v9_needle_clutch`) & FlexWM v9.1 Verified Metrics
+
+**Verified Sources**:
+- [`src/serpworm/config.py`](../../src/serpworm/config.py) (`HardwareConfig.v9_needle_clutch`, `DomainRandConfig.v9_needle_clutch`)
+- [`src/serpworm/rl/world_model.py`](../../src/serpworm/rl/world_model.py) (`ProprioWorldModelActorCritic`)
+- [`scripts/bench_flexwm_1s.py`](../../scripts/bench_flexwm_1s.py) & [`tests/test_contact_model.py`](../../tests/test_contact_model.py)
+
+### Markdown Table (6a: Option-1 Metal Needle-Clutch Calibration & FP64 CUDA Parity)
+
+| Parameter / Check | Legacy `v5_realistic` | Calibrated `v9_needle_clutch` | Stage-3 DR Range (`v9`) |
+| :--- | :---: | :---: | :---: |
+| Constant bearing drag $T_0$ (`env_dynamics[:, 7]`) | `0.0 mN·m` (0-ULP parity) | `1.8 mN·m` | `[0.6, 4.0] mN·m` |
+| Tire rolling resistance $C_{rr}$ (hard floor) | `0.060` | `0.030` | `[0.015, 0.050]` |
+| Ratchet / clutch backlash $\psi_{\max}$ | `10.0°` | `1.5°` (lock `≤ 0.5 mm`) | `[0.5°, 3.0°]` |
+| Wheel friction $\mu_{\mathrm{fwd}}$, $\mu_{\mathrm{lat}}/\mu_{\mathrm{fwd}}$, $\mu_s/\mu_k$ | `0.80`, `1.05`, `1.18` | `0.68`, `1.00`, `1.15` | `mu_scale [0.65, 1.35]` |
+| Command envelope `vx_max` / `delta_step_scale` | `175 mm/s` / `0.50` | `135 mm/s` / `0.35` | — |
+| `fused_cuda` vs `segment_lu` FP64 parity (RTX 5090) | `≤ 4.35×10⁻¹⁰ m` | **`≤ 4.84×10⁻¹² m`** (`12/12` pass) | — |
+| Zero-shot open-floor / 218 mm pipe speed (v8 ckpt) | `183.1 / 145.0 mm/s` | **`114.3 / 87.7 mm/s`** | — |
+
+### Markdown Table (6b: FlexWM v9.1 1.0 s World Model & Single-Thread CPU Deploy Latency)
+
+| Metric | Value | Scope / Configuration |
+| :--- | :---: | :--- |
+| Deployable actor + WM parameters | `417,618` | `K_plan = 2` (0.2 s), 4-frame raw skip, 4-Expert Soft-MoE (`stem=256 / 4×96`) |
+| Single-thread Linux CPU deploy latency (`B=1, K_plan=2`) | **`p50 = 0.846 ms` / `p95 = 0.888 ms`** | 100 Hz capable (< 1.5 ms target budget) |
+| Single-thread Linux CPU 1.0 s closed-loop rollout (`K=10`) | `2.404 ms` | Diagnostic / offline lookahead |
+| Held-out 1.0 s open-loop forward velocity MAE ($R^2$) | **`13.01 mm/s` (`R² = 0.704`)** | 10-step (`1.0 s`) imagination @ 10 Hz (`bench_flexwm_1s.py`) |
+| Held-out 1.0 s closed-loop forward velocity MAE ($R^2$) | **`17.40 mm/s` (`R² = 0.496`)** | Self-imagined latent actions over `1.0 s` |
+| RTX 5090 3-rollout GPU smoke (`envs=256, diverse_v8, amp`) | **`0 NaNs`**, `685 sps`, `moe_ent = 0.93` | `cl_vx_mae_1.0s: 12.57 → 7.14 mm/s`; `ratchet_lock_pct = 21.2–33.3%` |

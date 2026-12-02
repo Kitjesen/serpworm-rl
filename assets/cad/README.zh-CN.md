@@ -20,7 +20,7 @@ single_segment/
 └── sofa_worm_env.py
 ```
 
-## 与 v5 GPU 模型的关系
+## 与主线 GPU 模型的关系
 
 这些 URDF 和 STL 用于 CAD 外观、装配检查和历史 SOFA 场景。当前主线 GPU 动力学使用参数化输入模型：
 
@@ -30,7 +30,7 @@ assets/inputs/
 └── parameters.json
 src/serpworm/
 ├── physics/gpu_core.py
-└── envs/tensor_env.py
+└── envs/autonomous_env.py
 ```
 
 两条路线的体节数量、隔板、钢片和轮子结构需要保持对应。当前 CAD 网格尚未接入 GPU 碰撞求解器，不能用这个目录替代参数化拓扑输入。

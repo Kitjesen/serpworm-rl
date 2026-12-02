@@ -1,6 +1,6 @@
 # SerpWorm-RL: Related Work, Physics Formulation, and Proprioceptive RL Methodology
 
-> 本文档面向 *Nature Communications* / *Science Robotics* / *IEEE RA-L* 撰写，采用中英双语技术术语与标准 LaTeX 公式。所有物理常数、网络维度与域随机化区间均直接核自源码 [`src/serpworm/config.py`](../../src/serpworm/config.py)、[`src/serpworm/physics/gpu_core.py`](../../src/serpworm/physics/gpu_core.py)、[`src/serpworm/physics/wheel_stiction.py`](../../src/serpworm/physics/wheel_stiction.py)、[`src/serpworm/physics/pipe_geometry.py`](../../src/serpworm/physics/pipe_geometry.py)、[`src/serpworm/envs/autonomous_env.py`](../../src/serpworm/envs/autonomous_env.py)、[`src/serpworm/envs/rewards.py`](../../src/serpworm/envs/rewards.py)、[`src/serpworm/rl/models.py`](../../src/serpworm/rl/models.py) 与 [`src/serpworm/rl/train_autonomous.py`](../../src/serpworm/rl/train_autonomous.py)；全部 26 篇核心参考文献均已通过本地 PDF 完整性校验（见 [`ref/README.md`](../../../ref/README.md)）。
+> 本文档面向 *Nature Communications* / *Science Robotics* / *IEEE RA-L* 撰写，采用中英双语技术术语与标准 LaTeX 公式。所有物理常数、网络维度与域随机化区间均直接核自源码 [`src/serpworm/config.py`](../../src/serpworm/config.py)、[`src/serpworm/physics/gpu_core.py`](../../src/serpworm/physics/gpu_core.py)、[`src/serpworm/physics/wheel_stiction.py`](../../src/serpworm/physics/wheel_stiction.py)、[`src/serpworm/physics/pipe_geometry.py`](../../src/serpworm/physics/pipe_geometry.py)、[`src/serpworm/envs/autonomous_env.py`](../../src/serpworm/envs/autonomous_env.py)、[`src/serpworm/envs/rewards.py`](../../src/serpworm/envs/rewards.py)、[`src/serpworm/rl/models.py`](../../src/serpworm/rl/models.py) 与 [`src/serpworm/rl/train_autonomous.py`](../../src/serpworm/rl/train_autonomous.py)；全部 26 篇核心参考文献均已通过本地 PDF 完整性校验（本地索引 `ref/README.md`）。
 
 ---
 
@@ -339,7 +339,7 @@ $$
 
 ## 4. Verified Reference Library Index（已校验 26 篇核心参考文献索引）
 
-所有 26 篇 arXiv 开放获取论文均存档于 [`ref/`](../../../ref/README.md) 并通过完整性校验：
+所有 26 篇 arXiv 开放获取论文均已核对本地文献索引 `ref/README.md` 并通过完整性校验：
 
 1. **Ge, J. Z. et al. (2017)**, *An Earthworm-Inspired Soft Crawling Robot Controlled by Friction*, `arXiv:1707.04084`.
 2. **Gidoni, P. (2017)**, *Rate-independent soft crawlers*, `arXiv:1710.08340`.
