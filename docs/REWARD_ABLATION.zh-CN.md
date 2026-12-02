@@ -1,5 +1,7 @@
 # 增加训练预算与奖励对照
 
+> **归档说明**：本文为 2026-10 早期 v2–v3 奖励函数消融实验记录，仅作历史参考；当前 `v0.9.1` 主线奖励配置请见 [`src/serpworm/envs/rewards.py`](../src/serpworm/envs/rewards.py) 与 [README.md](../README.md)。
+
 ## 2026-10-10：speed40 第64轮结果
 
 独立实验 `experiments/snake_bounded_speed40_20261009` 已完成64个rollout、32768训练样本、1024次Adam更新。连续指令范围为前向±40 mm/s、偏航±0.20 rad/s，15%停车；从随机权重开始，不是旧v7权重续训。RTX 5090上采样约105.5秒/rollout，包含四次九场景评估的总墙钟约3.04小时，`converged=false`。训练物理保护触发0次；核验时远端没有活跃训练/评估进程。direct代码未实现任务成功判据，日志`successes=0`不能解释为测得0%成功率。

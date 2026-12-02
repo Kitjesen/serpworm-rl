@@ -1,7 +1,7 @@
 # SerpWorm-RL: Deep Literature Synthesis, Architectural Gap Analysis, and v8 Upgrade Roadmap
 # （顶会文献深度精读、现有架构差距诊断与 v8 升级技术路线图）
 
-> 本文档基于对本地文献库 [`ref/`](../../../ref/README.md) 中 **8 篇最高杠杆顶会/顶刊论文全文 PDF**（PyMuPDF 逐页精读，提取原论文精确公式、网络结构与实测消融数据）与当前 SerpWorm-RL 源码（[`src/serpworm/rl/models.py`](../../src/serpworm/rl/models.py)、[`src/serpworm/rl/train_autonomous.py`](../../src/serpworm/rl/train_autonomous.py)、[`src/serpworm/envs/autonomous_env.py`](../../src/serpworm/envs/autonomous_env.py)、[`src/serpworm/physics/wheel_stiction.py`](../../src/serpworm/physics/wheel_stiction.py)、[`src/serpworm/physics/gpu_core.py`](../../src/serpworm/physics/gpu_core.py)、[`src/serpworm/physics/pipe_geometry.py`](../../src/serpworm/physics/pipe_geometry.py) 与 [`src/serpworm/config.py`](../../src/serpworm/config.py)）的逐项方法学对标撰写。所有 arXiv 编号、原论文公式及实验数据均严格核自本地原文与已验证实验产物。
+> 本文档基于对本地文献库 `ref/` 中 **8 篇最高杠杆顶会/顶刊论文全文 PDF**（PyMuPDF 逐页精读，提取原论文精确公式、网络结构与实测消融数据）与当前 SerpWorm-RL 源码（[`src/serpworm/rl/models.py`](../../src/serpworm/rl/models.py)、[`src/serpworm/rl/train_autonomous.py`](../../src/serpworm/rl/train_autonomous.py)、[`src/serpworm/envs/autonomous_env.py`](../../src/serpworm/envs/autonomous_env.py)、[`src/serpworm/physics/wheel_stiction.py`](../../src/serpworm/physics/wheel_stiction.py)、[`src/serpworm/physics/gpu_core.py`](../../src/serpworm/physics/gpu_core.py)、[`src/serpworm/physics/pipe_geometry.py`](../../src/serpworm/physics/pipe_geometry.py) 与 [`src/serpworm/config.py`](../../src/serpworm/config.py)）的逐项方法学对标撰写。所有 arXiv 编号、原论文公式及实验数据均严格核自本地原文与已验证实验产物。
 
 ---
 
@@ -290,7 +290,7 @@ $$
 
 ## 6. Empirical Verification & Local v8 Ablation Results（本地实证验证与 v8 消融结果）
 
-本节全部数据直接核自已通过 `pytest tests/test_him_dreamwaq.py -v`（**29/29 通过**）的 [`src/serpworm/rl/him_dreamwaq.py`](../../src/serpworm/rl/him_dreamwaq.py)、[`src/serpworm/rl/ablation_bench.py`](../../src/serpworm/rl/ablation_bench.py) 及本地确定性基准产物 [`runs/v8_ablation/v8_ablation_summary.json`](../../runs/v8_ablation/v8_ablation_summary.json)（`seed=42`，FP64 `dt=1.0 ms` 物理仿真，PyTorch `2.10.0+cu128`）。
+本节全部数据直接核自已通过 `pytest tests/test_him_dreamwaq.py -v`（**29/29 通过**）的 [`src/serpworm/rl/him_dreamwaq.py`](../../src/serpworm/rl/him_dreamwaq.py)、[`src/serpworm/rl/ablation_bench.py`](../../src/serpworm/rl/ablation_bench.py) 及本地确定性基准产物 `runs/v8_ablation/v8_ablation_summary.json`（`seed=42`，FP64 `dt=1.0 ms` 物理仿真，PyTorch `2.10.0+cu128`）。
 
 ### 6.1 Benchmark (a): Exact $\mathbb{Z}_2$ Group-Equivariant Inference on Real Trained Checkpoints（真实权重精确群等变验证）
 
@@ -346,17 +346,17 @@ $$
 
 ## 8. Verified Citations Index（精读与关联参考文献索引）
 
-所有引文 arXiv 编号与本地 PDF 路径均与 [`ref/README.md`](../../../ref/README.md) 严格一致：
+所有引文 arXiv 编号均已核对本地文献索引 `ref/README.md`：
 
 ### 8.1 Deep-Read Core Papers（全文逐页精读 8 篇）
-1. **Long, J., Wang, Z., Li, Q., Gao, J., Cao, L., & Pang, J. (2024)**, *Hybrid Internal Model: Learning Agile Legged Locomotion with Simulated Robot Response*, **ICLR 2024**, `arXiv:2312.11460` ([PDF](../../../ref/04_actuator_and_sim2real_rl/2312.11460_HIMLoco_Hybrid_Internal_Model_ICLR2024.pdf)).
-2. **Nahrendra, I. M. A., Yu, B., & Myung, H. (2023)**, *DreamWaQ: Learning Robust Quadrupedal Locomotion With Implicit Terrain Imagination via Deep Reinforcement Learning*, **ICRA 2023**, `arXiv:2301.10602` ([PDF](../../../ref/04_actuator_and_sim2real_rl/2301.10602_DreamWaQ_Implicit_Terrain_Imagination_ICRA2023.pdf)).
-3. **Mittal, M., Rudin, N., Klemm, V., Allshire, A., & Hutter, M. (2024)**, *Symmetry Considerations for Learning Task Symmetric Robot Policies*, **ICRA 2024**, `arXiv:2403.04359` ([PDF](../../../ref/04_actuator_and_sim2real_rl/2403.04359_Symmetry_Considerations_Task_Symmetric_Policies_ICRA2024.pdf)).
-4. **Hu, X., Sun, Q., He, B., Liu, H., Zhang, X., Lu, C., & Zhong, J. (2025)**, *Impact of Static Friction on Sim2Real in Robotic Reinforcement Learning*, `arXiv:2503.01255` ([PDF](../../../ref/04_actuator_and_sim2real_rl/2503.01255_Static_Friction_Impact_Sim2Real_RL.pdf)).
-5. **Kumar, A., Fu, Z., Pathak, D., & Malik, J. (2021)**, *RMA: Rapid Motor Adaptation for Legged Robots*, **RSS 2021**, `arXiv:2107.04034` ([PDF](../../../ref/04_actuator_and_sim2real_rl/2107.04034_RMA_Rapid_Motor_Adaptation_RSS2021.pdf)).
-6. **Shen, J., Ha, J., & Chen, Y. (2026)**, *Modeling the Frictional Contact of Continuum Robots with Environments through Linear Complementarity Problem*, **IJRR 2026**, `arXiv:2611.18546` ([PDF](../../../ref/03_tendon_capstan_friction_and_hysteresis/2611.18546_Continuum_Frictional_Contact_LCP_IJRR.pdf)).
-7. **Lahoti, R., Chaiyakul, R., & Jawed, M. K. (2025)**, *Py-DiSMech: A Scalable and Efficient Framework for Discrete Differential Geometry-Based Modeling and Control of Soft Robots*, `arXiv:2512.09911` ([PDF](../../../ref/02_continuum_solvers_and_beams/2512.09911_PyDiSMech_DDG_Implicit_Contact_Soft_Robots.pdf)).
-8. **Gidoni, P. (2017)**, *Rate-independent soft crawlers*, `arXiv:1710.08340` ([PDF](../../../ref/01_ground_contact_and_terramechanics/1710.08340_Rate_Independent_Soft_Crawlers_Anisotropic_Friction.pdf)).
+1. **Long, J., Wang, Z., Li, Q., Gao, J., Cao, L., & Pang, J. (2024)**, *Hybrid Internal Model: Learning Agile Legged Locomotion with Simulated Robot Response*, **ICLR 2024**, `arXiv:2312.11460`.
+2. **Nahrendra, I. M. A., Yu, B., & Myung, H. (2023)**, *DreamWaQ: Learning Robust Quadrupedal Locomotion With Implicit Terrain Imagination via Deep Reinforcement Learning*, **ICRA 2023**, `arXiv:2301.10602`.
+3. **Mittal, M., Rudin, N., Klemm, V., Allshire, A., & Hutter, M. (2024)**, *Symmetry Considerations for Learning Task Symmetric Robot Policies*, **ICRA 2024**, `arXiv:2403.04359`.
+4. **Hu, X., Sun, Q., He, B., Liu, H., Zhang, X., Lu, C., & Zhong, J. (2025)**, *Impact of Static Friction on Sim2Real in Robotic Reinforcement Learning*, `arXiv:2503.01255`.
+5. **Kumar, A., Fu, Z., Pathak, D., & Malik, J. (2021)**, *RMA: Rapid Motor Adaptation for Legged Robots*, **RSS 2021**, `arXiv:2107.04034`.
+6. **Shen, J., Ha, J., & Chen, Y. (2026)**, *Modeling the Frictional Contact of Continuum Robots with Environments through Linear Complementarity Problem*, **IJRR 2026**, `arXiv:2611.18546`.
+7. **Lahoti, R., Chaiyakul, R., & Jawed, M. K. (2025)**, *Py-DiSMech: A Scalable and Efficient Framework for Discrete Differential Geometry-Based Modeling and Control of Soft Robots*, `arXiv:2512.09911`.
+8. **Gidoni, P. (2017)**, *Rate-independent soft crawlers*, `arXiv:1710.08340`.
 
 ### 8.2 Cross-Referenced Library Context（其余关联库内文献）
 - **Actuator / Continuum RL**: Hwangbo et al. (`1901.08652`, *Science Robotics* 2019, ActuatorNet), Hou et al. (`2511.02192`, PyElastica soft RL).

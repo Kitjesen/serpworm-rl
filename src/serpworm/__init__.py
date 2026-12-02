@@ -4,7 +4,7 @@ from __future__ import annotations
 from serpworm.config import DomainRandConfig, HardwareConfig, TaskConfig, UnifiedTrainConfig
 from serpworm.paths import ASSETS_DIR, INPUTS_DIR, PKG_ROOT, REPO_ROOT, SCRIPTS_DIR
 
-__version__ = '0.5.0'
+__version__ = '0.9.1'
 __all__ = [
     '__version__',
     'ASSETS_DIR',
