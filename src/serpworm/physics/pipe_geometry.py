@@ -49,6 +49,7 @@ __all__ = [
     'eval_pipe_contact_torch',
     'eval_pipe_membership_torch',
     'eval_pipe_arc_progress_torch',
+    'eval_pipe_path_features_torch',
     'pipe_arc_progress_np',
     'build_pipe_mujoco_geoms',
 ]
@@ -1076,6 +1077,215 @@ def eval_pipe_arc_progress_torch(
         s_out = torch.where(is_t8[:, None], sc, s_out)
 
     return s_out
+
+
+def _pipe_centerline_at_s_torch(
+    s: torch.Tensor,         # (B,) arc-length from pipe entry (m; <0 before entry, >L_tot past exit)
+    pipe_cfg: torch.Tensor,  # (B, 12)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Evaluate exact analytical centerline ``(cx, cy, tx, ty, kappa)`` at arc coordinate ``s [B]`` for all 8 pipe types."""
+    ptype = pipe_cfg[:, 0]
+    active_k = pipe_cfg[:, 10] > 0.0
+    y0 = pipe_cfg[:, 1]
+    r_in = pipe_cfg[:, 2].clamp_min(0.05)
+    x_en = pipe_cfg[:, 3]
+    x_b = pipe_cfg[:, 4]
+    R_b = pipe_cfg[:, 5].clamp_min(1e-3)
+    ang = pipe_cfg[:, 6]
+    sgn = torch.where(pipe_cfg[:, 7] >= 0.0, 1.0, -1.0)
+    zeros = torch.zeros_like(s)
+    ones = torch.ones_like(s)
+
+    # Default: straight line along -X (types 0, 1, 6, and s <= 0 pre-entry approach)
+    cx = x_en - s
+    cy = y0.clone()
+    tx = -ones
+    ty = zeros.clone()
+    kappa = zeros.clone()
+    u = s.clamp_min(0.0)
+
+    # Type 2: 90-deg circular arc
+    is_t2 = (ptype > 1.5) & (ptype < 2.5) & active_k & (s > 0.0)
+    if bool(is_t2.any()):
+        L_in = (x_en - x_b).clamp_min(0.0)
+        L_arc = 0.5 * math.pi * R_b
+        cy2 = y0 + sgn * R_b
+        in_arc = (u > L_in) & (u <= L_in + L_arc)
+        in_ex = u > (L_in + L_arc)
+        a = ((u - L_in) / R_b).clamp(0.0, 0.5 * math.pi)
+        de = (u - L_in - L_arc).clamp_min(0.0)
+        cx2 = torch.where(in_ex, x_b - R_b, torch.where(in_arc, x_b - R_b * torch.sin(a), x_en - u))
+        cy2v = torch.where(in_ex, cy2 + sgn * de, torch.where(in_arc, cy2 - sgn * R_b * torch.cos(a), y0))
+        tx2 = torch.where(in_ex, zeros, torch.where(in_arc, -torch.cos(a), -ones))
+        ty2 = torch.where(in_ex, sgn, torch.where(in_arc, sgn * torch.sin(a), zeros))
+        k2 = torch.where(in_arc, -sgn / R_b, zeros)
+        cx, cy = torch.where(is_t2, cx2, cx), torch.where(is_t2, cy2v, cy)
+        tx, ty, kappa = torch.where(is_t2, tx2, tx), torch.where(is_t2, ty2, ty), torch.where(is_t2, k2, kappa)
+
+    # Type 3: S-curve double circular arc
+    is_t3 = (ptype > 2.5) & (ptype < 3.5) & active_k & (s > 0.0)
+    if bool(is_t3.any()):
+        phi = ang.clamp(0.1, 0.5 * math.pi)
+        L_in = (x_en - x_b).clamp_min(0.0)
+        L_arc = phi * R_b
+        dx_a = R_b * torch.sin(phi)
+        dy_a = R_b * (1.0 - torch.cos(phi))
+        c1y = y0 + sgn * R_b
+        c2x = x_b - 2.0 * dx_a
+        c2y = y0 + sgn * (2.0 * dy_a - R_b)
+        m1 = (u > L_in) & (u <= L_in + L_arc)
+        m2 = (u > L_in + L_arc) & (u <= L_in + 2.0 * L_arc)
+        m3 = u > (L_in + 2.0 * L_arc)
+        a1 = ((u - L_in) / R_b).clamp(zeros, phi)
+        a2 = (phi - (u - L_in - L_arc) / R_b).clamp(zeros, phi)
+        de = (u - L_in - 2.0 * L_arc).clamp_min(0.0)
+        cx3 = torch.where(m3, c2x - de, torch.where(m2, c2x + R_b * torch.sin(a2), torch.where(m1, x_b - R_b * torch.sin(a1), x_en - u)))
+        cy3 = torch.where(m3, y0 + 2.0 * sgn * dy_a, torch.where(m2, c2y + sgn * R_b * torch.cos(a2), torch.where(m1, c1y - sgn * R_b * torch.cos(a1), y0)))
+        tx3 = torch.where(m3, -ones, torch.where(m2, -torch.cos(a2), torch.where(m1, -torch.cos(a1), -ones)))
+        ty3 = torch.where(m3, zeros, torch.where(m2, sgn * torch.sin(a2), torch.where(m1, sgn * torch.sin(a1), zeros)))
+        k3 = torch.where(m2, sgn / R_b, torch.where(m1, -sgn / R_b, zeros))
+        cx, cy = torch.where(is_t3, cx3, cx), torch.where(is_t3, cy3, cy)
+        tx, ty, kappa = torch.where(is_t3, tx3, tx), torch.where(is_t3, ty3, ty), torch.where(is_t3, k3, kappa)
+
+    # Type 4: Sharp 90-deg L-duct (smooth rounded corner inside duct square, radius R_c = r_in)
+    is_t4 = (ptype > 3.5) & (ptype < 4.5) & active_k & (s > 0.0)
+    if bool(is_t4.any()):
+        R_c = r_in.clamp_min(0.08)
+        L_in = (x_en - x_b - R_c).clamp_min(0.0)
+        L_arc = 0.5 * math.pi * R_c
+        xb_eff = x_b + R_c
+        cy4 = y0 + sgn * R_c
+        in_arc = (u > L_in) & (u <= L_in + L_arc)
+        in_ex = u > (L_in + L_arc)
+        a = ((u - L_in) / R_c).clamp(0.0, 0.5 * math.pi)
+        de = (u - L_in - L_arc).clamp_min(0.0)
+        cx4 = torch.where(in_ex, x_b, torch.where(in_arc, xb_eff - R_c * torch.sin(a), x_en - u))
+        cy4v = torch.where(in_ex, cy4 + sgn * de, torch.where(in_arc, cy4 - sgn * R_c * torch.cos(a), y0))
+        tx4 = torch.where(in_ex, zeros, torch.where(in_arc, -torch.cos(a), -ones))
+        ty4 = torch.where(in_ex, sgn, torch.where(in_arc, sgn * torch.sin(a), zeros))
+        k4 = torch.where(in_arc, -sgn / R_c, zeros)
+        cx, cy = torch.where(is_t4, cx4, cx), torch.where(is_t4, cy4v, cy)
+        tx, ty, kappa = torch.where(is_t4, tx4, tx), torch.where(is_t4, ty4, ty), torch.where(is_t4, k4, kappa)
+
+    # Type 5: 180-deg Hairpin U-Turn
+    is_t5 = (ptype > 4.5) & (ptype < 5.5) & active_k & (s > 0.0)
+    if bool(is_t5.any()):
+        L_in = (x_en - x_b).clamp_min(0.0)
+        L_arc = math.pi * R_b
+        cy5 = y0 + sgn * R_b
+        in_arc = (u > L_in) & (u <= L_in + L_arc)
+        in_ex = u > (L_in + L_arc)
+        a = ((u - L_in) / R_b).clamp(0.0, math.pi)
+        de = (u - L_in - L_arc).clamp_min(0.0)
+        cx5 = torch.where(in_ex, x_b + de, torch.where(in_arc, x_b - R_b * torch.sin(a), x_en - u))
+        cy5v = torch.where(in_ex, y0 + 2.0 * sgn * R_b, torch.where(in_arc, cy5 - sgn * R_b * torch.cos(a), y0))
+        tx5 = torch.where(in_ex, ones, torch.where(in_arc, -torch.cos(a), -ones))
+        ty5 = torch.where(in_ex, zeros, torch.where(in_arc, sgn * torch.sin(a), zeros))
+        k5 = torch.where(in_arc, -sgn / R_b, zeros)
+        cx, cy = torch.where(is_t5, cx5, cx), torch.where(is_t5, cy5v, cy)
+        tx, ty, kappa = torch.where(is_t5, tx5, tx), torch.where(is_t5, ty5, ty), torch.where(is_t5, k5, kappa)
+
+    # Type 7: Z-shaped double 90-deg chicane (two smooth rounded corners, radius R_c = r_in)
+    is_t7 = (ptype > 6.5) & (ptype < 7.5) & active_k & (s > 0.0)
+    if bool(is_t7.any()):
+        R_c = r_in.clamp_min(0.08)
+        L1 = (x_en - x_b - R_c).clamp_min(0.0)
+        L_arc = 0.5 * math.pi * R_c
+        L_mid = R_b.clamp_min(0.50)
+        L2 = (L_mid - 2.0 * R_c).clamp_min(0.0)
+        s1 = L1
+        s2 = s1 + L_arc
+        s3 = s2 + L2
+        s4 = s3 + L_arc
+        m1 = (u > s1) & (u <= s2)
+        m2 = (u > s2) & (u <= s3)
+        m3 = (u > s3) & (u <= s4)
+        m4 = u > s4
+        a1 = ((u - s1) / R_c).clamp(0.0, 0.5 * math.pi)
+        dm = (u - s2).clamp_min(0.0)
+        a2 = ((u - s3) / R_c).clamp(0.0, 0.5 * math.pi)
+        de = (u - s4).clamp_min(0.0)
+        cx7 = torch.where(
+            m4, x_b - R_c - de,
+            torch.where(m3, x_b - R_c * (1.0 - torch.cos(a2)),
+                        torch.where(m2, x_b, torch.where(m1, x_b + R_c - R_c * torch.sin(a1), x_en - u))),
+        )
+        cy7 = torch.where(
+            m4, y0 + sgn * L_mid,
+            torch.where(m3, y0 + sgn * (L_mid - R_c + R_c * torch.sin(a2)),
+                        torch.where(m2, y0 + sgn * (R_c + dm), torch.where(m1, y0 + sgn * R_c * (1.0 - torch.cos(a1)), y0))),
+        )
+        tx7 = torch.where(m4, -ones, torch.where(m3, -torch.sin(a2), torch.where(m2, zeros, torch.where(m1, -torch.cos(a1), -ones))))
+        ty7 = torch.where(m4, zeros, torch.where(m3, sgn * torch.cos(a2), torch.where(m2, sgn, torch.where(m1, sgn * torch.sin(a1), zeros))))
+        k7 = torch.where(m3, sgn / R_c, torch.where(m1, -sgn / R_c, zeros))
+        cx, cy = torch.where(is_t7, cx7, cx), torch.where(is_t7, cy7, cy)
+        tx, ty, kappa = torch.where(is_t7, tx7, tx), torch.where(is_t7, ty7, ty), torch.where(is_t7, k7, kappa)
+
+    # Type 8: Triple-wave serpentine pipe
+    is_t8 = (ptype > 7.5) & (ptype < 8.5) & active_k & (s > 0.0)
+    if bool(is_t8.any()):
+        phi = ang.clamp(0.1, 1.35)
+        L_in = (x_en - x_b).clamp_min(0.0)
+        L_arc = phi * R_b
+        dx_a = R_b * torch.sin(phi)
+        dy_a = R_b * (1.0 - torch.cos(phi))
+        c1y = y0 + sgn * R_b
+        c2x = x_b - 2.0 * dx_a
+        c2y = y0 + sgn * (2.0 * dy_a - R_b)
+        c3x = x_b - 4.0 * dx_a
+        c3y = y0 + sgn * R_b
+        s1 = L_in
+        s2 = s1 + L_arc
+        s3 = s2 + 2.0 * L_arc
+        s4 = s3 + L_arc
+        m1 = (u > s1) & (u <= s2)
+        m2 = (u > s2) & (u <= s3)
+        m3 = (u > s3) & (u <= s4)
+        m4 = u > s4
+        a1 = ((u - s1) / R_b).clamp(zeros, phi)
+        a2 = (phi - (u - s2) / R_b).clamp(-phi, phi)
+        a3 = (-phi + (u - s3) / R_b).clamp(-phi, zeros)
+        de = (u - s4).clamp_min(0.0)
+        cx8 = torch.where(
+            m4, c3x - de,
+            torch.where(m3, c3x - R_b * torch.sin(a3),
+                        torch.where(m2, c2x + R_b * torch.sin(a2), torch.where(m1, x_b - R_b * torch.sin(a1), x_en - u))),
+        )
+        cy8 = torch.where(
+            m4, y0,
+            torch.where(m3, c3y - sgn * R_b * torch.cos(a3),
+                        torch.where(m2, c2y + sgn * R_b * torch.cos(a2), torch.where(m1, c1y - sgn * R_b * torch.cos(a1), y0))),
+        )
+        tx8 = torch.where(m4, -ones, torch.where(m3, -torch.cos(a3), torch.where(m2, -torch.cos(a2), torch.where(m1, -torch.cos(a1), -ones))))
+        ty8 = torch.where(m4, zeros, torch.where(m3, sgn * torch.sin(a3), torch.where(m2, sgn * torch.sin(a2), torch.where(m1, sgn * torch.sin(a1), zeros))))
+        k8 = torch.where(m2, sgn / R_b, torch.where(m1 | m3, -sgn / R_b, zeros))
+        cx, cy = torch.where(is_t8, cx8, cx), torch.where(is_t8, cy8, cy)
+        tx, ty, kappa = torch.where(is_t8, tx8, tx), torch.where(is_t8, ty8, ty), torch.where(is_t8, k8, kappa)
+
+    return cx, cy, tx, ty, kappa
+
+
+def eval_pipe_path_features_torch(
+    pos_xy: torch.Tensor,      # (B, 2)
+    heading_rad: torch.Tensor, # (B,)
+    pipe_cfg: torch.Tensor,    # (B, 12)
+    lookahead_m: float = 0.35,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return GPU batched ``(cte_m, heading_err_rad, lookahead_heading_err_rad, kappa_ff)`` along analytical pipe centerline.
+
+    Strictly Z2 mirror-equivariant under ``(y -> -y, psi -> -psi, y0 -> -y0, bend_sgn -> -bend_sgn)``:
+    all 4 outputs negate cleanly under left-right reflection.
+    """
+    s_now = eval_pipe_arc_progress_torch(pos_xy[:, None, :], pipe_cfg)[:, 0]
+    cx, cy, tx, ty, k_near = _pipe_centerline_at_s_torch(s_now, pipe_cfg)
+    _lx, _ly, ltx, lty, k_look = _pipe_centerline_at_s_torch(s_now + float(lookahead_m), pipe_cfg)
+    cte = tx * (pos_xy[:, 1] - cy) - ty * (pos_xy[:, 0] - cx)
+    psi_t = torch.atan2(ty, tx)
+    psi_l = torch.atan2(lty, ltx)
+    herr = torch.atan2(torch.sin(psi_t - heading_rad), torch.cos(psi_t - heading_rad))
+    look_herr = torch.atan2(torch.sin(psi_l - heading_rad), torch.cos(psi_l - heading_rad))
+    kappa_ff = 0.50 * k_near + 0.50 * k_look
+    return cte, herr, look_herr, kappa_ff
 
 
 def pipe_arc_progress_np(xy: np.ndarray, pipe_cfg: list[float] | np.ndarray) -> tuple[float, float]:

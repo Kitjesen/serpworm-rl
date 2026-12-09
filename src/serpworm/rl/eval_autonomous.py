@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from serpworm.config import DomainRandConfig, HardwareConfig
+from serpworm.control.path_tracker import PathTracker, PathTrackerConfig, path_from_pipe_cfg
 from serpworm.envs.autonomous_env import AutonomousPhaseEnv, AutonomousTaskConfig, TERRAIN_PROFILES
 from serpworm.physics.pipe_geometry import (
     make_bend90_pipe,
@@ -77,6 +78,8 @@ def evaluate_autonomous_v6(
     plate_solver: str = 'fused_cuda',
     save_traj: bool = False,
     curved: bool | None = None,
+    rom_tangent_interval: int = 4,
+    path_guided: bool = False,
 ) -> dict:
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
@@ -86,6 +89,7 @@ def evaluate_autonomous_v6(
     td = {k: v for k, v in ckpt['task'].items() if k in t_fields}
     td['episode_seconds'] = seconds + 5.0
     td['command_switch_s'] = 1e6
+    td['include_path_obs'] = bool(ckpt.get('include_path_obs', td.get('include_path_obs', False)))
     task = AutonomousTaskConfig(**td)
 
     use_v8 = bool(getattr(task, 'diverse_v8', False) and curved is None)
@@ -101,7 +105,7 @@ def evaluate_autonomous_v6(
     env = AutonomousPhaseEnv(
         n=n, hardware=hw, task=task, dr=DomainRandConfig(enabled=False),
         device=device, plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
-        noise=False, forced_regime=0,
+        noise=False, forced_regime=0, rom_tangent_interval=rom_tangent_interval,
     )
     model = build_autonomous_model_from_ckpt(ckpt, device=device)
 
@@ -202,12 +206,51 @@ def evaluate_autonomous_v6(
 
     if task.vx_max_mm_s < 175.0:
         env.cmd[:, 0].mul_(min(1.0, float(task.vx_max_mm_s) / 175.0))
+    nom_cmd_vx_mm = (env.cmd[:, 0] * 1000.0).detach().cpu().numpy()
+
+    if env.include_path_obs:
+        env.path_active.fill_(False)
+        env.path_history.zero_()
+    pipe_trackers: dict[int, PathTracker] = {}
+    if path_guided and pipe_specs_eval:
+        for tidx, pspec in pipe_specs_eval.items():
+            vx_nom = float(env.cmd[tidx, 0].item())
+            tcfg = PathTrackerConfig(
+                vx_nom_m_s=vx_nom,
+                vx_min_m_s=max(0.065, 0.55 * vx_nom),
+                wz_max_rad_s=float(task.wz_max_rad_s),
+                lookahead_m=0.34,
+                k_psi=0.95,
+                k_cte=0.80,
+                k_ff=0.85,
+                k_curv_slow=0.12,
+                head_weight=0.68,
+                stop_at_goal=False,
+            )
+            tr = PathTracker(path_from_pipe_cfg(pspec, name=tracks[tidx]), tcfg)
+            cmd0, d0 = tr.step_from_plates(env.c.x[tidx, :10])
+            env.cmd[tidx] = torch.from_numpy(cmd0).to(device=device, dtype=env.dtype)
+            if env.include_path_obs:
+                inv_hp = 2.0 / math.pi
+                env.path_history[tidx] = torch.tensor(
+                    [
+                        max(-2.0, min(2.0, d0['cte_m'] / 0.15)),
+                        max(-2.0, min(2.0, d0['heading_err_rad'] * inv_hp)),
+                        max(-2.0, min(2.0, d0['lookahead_heading_err_rad'] * inv_hp)),
+                        1.0,
+                    ],
+                    device=device, dtype=torch.float32,
+                )[None, :]
+            pipe_trackers[tidx] = tr
 
     _, _, _, _, pkt = env._read_sensors(torch.ones(n, device=device, dtype=torch.bool))
     env.history.copy_(env._build_frame(pkt)[:, None, :])
-    obs = env.history.clone()
+    obs = env._pack_obs(env.history.clone())
 
     steps = round(seconds / task.policy_dt_s)
+    cte_buf = np.full((steps, n), np.nan, dtype=np.float64)
+    vx_sc = max(0.05, task.vx_max_mm_s * 1e-3)
+    wz_sc = max(0.10, task.wz_max_rad_s)
     vx_buf = torch.empty((steps, n), device=device, dtype=torch.float64)
     wz_buf = torch.empty((steps, n), device=device, dtype=torch.float64)
     yaw_rms_buf = torch.empty((steps, n), device=device, dtype=torch.float64)
@@ -227,14 +270,40 @@ def evaluate_autonomous_v6(
     x_rec = torch.empty((steps, n, env.c.D, 7), device=device, dtype=torch.float32) if save_traj else None
     p0_gpu = env.c.x[:, :10, :3].clone()
 
+    est_t = env.est_target.clone()
     with torch.no_grad():
         for k in range(steps):
             if x_rec is not None:
                 x_rec[k].copy_(env.c.x.float())
+            if pipe_trackers:
+                inv_hp = 2.0 / math.pi
+                for tidx, tr in pipe_trackers.items():
+                    cmd_i, d_i = tr.step_from_plates(env.c.x[tidx, :10])
+                    env.cmd[tidx] = torch.from_numpy(cmd_i).to(device=device, dtype=env.dtype)
+                    if env.include_path_obs:
+                        obs[tidx, -1, -7] = float(cmd_i[0] / vx_sc)
+                        obs[tidx, -1, -6] = float(cmd_i[1] / wz_sc)
+                        obs[tidx, -1, -5] = float(cmd_i[2])
+                        pf_i = torch.tensor(
+                            [
+                                max(-2.0, min(2.0, d_i['cte_m'] / 0.15)),
+                                max(-2.0, min(2.0, d_i['heading_err_rad'] * inv_hp)),
+                                max(-2.0, min(2.0, d_i['lookahead_heading_err_rad'] * inv_hp)),
+                                1.0,
+                            ],
+                            device=device, dtype=torch.float32,
+                        )
+                        obs[tidx, -1, -4:] = pf_i
+                        env.path_history[tidx, -1, :].copy_(pf_i)
+                    else:
+                        obs[tidx, -1, -3] = float(cmd_i[0] / vx_sc)
+                        obs[tidx, -1, -2] = float(cmd_i[1] / wz_sc)
+                        obs[tidx, -1, -1] = float(cmd_i[2])
+                    cte_buf[k, tidx] = d_i['cte_m']
             act, est_p = model.action_with_estimate(obs)
             est_pred_buf[k].copy_(est_p)
-            obs, _, est_t, _, term, _, _, _, info = env.step(act)
             est_tgt_buf[k].copy_(est_t)
+            obs, _, est_t, _, term, _, _, _, info = env.step(act)
             failed_buf.logical_or_(term)
             vx_buf[k].copy_(info['body_vel'][:, 0] * 1000.0)
             wz_buf[k].copy_(info['body_vel'][:, 2])
@@ -280,6 +349,7 @@ def evaluate_autonomous_v6(
         disp = float((p1[i, :, :2].mean(0) - p0[i, :, :2].mean(0)) @ fwd0) * 1000.0
         row = {
             'track': name,
+            'cmd_vx_mm_s': round(float(nom_cmd_vx_mm[i]), 1),
             'failed': bool(fl[i]),
             'net_fwd_mm': round(disp, 1),
             'heading_turn_deg': round(heading_turn_deg, 1),
@@ -315,6 +385,9 @@ def evaluate_autonomous_v6(
                 row['head_arc_s_mm'] = round(s_head * 1000.0, 1)
                 row['pipe_total_mm'] = round(s_tot * 1000.0, 1)
                 row['head_arc_pct'] = round(100.0 * s_head / max(s_tot, 1e-6), 1)
+            if i in pipe_trackers:
+                row['mean_cte_mm'] = round(float(np.abs(cte_buf[:, i]).mean() * 1000.0), 1)
+                row['max_cte_mm'] = round(float(np.abs(cte_buf[:, i]).max() * 1000.0), 1)
         results.append(row)
 
     out_dir = Path(out_dir)
@@ -325,22 +398,36 @@ def evaluate_autonomous_v6(
         'frame_size': int(ckpt['frame_size']),
         'rollout': int(ckpt.get('rollout', -1)),
         'seconds': seconds,
+        'path_guided': bool(path_guided),
         'results': results,
     }
     (out_dir / 'eval_v6_summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     if x_rec is not None:
-        np.savez_compressed(
-            out_dir / 'eval_v6_traj.npz',
-            x=x_rec.cpu().numpy(),
-            vx_mm_s=vx_h, yaw_rms_deg=yw_h, ten_act=te_h, wall_n=wl_h, slip_mm_s=sl_h,
-            in_pipe=ip_h, post_pipe=pp_h, est_pred=ep_h, est_tgt=et_h,
-            strip_nodes=env.c.nodes.cpu().numpy(),
-            transforms=env.c.transforms.cpu().numpy(),
-            mounts=env.c.mounts.cpu().numpy(),
-            anchors=env.c.anchors.cpu().numpy(),
-            guides=env.c.guides.cpu().numpy(),
-            fps=round(1.0 / task.policy_dt_s),
-        )
+        traj_payload = {
+            'x': x_rec.cpu().numpy(),
+            'vx_mm_s': vx_h, 'yaw_rms_deg': yw_h, 'ten_act': te_h, 'wall_n': wl_h, 'slip_mm_s': sl_h,
+            'in_pipe': ip_h, 'post_pipe': pp_h, 'est_pred': ep_h, 'est_tgt': et_h,
+            'mounts': env.c.mounts.cpu().numpy(),
+            'anchors': env.c.anchors.cpu().numpy(),
+            'guides': env.c.guides.cpu().numpy(),
+            'fps': round(1.0 / task.policy_dt_s),
+        }
+        if hasattr(env.c, 'nodes'):
+            traj_payload['strip_nodes'] = env.c.nodes.cpu().numpy()
+        if hasattr(env.c, 'transforms'):
+            traj_payload['transforms'] = env.c.transforms.cpu().numpy()
+        if pipe_trackers:
+            traj_payload['cte_m'] = cte_buf
+            max_wp = max(tr.path.waypoints.shape[0] for tr in pipe_trackers.values())
+            wp_pad = np.zeros((n, max_wp, 2), dtype=np.float32)
+            wp_len = np.zeros((n,), dtype=np.int32)
+            for tidx, tr in pipe_trackers.items():
+                m_i = tr.path.waypoints.shape[0]
+                wp_pad[tidx, :m_i] = tr.path.waypoints.astype(np.float32)
+                wp_len[tidx] = m_i
+            traj_payload['path_waypoints'] = wp_pad
+            traj_payload['path_lengths'] = wp_len
+        np.savez_compressed(out_dir / 'eval_v6_traj.npz', **traj_payload)
     return summary
 
 
@@ -349,10 +436,17 @@ def main(argv=None) -> None:
     p.add_argument('checkpoint', type=Path)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--seconds', type=float, default=28.0)
+    p.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu', 'rom_cuda'), default='fused_cuda')
+    p.add_argument('--rom-tangent-interval', type=int, default=4, help='Elastic stiffness reuse interval for plate_solver=rom_cuda')
     p.add_argument('--save-traj', action='store_true')
     p.add_argument('--curved', action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument('--path-guided', action='store_true', default=False, help='Drive pipe tracks with centerline PathTracker')
     args = p.parse_args(argv)
-    res = evaluate_autonomous_v6(args.checkpoint, args.out, seconds=args.seconds, save_traj=args.save_traj, curved=args.curved)
+    res = evaluate_autonomous_v6(
+        args.checkpoint, args.out, seconds=args.seconds,
+        plate_solver=args.plate_solver, save_traj=args.save_traj, curved=args.curved,
+        rom_tangent_interval=args.rom_tangent_interval, path_guided=args.path_guided,
+    )
     print(json.dumps(res, indent=2))
 
 
