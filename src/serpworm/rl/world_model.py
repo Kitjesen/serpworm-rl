@@ -134,7 +134,7 @@ class WorldModelConfig:
     cdp_coef: float = 1.0            # Multi-step Dreamer-CDP / JEPA latent alignment
     vicreg_var_coef: float = 0.10    # Anti-collapse variance floor (std >= 1.0)
     vicreg_cov_coef: float = 0.04    # Off-diagonal decorrelation penalty
-    est_coef: float = 1.5            # Current + K-step future 7D physical state supervision
+    est_coef: float = 2.0            # Current + K-step future 7D physical state supervision
     risk_coef: float = 1.0           # K-step future 3D safety risk supervision
     reward_coef: float = 0.25        # K-step future step-reward supervision
     latent_act_coef: float = 0.50    # Deterministic-distilled latent-space actor emulator
@@ -142,6 +142,7 @@ class WorldModelConfig:
     rec_coef: float = 0.0            # Decoder-free by default (Dreamer-CDP); >0 enables ablation decoder
     ema_momentum: float = 0.995
     mean_bound: float = 4.0
+    cmd_dim: int = 3                 # 3=[vx,wz,stop]; 7 adds [path_cte,path_herr,path_look_herr,path_active]
 
 
 def compute_risk_targets(
@@ -332,8 +333,10 @@ class ProprioWorldModelActorCritic(nn.Module):
         self.latent_dim = int(self.cfg.latent_dim)
         self.risk_size = int(self.cfg.risk_size)
         self.mean_bound = float(self.cfg.mean_bound)
+        cfg_cmd_dim = int(self.cfg.cmd_dim)
+        cmd_dim = cfg_cmd_dim if self.frame_size >= cfg_cmd_dim else 0
         self.sensor_dim = int(sensor_dim) if sensor_dim is not None else (
-            self.frame_size - 3 if self.frame_size > 3 else self.frame_size
+            self.frame_size - cmd_dim if self.frame_size > cmd_dim else self.frame_size
         )
 
         self.obs_norm = RunningNorm(self.frame_size)
@@ -404,7 +407,6 @@ class ProprioWorldModelActorCritic(nn.Module):
             nn.Linear(64, 1),
         )
         # Phase-aware latent-space actor emulator for closed-loop K-step self-imagination (zero raw obs needed)
-        cmd_dim = 3 if self.frame_size >= 3 else 0
         self.cmd_dim = cmd_dim
         self.latent_action_head = nn.Sequential(
             nn.Linear(hz_dim + cmd_dim + self.action_size, 96),
@@ -509,16 +511,21 @@ class ProprioWorldModelActorCritic(nn.Module):
 
     @torch.no_grad()
     def update_ema_target(self, momentum: float | None = None) -> None:
-        """Polyak-update EMA target encoder toward online encoder after each optimizer step."""
+        """Polyak-update EMA target encoder toward online encoder using fused foreach ops."""
         m = self.cfg.ema_momentum if momentum is None else float(momentum)
-        pairs = (
-            (self.ema_context_tcn, self.context_tcn),
-            (self.ema_encoder_trunk, self.encoder_trunk),
-            (self.ema_latent_head, self.latent_head),
-        )
-        for ema_mod, online_mod in pairs:
-            for p_ema, p_on in zip(ema_mod.parameters(), online_mod.parameters()):
-                p_ema.data.mul_(m).add_(p_on.data, alpha=1.0 - m)
+        ema_params = [
+            p.data
+            for mod in (self.ema_context_tcn, self.ema_encoder_trunk, self.ema_latent_head)
+            for p in mod.parameters()
+        ]
+        on_params = [
+            p.data
+            for mod in (self.context_tcn, self.encoder_trunk, self.latent_head)
+            for p in mod.parameters()
+        ]
+        if ema_params:
+            torch._foreach_mul_(ema_params, m)
+            torch._foreach_add_(ema_params, on_params, alpha=1.0 - m)
 
     def parameter_summary(self) -> dict[str, int]:
         """Split parameter counts into deployable core vs training-only modules."""
@@ -1016,7 +1023,7 @@ class ProprioWorldModelActorCritic(nn.Module):
         det_actions: torch.Tensor | None = None,
         next_risk_targets: torch.Tensor | None = None,
         valid_incl_term: torch.Tensor | None = None,
-        cl_coef_scale: float = 1.0,
+        cl_coef_scale: float | torch.Tensor = 1.0,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Multi-step ``K``-horizon (default 1.0 s = 10 steps) Dreamer-CDP + WM-LOCO loss.
 
@@ -1069,8 +1076,14 @@ class ProprioWorldModelActorCritic(nn.Module):
         # Open-loop K-step latent rollout strictly conditioned on executed actions (zero peeking at future obs!)
         imag = self._imagine_from_hz(h0, z0, future_actions=actions)
 
-        # 1. Step-0 explicit 7D physical state loss
-        est0_loss = F.smooth_l1_loss(est0.float(), est_targets[:, 0].float(), beta=0.15)
+        # 1. Step-0 explicit 7D physical state loss (emphasize [vx, wz, drag] so velocity never lags!)
+        est_ch_w = (
+            est0.new_tensor([2.0, 1.0, 1.5, 1.0, 1.0, 1.2, 1.0], dtype=torch.float32)
+            if self.est_size == 7
+            else est0.new_ones((self.est_size,), dtype=torch.float32)
+        )
+        est_w_norm = est_ch_w / est_ch_w.mean()
+        est0_loss = (F.smooth_l1_loss(est0.float(), est_targets[:, 0].float(), beta=0.15, reduction='none') * est_w_norm).mean()
 
         # 2. Multi-step Dreamer-CDP / JEPA latent prediction loss (SmoothL1 + Cosine)
         pred_z = imag.pred_z_seq.float()  # [M, K, D]
@@ -1093,8 +1106,8 @@ class ProprioWorldModelActorCritic(nn.Module):
         vicreg_loss = self.cfg.vicreg_var_coef * var_loss + self.cfg.vicreg_cov_coef * cov_loss
 
         # 4. Multi-step future 7D physical state supervision across k = 1..K (0.1 s .. 1.0 s)
-        fut_est_per = F.smooth_l1_loss(
-            imag.est_seq.float(), est_targets[:, 1:].float(), beta=0.15, reduction='none'
+        fut_est_per = (
+            F.smooth_l1_loss(imag.est_seq.float(), est_targets[:, 1:].float(), beta=0.15, reduction='none') * est_w_norm
         ).mean(dim=-1)  # [M, K]
         fut_est_loss = (fut_est_per * step_w).sum() / w_sum
 
@@ -1157,8 +1170,14 @@ class ProprioWorldModelActorCritic(nn.Module):
         lat_act_per = (pred_lat_act - act_distill_tgt).square().mean(dim=-1)
         latent_act_loss = (lat_act_per * valid).sum() / valid.sum().clamp_min(1.0)
 
-        eff_cl_coef = float(self.cfg.cl_rollout_coef) * max(0.0, float(cl_coef_scale))
-        if eff_cl_coef > 0.0:
+        cl_is_tensor = isinstance(cl_coef_scale, torch.Tensor)
+        if cl_is_tensor:
+            eff_cl_coef: float | torch.Tensor = float(self.cfg.cl_rollout_coef) * cl_coef_scale.to(device=device, dtype=torch.float32).clamp_min(0.0)
+            run_cl = float(self.cfg.cl_rollout_coef) > 0.0
+        else:
+            eff_cl_coef = float(self.cfg.cl_rollout_coef) * max(0.0, float(cl_coef_scale))
+            run_cl = eff_cl_coef > 0.0
+        if run_cl:
             imag_cl = self._imagine_from_hz(
                 h0.detach(),
                 z0.detach(),
@@ -1197,7 +1216,7 @@ class ProprioWorldModelActorCritic(nn.Module):
         total_loss = (
             self.cfg.cdp_coef * cdp_loss
             + vicreg_loss
-            + self.cfg.est_coef * (0.5 * est0_loss + fut_est_loss)
+            + self.cfg.est_coef * (est0_loss + fut_est_loss)
             + self.cfg.risk_coef * fut_risk_loss
             + self.cfg.reward_coef * fut_rew_loss
             + self.cfg.latent_act_coef * latent_act_loss
@@ -1231,12 +1250,8 @@ class ProprioWorldModelActorCritic(nn.Module):
             if fut_risk_tgt is not None:
                 r_err = (imag.risk_seq.float() - fut_risk_tgt).abs()  # [M, K, R]
                 vm3 = risk_valid.unsqueeze(-1).expand_as(r_err)
-                spike_mask = (fut_risk_tgt >= 0.30) & (vm3 > 0.5)
-                risk_spike_mae = (
-                    r_err[spike_mask].mean()
-                    if bool(spike_mask.any())
-                    else torch.zeros((), device=device, dtype=torch.float32)
-                )
+                spike_f = ((fut_risk_tgt >= 0.30) & (vm3 > 0.5)).to(dtype=torch.float32)
+                risk_spike_mae = (r_err * spike_f).sum() / spike_f.sum().clamp_min(1.0)
                 clr_mae = (r_err[..., 2] * risk_valid).sum() / risk_valid.sum().clamp_min(1.0)
             else:
                 risk_spike_mae = torch.zeros((), device=device, dtype=torch.float32)
@@ -1272,6 +1287,7 @@ _WM_PAIR_SWAP_10 = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8)
 def mirror_world_model_chunks(
     chunks: dict[str, torch.Tensor],
     include_q_err: bool = False,
+    include_path_obs: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Exact Z2 (y -> -y) left-right reflection of multi-step world-model sequence chunks.
 
@@ -1303,6 +1319,11 @@ def mirror_world_model_chunks(
     m_obs[..., off + 10 : off + 14] = -obs[..., off + 10 : off + 14]
     off += 14
     m_obs[..., off + 1] = -obs[..., off + 1]
+    off += 3
+    if include_path_obs:
+        m_obs[..., off + 0] = -obs[..., off + 0]
+        m_obs[..., off + 1] = -obs[..., off + 1]
+        m_obs[..., off + 2] = -obs[..., off + 2]
 
     m_act = act.clone()
     m_act[..., 0:10] = act[..., p10]
