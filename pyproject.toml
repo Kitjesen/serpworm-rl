@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "serpworm-rl"
-version = "0.9.1"
-description = "SerpWorm-RL & FlexGraph / FlexGraph-RS v2: FP64 fused_cuda & Rust DER/C-IPC rigid-flexible physics, Option-1 needle-clutch calibration, FlexWM 1.0s world-model & pure-proprioceptive autonomous RL, morphology-agnostic FlexGraph RL, and TorchScript HIL deployment."
+version = "0.0.2"
+description = "SerpWorm-RL & FlexGraph: FP64 fused_cuda, ROM CUDA & Rust DER/C-IPC rigid-flexible physics, needle-clutch calibration, FlexWM 1.0s world-model & path-tracking RL, morphology-agnostic FlexGraph RL, and TorchScript HIL deployment."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
