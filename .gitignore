@@ -22,6 +22,9 @@ runs/
 validation_logs/
 docs/*.pptx
 
+# Fonts (local Windows copies)
+assets/fonts/*.ttc
+
 # Compiled binaries, native libraries & model weights
 rust/**/target/
 *.dll

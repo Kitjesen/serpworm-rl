@@ -27,8 +27,9 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT / 'runs' / 'advisor_ppt_2026'
 V2_DIR = DATA_DIR / 'visual_cards_v2'
+V2_TERRAIN_DIR = ROOT / 'runs' / 'demos' / 'four_terrains_v2'
 OUT_DIR = DATA_DIR / 'visual_cards_v3'
-ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\af2331aa-fed3-417b-91eb-a819ea61cc1e')
+ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201')
 CINEMA_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\f73cac4e-e020-45f8-8260-4ef35ac584ad')
 
 NAVY = '#002060'
@@ -84,68 +85,77 @@ def _add_pill(
 
 
 # ---------------------------------------------------------------------------
-# Slide 4: Loose Sand + Multi-Terrain -> Real UTM/Soft -> Differentiable Co-Design
+# Slide 4: PA12 Head 4-Terrain Collage -> Real UTM & Balance -> Differentiable Co-Design
 # ---------------------------------------------------------------------------
-def build_s4_c1_sand_and_terrains(out_path: Path) -> None:
-    sand_p = CINEMA_DIR / 'serpworm_full_bearing_sand_closeup.png'
-    ter4_p = ROOT / 'runs' / 'demos' / 'contact_4terrain_preview.png'
-    field_p = ROOT / 'runs' / 'thesis_assets' / 'realistic_field' / 'keyframes' / 'realistic_field_6panel_clean.png'
+def build_s4_c1_sand_and_terrains(v2_summ: dict[str, Any], out_path: Path) -> None:
+    sand_p = V2_TERRAIN_DIR / 'terrain_sand_closeup.png'
+    soil_p = V2_TERRAIN_DIR / 'terrain_soil_closeup.png'
+    grav_p = V2_TERRAIN_DIR / 'terrain_gravel_closeup.png'
+    grss_p = V2_TERRAIN_DIR / 'terrain_grass_closeup.png'
 
     img_sand = _crop_frac(sand_p, 0.02, 0.04, 0.98, 0.96)
-    img_ter4 = _crop_frac(ter4_p, 0.14, 0.13, 0.88, 0.91)
-    img_ramp = _crop_frac(field_p, 0.345, 0.555, 0.655, 0.965)
-    img_grav = _crop_frac(field_p, 0.675, 0.555, 0.985, 0.965)
-    mw = min(img_ramp.shape[1], img_grav.shape[1])
-    img_field_stack = np.concatenate([img_ramp[:, :mw], img_grav[:, :mw]], axis=0)
+    img_soil = _crop_frac(soil_p, 0.02, 0.04, 0.98, 0.96)
+    img_grav = _crop_frac(grav_p, 0.02, 0.04, 0.98, 0.96)
+    img_grss = _crop_frac(grss_p, 0.02, 0.04, 0.98, 0.96)
 
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.15, 1.00], hspace=0.055, wspace=0.045, left=0.015, right=0.985, top=0.985, bottom=0.015)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
+    gs = fig.add_gridspec(2, 2, hspace=0.048, wspace=0.040, left=0.014, right=0.986, top=0.986, bottom=0.014)
 
-    ax_top = fig.add_subplot(gs[0, :])
-    _style_panel_ax(ax_top, img_sand, NAVY, lw=1.7)
-    _add_pill(ax_top, '32万颗粒 MPM 松软沙槽全承重仿真 (误差 0.74%, Bekker R²=0.981)', x=0.02, y=0.95, fc=NAVY, fs=8.3)
+    s_s = v2_summ['sand']
+    s_l = v2_summ['soil']
+    s_g = v2_summ['gravel']
+    s_c = v2_summ['grass']
+
+    ax_tl = fig.add_subplot(gs[0, 0])
+    _style_panel_ax(ax_tl, img_sand, NAVY, lw=1.6)
+    _add_pill(ax_tl, f"干沙 MPM · +{s_s['forward_distance_m']*100:.1f}cm (|ΔFz| {s_s['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=NAVY, fs=8.8)
+
+    ax_tr = fig.add_subplot(gs[0, 1])
+    _style_panel_ax(ax_tr, img_soil, AMBER, lw=1.6)
+    _add_pill(ax_tr, f"黏土 MPM · +{s_l['forward_distance_m']*100:.1f}cm (|ΔFz| {s_l['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=AMBER, fs=8.8)
 
     ax_bl = fig.add_subplot(gs[1, 0])
-    _style_panel_ax(ax_bl, img_ter4, TEAL, lw=1.5)
-    _add_pill(ax_bl, '硬地/地毯/软土并行接触 (漂移降 348×)', x=0.03, y=0.95, fc=TEAL, fs=7.7)
+    _style_panel_ax(ax_bl, img_grav, BLUE, lw=1.6)
+    _add_pill(ax_bl, f"3D 石子 DEM · +{s_g['forward_distance_m']*100:.1f}cm (|ΔFz| {s_g['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=BLUE, fs=8.8)
 
     ax_br = fig.add_subplot(gs[1, 1])
-    _style_panel_ax(ax_br, img_field_stack, BLUE, lw=1.5)
-    _add_pill(ax_br, '6° 混凝土坡道与碎石/管土过渡地形', x=0.50, y=0.50, ha='center', va='center', fc=BLUE, fs=7.6)
+    _style_panel_ax(ax_br, img_grss, GREEN, lw=1.6)
+    _add_pill(ax_br, f"活体草地 · +{s_c['forward_distance_m']*100:.1f}cm (|ΔFz| {s_c['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=GREEN, fs=8.8)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
 def build_s4_c2_real_utm_and_soft(out_path: Path) -> None:
     utm_p = ROOT / 'runs' / 'utm_validation' / 'utm_scene_side_by_side_preview.png'
     b126_p = ROOT / 'runs' / 'bench_exp126_128' / 'bench_126_128_real_vs_sim_3mode_sheet.png'
-    sqz_p = CINEMA_DIR / 'serpworm_deformable_squeeze_keyframes.png'
+    proof_p = ROOT / 'benchmarks' / 'results' / 'fig_four_terrain_physics_proof.png'
 
     img_utm_rig = _crop_frac(utm_p, 0.0, 0.0, 1.0, 0.535)
     img_exp128 = _crop_frac(b126_p, 0.0, 0.005, 1.0, 0.342)
     img_utm_f = _crop_frac(utm_p, 0.0, 0.540, 0.495, 1.0)
-    img_sqz = _crop_frac(sqz_p, 0.668, 0.502, 0.998, 0.996)
+    img_balance = _crop_frac(proof_p, 0.345, 0.502, 0.672, 0.996)
 
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.64, 1.00], hspace=0.055, wspace=0.045, left=0.015, right=0.985, top=0.985, bottom=0.015)
 
     ax_tl = fig.add_subplot(gs[0, 0])
     _style_panel_ax(ax_tl, img_utm_rig, NAVY, lw=1.5)
-    _add_pill(ax_tl, '万能试验机 45mm 压载 (42.7 vs 42.7 N)', x=0.03, y=0.95, fc=NAVY, fs=7.6)
+    _add_pill(ax_tl, '万能试验机 45mm 压载 (42.7 vs 42.7 N)', x=0.03, y=0.95, fc=NAVY, fs=8.4)
 
     ax_tr = fig.add_subplot(gs[0, 1])
     _style_panel_ax(ax_tr, img_exp128, BLUE, lw=1.5)
-    _add_pill(ax_tr, '光学平台双拉绳 (36.8 vs 37.2 mm)', x=0.03, y=0.05, va='bottom', fc=BLUE, fs=7.6)
+    _add_pill(ax_tr, '光学平台双拉绳 (36.8 vs 37.2 mm)', x=0.03, y=0.05, va='bottom', fc=BLUE, fs=8.4)
 
     ax_bl = fig.add_subplot(gs[1, 0])
     _style_panel_ax(ax_bl, img_utm_f, TEAL, lw=1.5)
+    _add_pill(ax_bl, '非线性软化刚度曲线吻合', x=0.04, y=0.95, fc=TEAL, fs=8.2)
 
     ax_br = fig.add_subplot(gs[1, 1])
-    _style_panel_ax(ax_br, img_sqz, GREEN, lw=1.5)
-    _add_pill(ax_br, '挤压弹性体墙与织物帘 (ANP 84.3%)', x=0.03, y=0.95, fc=GREEN, fs=7.6)
+    _style_panel_ax(ax_br, img_balance, GREEN, lw=1.5)
+    _add_pill(ax_br, '四地形总支撑力平衡 (Fz≈36.76 N)', x=0.05, y=0.14, va='bottom', fc=GREEN, fs=8.3)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
@@ -167,22 +177,22 @@ def build_s4_c3_codesign_and_speed(arena: dict[str, Any], out_path: Path) -> Non
     img_pareto = _crop_frac(fig7_p, 0.505, 0.022, 0.996, 0.498)
     cg1024 = next(r for r in arena['panel4_scaling']['flexgraph_cudagraph'] if r['batch'] == 1024 and r['tets'] == 120)
 
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
     gs = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.00], hspace=0.055, wspace=0.045, left=0.015, right=0.985, top=0.985, bottom=0.015)
 
     ax_top = fig.add_subplot(gs[0, :])
     _style_panel_ax(ax_top, img_race, AMBER, lw=1.7)
-    _add_pill(ax_top, '可微伴随进化本体：香槟金最优构型 MPM 沙地提速 +332.9%，能耗 -92.0%', x=0.5, y=0.95, ha='center', fc=NAVY, fs=8.1)
+    _add_pill(ax_top, '可微伴随进化本体：香槟金最优构型 MPM 沙地提速 +332.9%，能耗 -92.0%', x=0.5, y=0.95, ha='center', fc=NAVY, fs=8.8)
 
     ax_bl = fig.add_subplot(gs[1, 0])
     _style_panel_ax(ax_bl, img_evo, TEAL, lw=1.5)
-    _add_pill(ax_bl, '原银构型 → 可微进化香槟金', x=0.03, y=0.95, fc=TEAL, fs=7.7)
+    _add_pill(ax_bl, '原银构型 → 可微进化香槟金', x=0.03, y=0.95, fc=TEAL, fs=8.4)
 
     ax_br = fig.add_subplot(gs[1, 1])
     _style_panel_ax(ax_br, img_pareto, BLUE, lw=1.5)
-    _add_pill(ax_br, f"RTX 5060: {cg1024['env_steps_per_s']:,.0f} 步/s (11.7× MuJoCo)", x=0.975, y=0.72, ha='right', va='top', fc=NAVY, fs=7.3)
+    _add_pill(ax_br, f"RTX 5060: {cg1024['env_steps_per_s']:,.0f} 步/s (11.7× MuJoCo)", x=0.975, y=0.72, ha='right', va='top', fc=NAVY, fs=8.1)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
@@ -199,29 +209,29 @@ def build_s5_c1_rigidflex_prior_zeroshot(p5: dict[str, Any], out_path: Path) -> 
     img_cot_d = _crop_frac(cot_p, 0.525, 0.530, 0.996, 0.992)
 
     n7_spd = p5['cross_morphology_eval']['serpworm_N7']['mean_v_arc_m_s'] * 1000.0
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
     gs = fig.add_gridspec(3, 2, height_ratios=[0.88, 0.14, 1.06], hspace=0.04, wspace=0.04, left=0.015, right=0.985, top=0.985, bottom=0.015)
 
     ax_tl = fig.add_subplot(gs[0, 0])
     _style_panel_ax(ax_tl, img_modes, NAVY, lw=1.5)
-    _add_pill(ax_tl, 'CAD 三模态刚柔步态协同', x=0.03, y=0.95, fc=NAVY, fs=7.9)
+    _add_pill(ax_tl, 'CAD 三模态刚柔步态协同', x=0.03, y=0.95, fc=NAVY, fs=8.7)
 
     ax_tr = fig.add_subplot(gs[0, 1])
     _style_panel_ax(ax_tr, img_n7, TEAL, lw=1.5)
-    _add_pill(ax_tr, f'零样本 7 节 N7 ({n7_spd:.1f} mm/s | 存活100%)', x=0.03, y=0.95, fc=TEAL, fs=7.7)
+    _add_pill(ax_tr, f'零样本 7 节 N7 ({n7_spd:.1f} mm/s | 存活100%)', x=0.03, y=0.95, fc=TEAL, fs=8.5)
 
     ax_mid = fig.add_subplot(gs[1, :])
     ax_mid.axis('off')
     ax_mid.text(
         0.5, 0.5, '动力学图+Z2 等变先验 (0.74→0.0)  |  较经典 CPG 节能 2.6~3.8× (无须失速)',
-        transform=ax_mid.transAxes, ha='center', va='center', fontsize=8.4, fontweight='bold', color=WHITE,
+        transform=ax_mid.transAxes, ha='center', va='center', fontsize=9.1, fontweight='bold', color=WHITE,
         bbox=dict(boxstyle='round,pad=0.30', facecolor=NAVY, edgecolor=TEAL, lw=1.1),
     )
 
     ax_bot = fig.add_subplot(gs[2, :])
     _style_panel_ax(ax_bot, img_cot_d, GREEN, lw=1.6)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
@@ -243,26 +253,26 @@ def build_s5_c3_industrial_multiterrain_adapt(p5: dict[str, Any], out_path: Path
     ab = p5['disturbance_ablation']['flexspine_crawler']['low_friction']
     low_gain = 100.0 * (ab['full_him_dreamwaq']['mean_v_arc_m_s'] - ab['ablate_no_history']['mean_v_arc_m_s']) / ab['ablate_no_history']['mean_v_arc_m_s']
 
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.96, 1.08], hspace=0.055, wspace=0.04, left=0.015, right=0.985, top=0.985, bottom=0.015)
 
     ax_tl = fig.add_subplot(gs[0, 0])
     _style_panel_ax(ax_tl, img_mis, NAVY, lw=1.5)
-    _add_pill(ax_tl, '5 阶段全地形工业管廊连续巡检', x=0.03, y=0.95, fc=NAVY, fs=7.8)
+    _add_pill(ax_tl, '5 阶段全地形工业管廊连续巡检', x=0.03, y=0.95, fc=NAVY, fs=8.6)
 
     ax_tr = fig.add_subplot(gs[0, 1])
     _style_panel_ax(ax_tr, img_p4, TEAL, lw=1.5)
-    _add_pill(ax_tr, '弯管 / S管 / 方管与沙土耦合自适应', x=0.50, y=0.985, ha='center', va='top', fc=TEAL, fs=7.4)
+    _add_pill(ax_tr, '弯管 / S管 / 方管与沙土耦合自适应', x=0.50, y=0.985, ha='center', va='top', fc=TEAL, fs=8.2)
 
     ax_bl = fig.add_subplot(gs[1, 0])
     _style_panel_ax(ax_bl, img_pa, BLUE, lw=1.5)
-    _add_pill(ax_bl, '42 种管径×阻尼未见工况泛化', x=0.50, y=0.99, ha='center', va='top', fc=NAVY, fs=7.2)
+    _add_pill(ax_bl, '42 种管径×阻尼未见工况泛化', x=0.50, y=0.99, ha='center', va='top', fc=NAVY, fs=8.0)
 
     ax_br = fig.add_subplot(gs[1, 1])
     _style_panel_ax(ax_br, img_pb, GREEN, lw=1.5)
-    _add_pill(ax_br, f'潜空间物理聚类\n低摩擦 +{low_gain:.1f}% | 双失效存活', x=0.97, y=0.97, ha='right', va='top', fc=GREEN, fs=7.1)
+    _add_pill(ax_br, f'潜空间物理聚类\n低摩擦 +{low_gain:.1f}% | 双失效存活', x=0.97, y=0.97, ha='right', va='top', fc=GREEN, fs=7.9)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
@@ -282,16 +292,16 @@ def build_s6_c1_rigidflex_sysid_generalization(p6: dict[str, Any], out_path: Pat
     sw = p6['p6a_rigid_flex_sysid']['flexspine_crawler']
     tf = p6['p6a_rigid_flex_sysid']['tendon_soft_gripper']
 
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.95, 1.08], hspace=0.22, wspace=0.24, left=0.08, right=0.98, top=0.98, bottom=0.09)
 
     ax_tl = fig.add_subplot(gs[0, 0])
     _style_panel_ax(ax_tl, img_pipe_stack, NAVY, lw=1.5)
-    _add_pill(ax_tl, '管壁挤压刚柔截面：0.07s 短窗辨识', x=0.5, y=0.50, ha='center', va='center', fc=NAVY, fs=7.3)
+    _add_pill(ax_tl, '管壁挤压刚柔截面：0.07s 短窗辨识', x=0.5, y=0.50, ha='center', va='center', fc=NAVY, fs=8.1)
 
     ax_tr = fig.add_subplot(gs[0, 1])
     _style_panel_ax(ax_tr, img_stiff, TEAL, lw=1.5)
-    _add_pill(ax_tr, '在线精校后刚度软化曲线精准吻合', x=0.97, y=0.62, ha='right', va='top', fc=TEAL, fs=7.2)
+    _add_pill(ax_tr, '在线精校后刚度软化曲线精准吻合', x=0.97, y=0.62, ha='right', va='top', fc=TEAL, fs=8.0)
 
     # Bottom-left: Held-out 3.8Hz unseen trajectory RMSE drop (from live JSON)
     ax_bl = fig.add_subplot(gs[1, 0])
@@ -310,11 +320,11 @@ def build_s6_c1_rigidflex_sysid_generalization(p6: dict[str, Any], out_path: Pat
     ax_bl.set_title('未见 3.8 Hz 轨迹跨工况预测误差', fontsize=8.8, fontweight='bold', color=NAVY, pad=4)
     ax_bl.tick_params(axis='y', labelsize=7.5)
     ax_bl.grid(True, axis='y', alpha=0.25)
-    ax_bl.legend(loc='upper left', fontsize=7.0, frameon=True)
+    ax_bl.legend(loc='upper left', fontsize=7.6, frameon=True)
     for bar, val in zip(b1, nom_e):
-        ax_bl.text(bar.get_x() + bar.get_width() / 2, val * 1.15, f'{val:.3f}', ha='center', va='bottom', fontsize=7.3, fontweight='bold', color=CRIMSON)
+        ax_bl.text(bar.get_x() + bar.get_width() / 2, val * 1.15, f'{val:.3f}', ha='center', va='bottom', fontsize=7.8, fontweight='bold', color=CRIMSON)
     for bar, val, rx in zip(b2, upd_e, (sw['heldout_err_reduction_x'], tf['heldout_err_reduction_x'])):
-        ax_bl.text(bar.get_x() + bar.get_width() / 2, val * 1.18, f'{val:.3f}\n(↓{rx:.1f}×)', ha='center', va='bottom', fontsize=7.2, fontweight='bold', color=NAVY)
+        ax_bl.text(bar.get_x() + bar.get_width() / 2, val * 1.18, f'{val:.3f}\n(↓{rx:.1f}×)', ha='center', va='bottom', fontsize=7.7, fontweight='bold', color=NAVY)
 
     # Bottom-right: 4-parameter identification error (%) (from live JSON)
     ax_br = fig.add_subplot(gs[1, 1])
@@ -334,14 +344,14 @@ def build_s6_c1_rigidflex_sysid_generalization(p6: dict[str, Any], out_path: Pat
     ax_br.axhline(3.0, color=CRIMSON, ls='--', lw=1.1, label='3% 收敛阈值')
     ax_br.set_ylim(0.0, 3.6)
     ax_br.set_xticks(xk)
-    ax_br.set_xticklabels(xlabels, fontsize=7.6, fontweight='bold', color=SLATE)
-    ax_br.set_ylabel('参数辨识相对误差 (%)', fontsize=8.0, fontweight='bold', color=NAVY)
-    ax_br.set_title('4 类核心物理参数可微伴随精度', fontsize=8.8, fontweight='bold', color=NAVY, pad=4)
-    ax_br.tick_params(axis='y', labelsize=7.5)
+    ax_br.set_xticklabels(xlabels, fontsize=8.0, fontweight='bold', color=SLATE)
+    ax_br.set_ylabel('参数辨识相对误差 (%)', fontsize=8.4, fontweight='bold', color=NAVY)
+    ax_br.set_title('4 类核心物理参数可微伴随精度', fontsize=9.1, fontweight='bold', color=NAVY, pad=4)
+    ax_br.tick_params(axis='y', labelsize=7.8)
     ax_br.grid(True, axis='y', alpha=0.25)
-    ax_br.legend(loc='upper right', fontsize=6.7, frameon=True)
+    ax_br.legend(loc='upper right', fontsize=7.2, frameon=True)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
@@ -361,26 +371,26 @@ def build_s6_c3_flexwm_oil_and_path(out_path: Path) -> None:
     img_oil_v = _crop_frac(oil_plt_p, 0.005, 0.005, 0.992, 0.468)
     img_fwm_d = _crop_frac(fwm_p, 0.498, 0.534, 0.994, 0.994)
 
-    fig = plt.figure(figsize=(8.0, 5.6), dpi=150, facecolor=WHITE)
+    fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
     gs = fig.add_gridspec(2, 2, height_ratios=[0.96, 1.06], hspace=0.055, wspace=0.04, left=0.015, right=0.985, top=0.985, bottom=0.015)
 
     ax_tl = fig.add_subplot(gs[0, 0])
     _style_panel_ax(ax_tl, img_oil, NAVY, lw=1.5)
-    _add_pill(ax_tl, '90° 油污低摩擦弯管 (μ=0.25 突变)', x=0.03, y=0.95, fc=NAVY, fs=7.7)
+    _add_pill(ax_tl, '90° 油污低摩擦弯管 (μ=0.25 突变)', x=0.03, y=0.95, fc=NAVY, fs=8.5)
 
     ax_tr = fig.add_subplot(gs[0, 1])
     _style_panel_ax(ax_tr, img_pt_90, TEAL, lw=1.5)
-    _add_pill(ax_tr, 'FlexWM 闭环直角管跟踪', x=0.03, y=0.80, fc=TEAL, fs=7.6)
+    _add_pill(ax_tr, 'FlexWM 闭环直角管跟踪', x=0.03, y=0.80, fc=TEAL, fs=8.4)
 
     ax_bl = fig.add_subplot(gs[1, 0])
     _style_panel_ax(ax_bl, img_oil_v, BLUE, lw=1.5)
-    _add_pill(ax_bl, '油污摩擦跌落中世界模型追速', x=0.52, y=0.98, ha='center', va='top', fc=NAVY, fs=7.3)
+    _add_pill(ax_bl, '油污摩擦跌落中世界模型追速', x=0.52, y=0.98, ha='center', va='top', fc=NAVY, fs=8.1)
 
     ax_br = fig.add_subplot(gs[1, 1])
     _style_panel_ax(ax_br, img_fwm_d, GREEN, lw=1.5)
-    _add_pill(ax_br, '0.81ms 前瞻 1s 预警 (Cos=0.974)', x=0.97, y=0.88, ha='right', fc=GREEN, fs=7.4)
+    _add_pill(ax_br, '0.81ms 前瞻 1s 预警 (Cos=0.974)', x=0.97, y=0.88, ha='right', fc=GREEN, fs=8.2)
 
-    fig.savefig(out_path, dpi=150, facecolor=WHITE)
+    fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
 
 
@@ -396,9 +406,10 @@ def main() -> None:
     arena = json.loads((DATA_DIR / 'route_a_arena_results.json').read_text(encoding='utf-8'))
     p5 = json.loads((DATA_DIR / 'p5_online_adaptation_results.json').read_text(encoding='utf-8'))
     p6 = json.loads((DATA_DIR / 'p6_online_dynamics_results.json').read_text(encoding='utf-8'))
+    v2_summ = json.loads((V2_TERRAIN_DIR / 'serpworm_4terrain_summaries.json').read_text(encoding='utf-8'))
 
     tasks = [
-        ('s4_c1_sand_and_terrains.png', lambda p: build_s4_c1_sand_and_terrains(p)),
+        ('s4_c1_sand_and_terrains.png', lambda p: build_s4_c1_sand_and_terrains(v2_summ, p)),
         ('s4_c2_real_utm_and_soft.png', lambda p: build_s4_c2_real_utm_and_soft(p)),
         ('s4_c3_codesign_and_speed.png', lambda p: build_s4_c3_codesign_and_speed(arena, p)),
         ('s5_c1_rigidflex_prior_zeroshot.png', lambda p: build_s5_c1_rigidflex_prior_zeroshot(p5, p)),
