@@ -450,6 +450,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fg-cli"
+version = "0.1.0"
+dependencies = [
+ "fg-solver",
+ "rayon",
+ "serde",
+ "serde_json",
+ "serpworm-deploy-rs",
+]
+
+[[package]]
 name = "fg-contact"
 version = "0.1.0"
 dependencies = [
@@ -525,9 +536,11 @@ dependencies = [
  "fg-contact",
  "fg-ir",
  "fg-math",
+ "fg-robots",
  "fg-sdf",
  "rayon",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1490,6 +1503,10 @@ dependencies = [
  "serde",
  "unsafe-libyaml",
 ]
+
+[[package]]
+name = "serpworm-deploy-rs"
+version = "0.1.0"
 
 [[package]]
 name = "sharded-slab"

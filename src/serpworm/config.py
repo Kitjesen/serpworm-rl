@@ -7,16 +7,19 @@ requires changing only configuration—never physics or RL source code.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 __all__ = [
     'ContactModel',
     'TendonPairing',
     'TendonModel',
     'HardwareConfig',
+    'SerpWormMorphologySpec',
+    'parabolic_strip_arc_length_m',
     'DomainRandConfig',
     'TaskConfig',
     'UnifiedTrainConfig',
@@ -69,10 +72,13 @@ class HardwareConfig:
     tendon_stiffness_n_m: float = 2000.0
     tendon_damping_ns_m: float = 0.5
     tendon_y_m: float = 0.0285
-    # Optional UTM-identified spring-steel strip overrides (None -> assets/inputs/parameters.json defaults)
+    # Optional UTM-identified spring-steel strip & morphology geometry overrides
+    # (None -> assets/inputs/parameters.json / nominal CAD defaults)
     strip_width_m: float | None = None
     strip_thickness_m: float | None = None
     stress_free_bow_m: float | None = None
+    strip_chord_m: float | None = None
+    wheel_track_scale: float | None = None
     # Wide thin-ribbon shell correction (E/(1-nu^2) plate bending + restrained-warping torsion)
     strip_thin_shell_compat: bool = False
     # Assembly prestress fraction in [0, 1]: 0=heat-set stress-free arch, 1=flat ribbon elastically buckled into clamps
@@ -541,3 +547,289 @@ class UnifiedTrainConfig:
     stage2_rollout: int = 22
     stage3_rollout: int = 85
     eval_every: int = 25
+
+
+# ---------------------------------------------------------------------------
+# Single Source of Truth: Parametric SerpWorm Hardware & Morphology Spec
+# ---------------------------------------------------------------------------
+_NOMINAL_STRIP_CHORD_M = 0.101
+_NOMINAL_CLAMP_OFF_M = 0.0165
+_NOMINAL_CONN_ARM_M = 0.058
+_NOMINAL_WHEEL_Y_M = 0.0617601286221
+_NOMINAL_WHEEL_RADIUS_M = 0.018
+_NOMINAL_PLATE_INERTIA_PER_KG = (0.0016, 0.0009, 0.0009)
+_SPRING_STEEL_65MN_YIELD_MPA = 1150.0  # quenched/tempered 65Mn spring steel yield strength
+
+
+def parabolic_strip_arc_length_m(
+    chord_m: float,
+    bow_m: float,
+    elements: int = 16,
+) -> float:
+    """Exact discrete polyline arc length matching ``topology.py`` 16-element parabolic arch."""
+    L = float(chord_m)
+    b = float(bow_m)
+    n = max(2, int(elements))
+    total = 0.0
+    prev_x = 0.0
+    prev_y = 0.0
+    for j in range(1, n + 1):
+        u = float(j) / float(n)
+        x = u * L
+        y = 4.0 * b * u * (1.0 - u)
+        total += math.hypot(x - prev_x, y - prev_y)
+        prev_x = x
+        prev_y = y
+    return total
+
+
+@dataclass(frozen=True)
+class SerpWormMorphologySpec:
+    """Single source of truth tying HardwareConfig, FEM topology, ROM, DiffROM, MPM & fabrication dims.
+
+    Guarantees identical strip thickness, stress-free bow, chord/spacing, arc-length strip mass,
+    asymmetric 10-plate rigid masses, wheel track, parallel-axis wheel inertia, and actuator
+    kinematics across every physics backend (zero cross-baseline conversion drift).
+    """
+
+    hardware: HardwareConfig
+    alpha_t: float = 1.0
+    alpha_b: float = 1.0
+    alpha_L: float = 1.0
+    alpha_W: float = 1.0
+    # Resolved base hardware physical dimensions (at alpha = (1, 1, 1, 1))
+    base_strip_width_m: float = 0.016
+    base_strip_thickness_m: float = 0.000220
+    base_bow_height_m: float = 0.0300
+    base_strip_chord_m: float = _NOMINAL_STRIP_CHORD_M
+    clamp_offset_m: float = _NOMINAL_CLAMP_OFF_M
+    conn_arm_m: float = _NOMINAL_CONN_ARM_M
+    base_wheel_half_track_m: float = _NOMINAL_WHEEL_Y_M
+    wheel_radius_m: float = _NOMINAL_WHEEL_RADIUS_M
+    steel_density_kg_m3: float = 7850.0
+    youngs_modulus_pa: float = 200e9
+    poisson_ratio: float = 0.30
+    yield_strength_mpa: float = _SPRING_STEEL_65MN_YIELD_MPA
+    elements_per_strip: int = 16
+    strips_per_segment: int = 8
+    num_segments: int = 5
+    plate_core_masses_kg: tuple[float, ...] = (0.28,) * 10
+    wheel_mass_kg: float = 0.0179
+
+    @classmethod
+    def from_hardware(
+        cls,
+        hardware: HardwareConfig | None = None,
+        *,
+        alpha_t: float = 1.0,
+        alpha_b: float = 1.0,
+        alpha_L: float = 1.0,
+        alpha_W: float = 1.0,
+        parameters_path: Path | str | None = None,
+    ) -> 'SerpWormMorphologySpec':
+        """Resolve exact base physical geometry & asymmetric masses directly from ``HardwareConfig``."""
+        from serpworm.paths import INPUTS_DIR
+
+        hw = hardware if hardware is not None else HardwareConfig.v9_needle_clutch(
+            tendon_pairing='independent_10d', terrain='soft_soil',
+        )
+        p_path = Path(parameters_path) if parameters_path is not None else (INPUTS_DIR / 'parameters.json')
+        params = json.loads(p_path.read_text(encoding='utf-8')) if p_path.is_file() else {}
+
+        base_w = float(hw.strip_width_m if hw.strip_width_m is not None else params.get('strip_width_m', 0.016))
+        base_t = float(hw.strip_thickness_m if hw.strip_thickness_m is not None else params.get('strip_thickness_m', 0.00015))
+        base_b = float(hw.stress_free_bow_m if hw.stress_free_bow_m is not None else params.get('stress_free_bow_m', 0.050717377))
+        base_L = float(hw.strip_chord_m if hw.strip_chord_m is not None else _NOMINAL_STRIP_CHORD_M)
+        base_w_scale = float(hw.wheel_track_scale if hw.wheel_track_scale is not None else 1.0)
+        core_masses = (
+            tuple(float(m) for m in hw.plate_masses_kg[:10])
+            if (hw.plate_masses_kg is not None and len(hw.plate_masses_kg) >= 10)
+            else (0.28,) * 10
+        )
+        return cls(
+            hardware=hw,
+            alpha_t=float(alpha_t),
+            alpha_b=float(alpha_b),
+            alpha_L=float(alpha_L),
+            alpha_W=float(alpha_W),
+            base_strip_width_m=base_w,
+            base_strip_thickness_m=base_t,
+            base_bow_height_m=base_b,
+            base_strip_chord_m=base_L,
+            base_wheel_half_track_m=_NOMINAL_WHEEL_Y_M * base_w_scale,
+            steel_density_kg_m3=float(params.get('steel_density_kg_m3', 7850.0)),
+            youngs_modulus_pa=float(params.get('youngs_modulus_pa', 200e9)),
+            poisson_ratio=float(params.get('poisson_ratio', 0.30)),
+            plate_core_masses_kg=core_masses,
+            wheel_mass_kg=float(hw.wheel_mass_kg),
+        )
+
+    def with_scales(
+        self,
+        alpha_t: float = 1.0,
+        alpha_b: float = 1.0,
+        alpha_L: float = 1.0,
+        alpha_W: float = 1.0,
+    ) -> 'SerpWormMorphologySpec':
+        return replace(
+            self,
+            alpha_t=float(alpha_t),
+            alpha_b=float(alpha_b),
+            alpha_L=float(alpha_L),
+            alpha_W=float(alpha_W),
+        )
+
+    @property
+    def strip_thickness_m(self) -> float:
+        return self.base_strip_thickness_m * self.alpha_t
+
+    @property
+    def bow_height_m(self) -> float:
+        return self.base_bow_height_m * self.alpha_b
+
+    @property
+    def strip_chord_m(self) -> float:
+        return self.base_strip_chord_m * self.alpha_L
+
+    @property
+    def intra_plate_spacing_m(self) -> float:
+        return self.clamp_offset_m + self.strip_chord_m
+
+    @property
+    def module_pitch_m(self) -> float:
+        return self.intra_plate_spacing_m + self.conn_arm_m
+
+    @property
+    def wheel_half_track_m(self) -> float:
+        return self.base_wheel_half_track_m * self.alpha_W
+
+    @property
+    def wheel_track_m(self) -> float:
+        return 2.0 * self.wheel_half_track_m
+
+    @property
+    def base_strip_arc_length_m(self) -> float:
+        return parabolic_strip_arc_length_m(self.base_strip_chord_m, self.base_bow_height_m, self.elements_per_strip)
+
+    @property
+    def strip_arc_length_m(self) -> float:
+        return parabolic_strip_arc_length_m(self.strip_chord_m, self.bow_height_m, self.elements_per_strip)
+
+    @property
+    def strip_mass_ratio(self) -> float:
+        """Exact mass ratio of one strip relative to base: ``alpha_t * S(L, b) / S(L0, b0)``."""
+        return self.alpha_t * (self.strip_arc_length_m / max(self.base_strip_arc_length_m, 1e-12))
+
+    @property
+    def base_lumped_plate_mass_kg(self) -> float:
+        """Exact steel mass lumped onto each plate at ``alpha=(1,1,1,1)`` (4 strips/plate)."""
+        return (
+            0.5 * float(self.strips_per_segment)
+            * self.base_strip_width_m
+            * self.base_strip_thickness_m
+            * self.base_strip_arc_length_m
+            * self.steel_density_kg_m3
+        )
+
+    @property
+    def lumped_plate_mass_kg(self) -> float:
+        """Exact steel mass lumped onto each plate at current morphology (4 strips/plate)."""
+        return (
+            0.5 * float(self.strips_per_segment)
+            * self.base_strip_width_m
+            * self.strip_thickness_m
+            * self.strip_arc_length_m
+            * self.steel_density_kg_m3
+        )
+
+    @property
+    def plate_total_masses_kg(self) -> tuple[float, ...]:
+        """Exact per-plate total masses (asymmetric rigid core + lumped arc-length steel strips)."""
+        lm = self.lumped_plate_mass_kg
+        return tuple(m + lm for m in self.plate_core_masses_kg)
+
+    @property
+    def total_mass_kg(self) -> float:
+        return float(sum(self.plate_total_masses_kg))
+
+    @property
+    def total_weight_n(self) -> float:
+        return self.total_mass_kg * 9.81
+
+    @property
+    def wheel_parallel_axis_delta_i_kg_m2(self) -> float:
+        """Exact parallel-axis shift ``dI_xx = dI_zz = 2 * m_w * y0^2 * (alpha_W^2 - 1)`` per plate."""
+        return 2.0 * self.wheel_mass_kg * (self.base_wheel_half_track_m ** 2) * (self.alpha_W ** 2 - 1.0)
+
+    def plate_inertia_diag_kg_m2(self, plate_idx: int = 0) -> tuple[float, float, float]:
+        """Per-plate diagonal inertia ``(Ixx, Iyy, Izz)`` including mass ratio and parallel-axis wheel shift."""
+        m_tot = self.plate_total_masses_kg[int(plate_idx)]
+        dI = self.wheel_parallel_axis_delta_i_kg_m2
+        ixx = max(1e-6, _NOMINAL_PLATE_INERTIA_PER_KG[0] * m_tot + dI)
+        iyy = max(1e-6, _NOMINAL_PLATE_INERTIA_PER_KG[1] * m_tot)
+        izz = max(1e-6, _NOMINAL_PLATE_INERTIA_PER_KG[2] * m_tot + dI)
+        return (ixx, iyy, izz)
+
+    def estimate_max_bending_stress_mpa(self, axial_compression_m: float = 0.036) -> float:
+        """Euler-Bernoulli plate-bending peak surface stress at apex under axial compression ``dx``."""
+        L0 = self.strip_chord_m
+        b0 = self.bow_height_m
+        Lc = max(0.035, L0 - max(0.0, float(axial_compression_m)))
+        b_c = math.sqrt(max(1e-10, b0 * b0 + (3.0 / 16.0) * max(0.0, L0 * L0 - Lc * Lc)))
+        dk = abs((8.0 * b_c) / (Lc * Lc) - (8.0 * b0) / (L0 * L0))
+        e_eff = self.youngs_modulus_pa / max(1.0 - self.poisson_ratio ** 2, 1e-6)
+        return float(0.5 * e_eff * self.strip_thickness_m * dk * 1e-6)
+
+    def to_hardware_config(self) -> HardwareConfig:
+        """Build an exact ``HardwareConfig`` encoding this morphology for FEM/ROM/DiffROM/MPM."""
+        base_slack = float(self.hardware.tendon_slack_m)
+        chord_delta = self.strip_chord_m - _NOMINAL_STRIP_CHORD_M
+        base_stop = float(self.hardware.plate_stop_gap_m)
+        stop_scaled = max(0.045, base_stop + chord_delta)
+        return replace(
+            self.hardware,
+            strip_width_m=self.base_strip_width_m,
+            strip_thickness_m=self.strip_thickness_m,
+            stress_free_bow_m=self.bow_height_m,
+            strip_chord_m=self.strip_chord_m,
+            wheel_track_scale=self.wheel_half_track_m / _NOMINAL_WHEEL_Y_M,
+            tendon_slack_m=base_slack + chord_delta,
+            plate_stop_gap_m=stop_scaled,
+            plate_masses_kg=self.plate_core_masses_kg,
+            wheel_mass_kg=self.wheel_mass_kg,
+        )
+
+    def physical_dims_mm(self) -> dict[str, Any]:
+        """Truthful fabrication dimensions strictly derived from the active hardware preset."""
+        return {
+            'hardware_preset': str(self.hardware.name),
+            'strip_width_mm': round(self.base_strip_width_m * 1000.0, 2),
+            'strip_thickness_mm': round(self.strip_thickness_m * 1000.0, 4),
+            'bow_height_mm': round(self.bow_height_m * 1000.0, 2),
+            'strip_chord_mm': round(self.strip_chord_m * 1000.0, 2),
+            'strip_arc_length_mm': round(self.strip_arc_length_m * 1000.0, 2),
+            'intra_plate_spacing_mm': round(self.intra_plate_spacing_m * 1000.0, 2),
+            'module_pitch_mm': round(self.module_pitch_m * 1000.0, 2),
+            'wheel_track_mm': round(self.wheel_track_m * 1000.0, 2),
+            'total_mass_kg': round(self.total_mass_kg, 5),
+            'total_weight_n': round(self.total_weight_n, 4),
+            'peak_stress_36mm_mpa': round(self.estimate_max_bending_stress_mpa(0.036), 1),
+            'yield_strength_mpa': round(self.yield_strength_mpa, 1),
+            'spec_hash': self.spec_hash,
+        }
+
+    @property
+    def spec_hash(self) -> str:
+        payload = {
+            'hw': self.hardware.to_dict(),
+            'alpha': [round(self.alpha_t, 6), round(self.alpha_b, 6), round(self.alpha_L, 6), round(self.alpha_W, 6)],
+            'dims': [
+                round(self.base_strip_width_m, 7),
+                round(self.base_strip_thickness_m, 7),
+                round(self.base_bow_height_m, 7),
+                round(self.base_strip_chord_m, 7),
+                round(self.base_wheel_half_track_m, 7),
+            ],
+            'plate_core_masses_kg': [round(m, 6) for m in self.plate_core_masses_kg],
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()[:16]

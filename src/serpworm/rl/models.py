@@ -16,19 +16,23 @@ __all__ = [
 
 
 class RunningNorm(nn.Module):
-    """Device-resident Welford normalizer persisted inside module state_dict."""
+    """Device-resident FP32 scale-free Welford normalizer persisted inside module state_dict.
+
+    Uses FP32 buffers (mean, var, count) for full-rate CUDA execution on consumer GPUs while
+    preserving exact state_dict key compatibility with legacy FP64 checkpoints.
+    """
 
     def __init__(self, dim: int, clip: float = 10.0, eps: float = 1e-4, min_var: float = 1e-2):
         super().__init__()
-        self.register_buffer('mean', torch.zeros(dim, dtype=torch.float64))
-        self.register_buffer('var', torch.ones(dim, dtype=torch.float64))
-        self.register_buffer('count', torch.tensor(eps, dtype=torch.float64))
+        self.register_buffer('mean', torch.zeros(dim, dtype=torch.float32))
+        self.register_buffer('var', torch.ones(dim, dtype=torch.float32))
+        self.register_buffer('count', torch.tensor(eps, dtype=torch.float32))
         self.clip = float(clip)
         self.min_var = float(min_var)
 
     @torch.no_grad()
     def update(self, x: torch.Tensor) -> None:
-        flat = x.reshape(-1, self.mean.numel()).to(dtype=torch.float64)
+        flat = x.reshape(-1, self.mean.numel()).to(device=self.mean.device, dtype=torch.float32)
         n = float(flat.shape[0])
         if n <= 0:
             return
@@ -36,29 +40,33 @@ class RunningNorm(nn.Module):
         bv = flat.var(0, unbiased=False)
         delta = bm - self.mean
         tot = self.count + n
-        self.mean.add_(delta * (n / tot))
-        m2 = self.var * self.count + bv * n + delta.square() * (self.count * n / tot)
-        self.var.copy_((m2 / tot).clamp_min(self.min_var))
+        w = n / tot
+        one_m_w = self.count / tot
+        self.mean.add_(delta * w)
+        new_var = self.var * one_m_w + bv * w + delta.square() * (one_m_w * w)
+        self.var.copy_(new_var.clamp_min(self.min_var))
         self.count.copy_(tot)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mean = self.mean.to(device=x.device, dtype=x.dtype)
-        inv_std = self.var.clamp_min(1e-8).rsqrt().to(device=x.device, dtype=x.dtype)
+        mean = self.mean if (self.mean.dtype == x.dtype and self.mean.device == x.device) else self.mean.to(device=x.device, dtype=x.dtype)
+        inv_std = self.var.clamp_min(1e-8).rsqrt()
+        if inv_std.dtype != x.dtype or inv_std.device != x.device:
+            inv_std = inv_std.to(device=x.device, dtype=x.dtype)
         return ((x - mean) * inv_std).clamp(-self.clip, self.clip)
 
 
 class RunningMeanStd:
-    """Standalone Welford normalizer with flat-checkpoint serialization."""
+    """Standalone FP32 scale-free Welford normalizer with flat-checkpoint serialization."""
 
     def __init__(self, size: int, device: str | torch.device = 'cuda', eps: float = 1e-4, clip: float = 10.0):
-        self.mean = torch.zeros(size, device=device, dtype=torch.float64)
-        self.var = torch.ones(size, device=device, dtype=torch.float64)
-        self.count = torch.tensor(eps, device=device, dtype=torch.float64)
+        self.mean = torch.zeros(size, device=device, dtype=torch.float32)
+        self.var = torch.ones(size, device=device, dtype=torch.float32)
+        self.count = torch.tensor(eps, device=device, dtype=torch.float32)
         self.clip = float(clip)
 
     @torch.no_grad()
     def update(self, batch: torch.Tensor) -> None:
-        x = batch.reshape(-1, self.mean.numel()).to(dtype=torch.float64)
+        x = batch.reshape(-1, self.mean.numel()).to(device=self.mean.device, dtype=torch.float32)
         if x.numel() == 0:
             return
         batch_count = float(x.shape[0])
@@ -66,10 +74,11 @@ class RunningMeanStd:
         batch_var = x.var(0, unbiased=False)
         delta = batch_mean - self.mean
         total = self.count + batch_count
-        new_mean = self.mean + delta * (batch_count / total)
-        m2 = self.var * self.count + batch_var * batch_count + delta.square() * (self.count * batch_count / total)
-        self.mean.copy_(new_mean)
-        self.var.copy_((m2 / total).clamp_min(1e-8))
+        w = batch_count / total
+        one_m_w = self.count / total
+        self.mean.add_(delta * w)
+        new_var = self.var * one_m_w + batch_var * w + delta.square() * (one_m_w * w)
+        self.var.copy_(new_var.clamp_min(1e-8))
         self.count.copy_(total)
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
@@ -81,9 +90,9 @@ class RunningMeanStd:
         return {'mean': self.mean.cpu(), 'var': self.var.cpu(), 'count': self.count.cpu(), 'clip': self.clip}
 
     def load_state_dict(self, state: dict) -> None:
-        self.mean.copy_(state['mean'].to(device=self.mean.device, dtype=torch.float64))
-        self.var.copy_(state['var'].to(device=self.var.device, dtype=torch.float64))
-        self.count.copy_(state['count'].to(device=self.count.device, dtype=torch.float64))
+        self.mean.copy_(state['mean'].to(device=self.mean.device, dtype=torch.float32))
+        self.var.copy_(state['var'].to(device=self.var.device, dtype=torch.float32))
+        self.count.copy_(state['count'].to(device=self.count.device, dtype=torch.float32))
         self.clip = float(state.get('clip', self.clip))
 
 
@@ -388,13 +397,26 @@ class ProprioceptiveEstimatorActorCritic(nn.Module):
         feat = tcn(seq_norm.transpose(1, 2))
         return torch.cat((feat.flatten(1), seq_norm[:, -1, :]), dim=-1)
 
-    def estimate(self, obs_seq: torch.Tensor) -> torch.Tensor:
-        """Pure-proprioceptive forward prediction of [vx, vy, wz, wall_conf, wall_side, drag, slip]."""
-        seq_n = self.obs_norm(obs_seq)
-        return self._estimate_from_norm(seq_n)
+    def _encode_three_tcns(self, seq_norm: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fuse est_tcn, actor_tcn, critic_tcn into 2 Conv1d launches with exact state_dict parity."""
+        x0 = F.pad(seq_norm.transpose(1, 2), (2, 0))
+        c_e1, c_a1, c_c1 = self.est_tcn[0], self.actor_tcn[0], self.critic_tcn[0]
+        c_e2, c_a2, c_c2 = self.est_tcn[2], self.actor_tcn[2], self.critic_tcn[2]
+        w1 = torch.cat((c_e1.weight, c_a1.weight, c_c1.weight), dim=0)
+        b1 = torch.cat((c_e1.bias, c_a1.bias, c_c1.bias), dim=0)
+        y1 = F.silu(F.conv1d(x0, w1, b1, stride=c_e1.stride))
+        w2 = torch.cat((c_e2.weight, c_a2.weight, c_c2.weight), dim=0)
+        b2 = torch.cat((c_e2.bias, c_a2.bias, c_c2.bias), dim=0)
+        y2 = F.silu(F.conv1d(F.pad(y1, (2, 0)), w2, b2, stride=c_e2.stride, groups=3))
+        e_f, a_f, c_f = y2.reshape(seq_norm.shape[0], 3, -1).unbind(1)
+        last = seq_norm[:, -1, :]
+        return (
+            torch.cat((e_f, last), dim=-1),
+            torch.cat((a_f, last), dim=-1),
+            torch.cat((c_f, last), dim=-1),
+        )
 
-    def _estimate_from_norm(self, seq_n: torch.Tensor) -> torch.Tensor:
-        raw = self.est_mlp(self._encode_seq(seq_n, self.est_tcn))
+    def _est_post(self, raw: torch.Tensor) -> torch.Tensor:
         # Indices 0..2: unbounded velocity estimates; 3,5,6: [0,1] intensities; 4: [-1,1] signed wall side
         if self.est_size == 7:
             vel = raw[:, :3]
@@ -404,13 +426,24 @@ class ProprioceptiveEstimatorActorCritic(nn.Module):
             return torch.cat((vel, w_conf, w_side, drag_slip), dim=-1)
         return raw
 
+    def estimate(self, obs_seq: torch.Tensor) -> torch.Tensor:
+        """Pure-proprioceptive forward prediction of [vx, vy, wz, wall_conf, wall_side, drag, slip]."""
+        seq_n = self.obs_norm(obs_seq)
+        return self._estimate_from_norm(seq_n)
+
+    def _estimate_from_norm(self, seq_n: torch.Tensor) -> torch.Tensor:
+        return self._est_post(self.est_mlp(self._encode_seq(seq_n, self.est_tcn)))
+
+    def _actor_dist_from_enc(self, act_enc: torch.Tensor, est_pred: torch.Tensor) -> torch.distributions.Normal:
+        raw_mean = self.actor_mlp(torch.cat((act_enc, est_pred.detach()), dim=-1))
+        mean = self.mean_bound * torch.tanh(raw_mean / self.mean_bound)
+        std = self.logstd.clamp(-2.8, 0.5).exp().expand_as(mean)
+        return torch.distributions.Normal(mean.float(), std.float(), validate_args=False)
+
     def _actor_dist_and_est(self, seq_n: torch.Tensor) -> tuple[torch.distributions.Normal, torch.Tensor]:
         est_pred = self._estimate_from_norm(seq_n)
         enc = self._encode_seq(seq_n, self.actor_tcn)
-        raw_mean = self.actor_mlp(torch.cat((enc, est_pred.detach()), dim=-1))
-        mean = self.mean_bound * torch.tanh(raw_mean / self.mean_bound)
-        std = self.logstd.clamp(-2.8, 0.5).exp().expand_as(mean)
-        return torch.distributions.Normal(mean.float(), std.float(), validate_args=False), est_pred
+        return self._actor_dist_from_enc(enc, est_pred), est_pred
 
     @staticmethod
     def log_probability(dist: torch.distributions.Normal, latent: torch.Tensor) -> torch.Tensor:
@@ -424,30 +457,36 @@ class ProprioceptiveEstimatorActorCritic(nn.Module):
 
     def sample(self, obs_seq: torch.Tensor, priv: torch.Tensor):
         seq_n = self.obs_norm(obs_seq)
-        dist, _ = self._actor_dist_and_est(seq_n)
+        est_enc, act_enc, cri_enc = self._encode_three_tcns(seq_n)
+        est_pred = self._est_post(self.est_mlp(est_enc))
+        dist = self._actor_dist_from_enc(act_enc, est_pred)
         latent = dist.rsample()
         priv_n = self.priv_norm(priv)
-        val = self.critic_mlp(torch.cat((self._encode_seq(seq_n, self.critic_tcn), priv_n), dim=-1)).squeeze(-1)
+        val = self.critic_mlp(torch.cat((cri_enc, priv_n), dim=-1)).squeeze(-1)
         return latent.tanh(), latent, self.log_probability(dist, latent), val
 
     def evaluate_full(self, obs_seq: torch.Tensor, priv: torch.Tensor, latent: torch.Tensor):
         """Single-pass PPO + EstNet evaluation returning (logp, entropy, value, det_mu, est_pred)."""
         seq_n = self.obs_norm(obs_seq)
-        dist, est_pred = self._actor_dist_and_est(seq_n)
+        est_enc, act_enc, cri_enc = self._encode_three_tcns(seq_n)
+        est_pred = self._est_post(self.est_mlp(est_enc))
+        dist = self._actor_dist_from_enc(act_enc, est_pred)
         logp = self.log_probability(dist, latent)
         entropy = -self.log_probability(dist, dist.rsample())
         priv_n = self.priv_norm(priv)
-        val = self.critic_mlp(torch.cat((self._encode_seq(seq_n, self.critic_tcn), priv_n), dim=-1)).squeeze(-1)
+        val = self.critic_mlp(torch.cat((cri_enc, priv_n), dim=-1)).squeeze(-1)
         return logp, entropy, val, dist.mean.tanh(), est_pred
 
     def evaluate_full_dist(self, obs_seq: torch.Tensor, priv: torch.Tensor, latent: torch.Tensor):
         """Single-pass evaluation returning (logp, entropy, value, raw_loc, std, est_pred) for exact Gaussian KL & loc symmetry."""
         seq_n = self.obs_norm(obs_seq)
-        dist, est_pred = self._actor_dist_and_est(seq_n)
+        est_enc, act_enc, cri_enc = self._encode_three_tcns(seq_n)
+        est_pred = self._est_post(self.est_mlp(est_enc))
+        dist = self._actor_dist_from_enc(act_enc, est_pred)
         logp = self.log_probability(dist, latent)
         entropy = -self.log_probability(dist, dist.rsample())
         priv_n = self.priv_norm(priv)
-        val = self.critic_mlp(torch.cat((self._encode_seq(seq_n, self.critic_tcn), priv_n), dim=-1)).squeeze(-1)
+        val = self.critic_mlp(torch.cat((cri_enc, priv_n), dim=-1)).squeeze(-1)
         return logp, entropy, val, dist.loc.float(), dist.scale.float(), est_pred
 
     def action(self, obs_seq: torch.Tensor) -> torch.Tensor:

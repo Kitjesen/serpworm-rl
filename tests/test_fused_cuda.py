@@ -8,7 +8,7 @@ from serpworm.physics.fused_cuda import is_available
 from serpworm.physics.gpu_core import GPUCore
 
 
-@pytest.mark.skipif(not is_available(), reason='CUDA + nvcc required for fused_cuda kernel tests')
+@pytest.mark.skipif(not is_available(), reason='CUDA + NVRTC/nvcc required for fused_cuda kernel tests')
 def test_fused_cuda_matches_segment_lu_fp64_parity():
     """Verify bit-level FP64 parity (< 1e-11 m) across settling + tendon + yaw + wheel contact."""
     batch = 4

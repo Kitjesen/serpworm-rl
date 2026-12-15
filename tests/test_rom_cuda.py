@@ -51,7 +51,7 @@ def test_steel_rom_fit_spd_and_accuracy():
     assert rom.fit_stats['bow_q_mae_mm'] < 1.0
 
 
-@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + nvcc required for rom_cuda tests')
+@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + NVRTC/nvcc required for rom_cuda tests')
 def test_rom_core_hybrid_gait_parity_vs_fem():
     """5-segment dynamic hybrid gait on RomCore FP32 must track exact 610-body E=16 FP64 FEM within 3%."""
     from serpworm.physics.rom_core import RomCore
@@ -90,7 +90,7 @@ def test_rom_core_hybrid_gait_parity_vs_fem():
     assert abs(vx_rom - vx_fem) / vx_fem < 0.05
 
 
-@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + nvcc required for rom_cuda tests')
+@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + NVRTC/nvcc required for rom_cuda tests')
 def test_rom_geom_clearance_exact_parity():
     """Fused CUDA pipe membership, arc progress, ground height, and 180-pair clearance must match Python."""
     hw = HardwareConfig.v9_needle_clutch(tendon_pairing='independent_10d', terrain='hard')
@@ -119,7 +119,7 @@ def test_rom_geom_clearance_exact_parity():
     assert float((clr_cu - clr_py).abs().max()) < 1e-5
 
 
-@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + nvcc required for rom_cuda tests')
+@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + NVRTC/nvcc required for rom_cuda tests')
 def test_rom_post_step_exact_parity_and_flexwm_smoke():
     """Fused post_step reward/obs/priv/est/guards must match exact Python formulas and run FlexWM cleanly."""
     hw = HardwareConfig.v9_needle_clutch(tendon_pairing='independent_10d', terrain='hard')
@@ -230,7 +230,7 @@ def test_rom_post_step_exact_parity_and_flexwm_smoke():
     assert a_out.shape == (64, 14) and v_out.shape == (64,) and bool(torch.isfinite(a_out).all())
 
 
-@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + nvcc required for rom_cuda tests')
+@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + NVRTC/nvcc required for rom_cuda tests')
 def test_rom_k_tan4_matches_k_tan1_without_phantom_brake():
     """Adaptive event-triggered K_tan=4 reuse must match K_tan=1 within 2% (eliminating -8% phantom brake)."""
     from serpworm.physics.rom_core import RomCore
@@ -263,7 +263,7 @@ def test_rom_k_tan4_matches_k_tan1_without_phantom_brake():
     assert abs(vx4 - vx1) / vx1 < 0.02
 
 
-@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + nvcc required for rom_cuda tests')
+@pytest.mark.skipif(not is_rom_cuda_available(), reason='CUDA + NVRTC/nvcc required for rom_cuda tests')
 def test_rom_fused_reset_v8_mask_isolation_and_bounds():
     """Fused rom_reset_sample_v8 must touch ONLY masked envs and produce valid DR/regime/cmd tensors."""
     hw = HardwareConfig.v9_needle_clutch(tendon_pairing='independent_10d', terrain='hard')

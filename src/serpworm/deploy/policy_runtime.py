@@ -474,6 +474,7 @@ class DeployMetadata:
     est_size: int = 7
     risk_size: int = 0
     include_q_err: bool = True
+    include_path_obs: bool = False
     tendon_pairing: Literal['paired_5d', 'independent_10d'] = 'independent_10d'
     action_mode: Literal['delta', 'absolute'] = 'delta'
     delta_step_scale: float = 0.50
@@ -496,6 +497,12 @@ class DeployMetadata:
 
     def __post_init__(self) -> None:
         self.frame_flip = tuple(float(v) for v in self.frame_flip)  # type: ignore[assignment]
+        if int(self.frame_size) in (55, 69):
+            self.include_path_obs = True
+
+    @property
+    def cmd_dim(self) -> int:
+        return 7 if self.include_path_obs else 3
 
     def build_hardware_config(self) -> HardwareConfig:
         valid_fields = {f.name for f in dc_fields(HardwareConfig)}
@@ -777,6 +784,9 @@ def load_checkpoint_model_and_meta(
         assert isinstance(model, ProprioWorldModelActorCritic)
         est_size = int(model.est_size)
         include_q_err = bool(ckpt.get('include_q_err', task_dict.get('include_q_err', frame_size >= 65)))
+        include_path_obs = bool(
+            ckpt.get('include_path_obs', task_dict.get('include_path_obs', frame_size in (55, 69)))
+        )
         meta = DeployMetadata(
             model_type='autonomous_flexwm',
             source_schema=source_schema or 'serpworm_autonomous_v9_flexwm',
@@ -786,6 +796,7 @@ def load_checkpoint_model_and_meta(
             est_size=est_size,
             risk_size=int(model.risk_size),
             include_q_err=include_q_err,
+            include_path_obs=include_path_obs,
             tendon_pairing='independent_10d',
             action_mode=str(task_dict.get('action_mode', 'delta')),  # type: ignore[arg-type]
             delta_step_scale=float(task_dict.get('delta_step_scale', 0.50)),
@@ -807,6 +818,9 @@ def load_checkpoint_model_and_meta(
         est_size = int(ckpt.get('est_size', 7))
         mean_bound = float(ckpt.get('mean_bound', 4.0))
         include_q_err = bool(ckpt.get('include_q_err', task_dict.get('include_q_err', frame_size >= 65)))
+        include_path_obs = bool(
+            ckpt.get('include_path_obs', task_dict.get('include_path_obs', frame_size in (55, 69)))
+        )
         model = ProprioceptiveEstimatorActorCritic(
             frame_size=frame_size,
             history_len=history_len,
@@ -826,6 +840,7 @@ def load_checkpoint_model_and_meta(
             est_size=est_size,
             risk_size=0,
             include_q_err=include_q_err,
+            include_path_obs=include_path_obs,
             tendon_pairing='independent_10d',
             action_mode=str(task_dict.get('action_mode', 'delta')),  # type: ignore[arg-type]
             delta_step_scale=float(task_dict.get('delta_step_scale', 0.50)),
@@ -1057,6 +1072,8 @@ class SerpWormPolicyRuntime:
         self.frame_size = int(self.meta.frame_size)
         self.action_size = int(self.meta.action_size)
         self.include_q_err = bool(self.meta.include_q_err)
+        self.include_path_obs = bool(getattr(self.meta, 'include_path_obs', False) or self.frame_size in (55, 69))
+        self.cmd_dim = 7 if self.include_path_obs else 3
         self.has_flexwm = (self.meta.model_type == 'autonomous_flexwm')
         self.has_estnet = (self.meta.model_type in ('autonomous_est', 'autonomous_flexwm')) and (self.meta.est_size > 0)
         self.last_risk: FlexWMRiskPrediction | None = None
@@ -1098,6 +1115,7 @@ class SerpWormPolicyRuntime:
         self._obs_tensor = torch.zeros((1, self.history_len, self.frame_size), device=self.device, dtype=torch.float32)
 
         self.cmd = np.zeros(3, dtype=np.float64)
+        self.path_obs = np.zeros(4, dtype=np.float64)
         self.mode_id: int = 2  # mixed default for v5
         self.last_est: EstNetPrediction | None = None
         self.last_safety: SafetyStatus | None = None
@@ -1139,6 +1157,7 @@ class SerpWormPolicyRuntime:
         packet: np.ndarray | None = None,
         cmd: Sequence[float] | np.ndarray | None = None,
         mode_id: int | None = None,
+        path_obs: Sequence[float] | np.ndarray | None = None,
     ) -> np.ndarray:
         """Construct single observation frame matching ``AutonomousPhaseEnv`` / ``UnifiedSerpWormEnv``."""
         pkt = self._last_packet if packet is None else np.asarray(packet, dtype=np.float64).reshape(20)
@@ -1164,6 +1183,9 @@ class SerpWormPolicyRuntime:
             parts.append(mode_oh)
 
         parts.append(cmd_norm)
+        if self.include_path_obs:
+            p_arr = self.path_obs if path_obs is None else np.asarray(path_obs, dtype=np.float64).reshape(4)
+            parts.append(p_arr)
         frame = np.concatenate(parts).astype(np.float32)
         return np.nan_to_num(frame, nan=0.0, posinf=0.0, neginf=0.0)
 
@@ -1172,6 +1194,7 @@ class SerpWormPolicyRuntime:
         initial_sensor: SensorReading,
         cmd: Sequence[float] = (0.0, 0.0, 0.0),
         mode_id: int = 2,
+        path_obs: Sequence[float] | np.ndarray | None = None,
     ) -> np.ndarray:
         """Reset all filters, rolling 16-frame causal history buffer, and safety watchdog."""
         self.servo_targets = self.servo_neutral.copy()
@@ -1182,6 +1205,11 @@ class SerpWormPolicyRuntime:
         self._pending_phys_action = np.zeros(self.action_size, dtype=np.float64)
         self._last_raw_action = np.zeros(self.action_size, dtype=np.float64)
         self.cmd = np.asarray(cmd, dtype=np.float64).reshape(3).copy()
+        self.path_obs = (
+            np.zeros(4, dtype=np.float64)
+            if path_obs is None
+            else np.asarray(path_obs, dtype=np.float64).reshape(4).copy()
+        )
         self.mode_id = int(mode_id)
         self.last_est = None
         self.last_risk = None
@@ -1191,7 +1219,7 @@ class SerpWormPolicyRuntime:
         self.safety.reset(self.servo_targets, self.yaw_targets, timestamp_s=initial_sensor.timestamp_s)
 
         packet = self.ingest_sensor(initial_sensor, is_reset=True)
-        frame = self.build_frame(packet, self.cmd, self.mode_id)
+        frame = self.build_frame(packet, self.cmd, self.mode_id, self.path_obs)
         self.history[:] = frame[None, :]
         self._initialized = True
         return self.history.copy()
@@ -1259,21 +1287,26 @@ class SerpWormPolicyRuntime:
         return act_np, est_pred, lat_ms
 
     def _sync_latest_frame_command(self) -> None:
-        """Reflect live cmd/mode_id updates into ``history[-1]`` before inference (zero switch lag)."""
+        """Reflect live cmd/path_obs/mode_id updates into ``history[-1]`` before inference (zero switch lag)."""
         cmd_norm = np.array(
             [self.cmd[0] / self.vx_scale, self.cmd[1] / self.wz_scale, self.cmd[2]],
             dtype=np.float32,
         )
-        self.history[-1, -3:] = np.nan_to_num(cmd_norm, nan=0.0, posinf=0.0, neginf=0.0)
+        cmd_end = -self.cmd_dim + 3 if self.cmd_dim > 3 else None
+        self.history[-1, -self.cmd_dim : cmd_end] = np.nan_to_num(cmd_norm, nan=0.0, posinf=0.0, neginf=0.0)
+        if self.include_path_obs:
+            self.history[-1, -4:] = np.nan_to_num(self.path_obs.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         if self.meta.model_type == 'unified_temporal':
             mode_oh = np.zeros(3, dtype=np.float32)
             mode_oh[max(0, min(2, self.mode_id))] = 1.0
-            self.history[-1, -6:-3] = mode_oh
+            mode_end = -self.cmd_dim
+            self.history[-1, mode_end - 3 : mode_end] = mode_oh
 
     def begin_policy_step(
         self,
         cmd: Sequence[float] | np.ndarray | None = None,
         mode_id: int | None = None,
+        path_obs: Sequence[float] | np.ndarray | None = None,
     ) -> PolicyStepResult:
         """Execute 10 Hz policy inference and latch desired targets for the next 5 servo ticks."""
         if not self._initialized:
@@ -1281,6 +1314,9 @@ class SerpWormPolicyRuntime:
         updated_ctrl = False
         if cmd is not None:
             self.cmd = np.asarray(cmd, dtype=np.float64).reshape(3).copy()
+            updated_ctrl = True
+        if path_obs is not None:
+            self.path_obs = np.asarray(path_obs, dtype=np.float64).reshape(4).copy()
             updated_ctrl = True
         if mode_id is not None:
             self.mode_id = int(mode_id)
@@ -1355,14 +1391,17 @@ class SerpWormPolicyRuntime:
         self,
         cmd: Sequence[float] | np.ndarray | None = None,
         mode_id: int | None = None,
+        path_obs: Sequence[float] | np.ndarray | None = None,
     ) -> np.ndarray:
         """Commit ``prev_action`` and append latest preprocessed frame into 16-frame history."""
         if cmd is not None:
             self.cmd = np.asarray(cmd, dtype=np.float64).reshape(3).copy()
+        if path_obs is not None:
+            self.path_obs = np.asarray(path_obs, dtype=np.float64).reshape(4).copy()
         if mode_id is not None:
             self.mode_id = int(mode_id)
         self.prev_action = self._pending_phys_action.copy()
-        frame = self.build_frame(self._last_packet, self.cmd, self.mode_id)
+        frame = self.build_frame(self._last_packet, self.cmd, self.mode_id, self.path_obs)
         self.history[:-1] = self.history[1:]
         self.history[-1] = frame
         return self.history.copy()

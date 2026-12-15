@@ -16,9 +16,11 @@ pub mod bristle_worm;
 pub mod centipede;
 pub mod endoscope;
 pub mod flex_grid;
+pub mod gripper;
 pub mod loader;
 pub mod mjcf;
 pub mod octopus_arm;
+pub mod quadruped;
 #[cfg(feature = "ros-urdf")]
 pub mod ros_urdf;
 pub mod serpworm;
@@ -33,6 +35,7 @@ pub use endoscope::{
 pub use flex_grid::{
     build_rigid_flex_grid, build_rigid_flex_grid_4x4, build_rigid_flex_grid_6x6, FlexGridConfig,
 };
+pub use gripper::{build_tendon_soft_gripper, GripperConfig};
 pub use loader::{
     build_archetype_by_name, build_archetype_default_world, load_graph_from_json_file,
     load_graph_from_json_str, load_graph_from_path, load_graph_from_urdf_flex_file,
@@ -48,6 +51,7 @@ pub use octopus_arm::{
 pub use ros_urdf::{
     graph_from_urdf_robot, load_graph_from_ros_urdf_file, load_graph_from_ros_urdf_str,
 };
+pub use quadruped::{build_quadruped_flex_spine, QuadrupedConfig};
 pub use serpworm::{
     build_serpworm, ParametersJson, SerpWormConfig, SerpWormPreset, WHEEL_DROP_M, WHEEL_HOLES_M,
     WHEEL_RADIUS_M,

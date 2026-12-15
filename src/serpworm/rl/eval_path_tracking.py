@@ -122,9 +122,10 @@ def evaluate_path_tracking(
     scenarios = _build_path_scenarios(vx_nom=vx_nom, wz_max=float(task.wz_max_rad_s), suite=suite)
     n = len(scenarios)
 
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=n, hardware=hw, task=task, dr=DomainRandConfig(enabled=False),
-        device=device, plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        device=device, plate_solver=eff_solver,
         noise=False, forced_regime=0, rom_tangent_interval=rom_tangent_interval,
     )
     model = build_autonomous_model_from_ckpt(ckpt, device=device)
@@ -136,6 +137,8 @@ def evaluate_path_tracking(
     for i, (_nm, _path, pspec, rid, _tcfg) in enumerate(scenarios):
         env.c.pipe_cfg[i] = torch.tensor(pspec, device=device, dtype=env.dtype)
         env.regime_id[i] = rid
+    if hasattr(env.c, 'sync_env_params'):
+        env.c.sync_env_params(torch.ones(n, device=device, dtype=torch.bool))
 
     tracker = BatchPathTracker([s[1] for s in scenarios], [s[4] for s in scenarios])
     cmd0, d0 = tracker.step_from_plates(env.c.x[:, :10], device=device, dtype=env.dtype)
@@ -277,7 +280,7 @@ def main(argv=None) -> None:
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--seconds', type=float, default=28.0)
     p.add_argument('--suite', choices=('all', 'open', 'pipes'), default='all')
-    p.add_argument('--plate-solver', choices=('rom_cuda', 'fused_cuda', 'segment_lu'), default='rom_cuda')
+    p.add_argument('--plate-solver', choices=('rom_cuda', 'rom_torch', 'rom_rust', 'fused_cuda', 'segment_lu'), default='rom_cuda')
     p.add_argument('--rom-tangent-interval', type=int, default=4)
     p.add_argument('--save-traj', action='store_true')
     args = p.parse_args(argv)

@@ -34,6 +34,10 @@ __all__ = [
     'FS_CMD_SET_DAMPING',
     'FS_CMD_QUERY_ANGLE',
     'FS_CMD_QUERY_MONITOR',
+    'FS_SET_ANGLE_FRAME_BYTES',
+    'FS_QUERY_ANGLE_REQ_BYTES',
+    'FS_QUERY_ANGLE_RESP_BYTES',
+    'FS_CYCLE_BYTES_PER_SERVO',
     'SensorReading',
     'HardwareBridge',
     'MockHardwareConfig',
@@ -41,6 +45,8 @@ __all__ = [
     'FashionStarConfig',
     'FashionStarSerialBridge',
     'TelemetryRecorder',
+    'estimate_serial_cycle_ms',
+    'validate_serial_control_rate',
     'encode_fs_packet',
     'decode_fs_packet',
     'parse_imu_line',
@@ -55,6 +61,86 @@ FS_CMD_SET_ANGLE = 0x08
 FS_CMD_SET_DAMPING = 0x09
 FS_CMD_QUERY_ANGLE = 0x0A
 FS_CMD_QUERY_MONITOR = 0x16
+
+# Exact half-duplex wire byte counts per servo per full control cycle (8N1 = 10 bits/byte)
+FS_SET_ANGLE_FRAME_BYTES = 12   # 2B hdr + 1B cmd + 1B len(=7) + 7B <BhHH + 1B chk
+FS_QUERY_ANGLE_REQ_BYTES = 6    # 2B hdr + 1B cmd + 1B len(=1) + 1B <B + 1B chk
+FS_QUERY_ANGLE_RESP_BYTES = 8   # 2B hdr + 1B cmd + 1B len(=3) + 3B <Bh + 1B chk
+FS_CYCLE_BYTES_PER_SERVO = (
+    FS_SET_ANGLE_FRAME_BYTES + FS_QUERY_ANGLE_REQ_BYTES + FS_QUERY_ANGLE_RESP_BYTES
+)  # 26 bytes/servo/cycle
+
+
+def estimate_serial_cycle_ms(
+    n_servos: int = 14,
+    baudrate: int = 115200,
+    *,
+    bits_per_byte: float = 10.0,
+    n_buses: int = 1,
+) -> float:
+    """Compute deterministic minimum UART wire time (ms) for one write+query cycle.
+
+    Each FashionStar servo requires 12 B (SET_ANGLE) + 6 B (QUERY_ANGLE req) +
+    8 B (QUERY_ANGLE resp) = 26 B at 10 bits/byte (8N1):
+      - 14 servos @ 115200 bps (1 bus): 31.60 ms (31.65 Hz max; 50 Hz infeasible)
+      - 14 servos @ 1_000_000 bps (1 bus): 3.64 ms (274.73 Hz max; 50 Hz feasible)
+    """
+    if int(n_servos) <= 0:
+        raise ValueError(f'n_servos must be positive, got {n_servos}')
+    if int(baudrate) <= 0:
+        raise ValueError(f'baudrate must be positive, got {baudrate}')
+    if float(bits_per_byte) <= 0.0:
+        raise ValueError(f'bits_per_byte must be positive, got {bits_per_byte}')
+    if int(n_buses) <= 0:
+        raise ValueError(f'n_buses must be positive, got {n_buses}')
+    servos_per_bus = math.ceil(int(n_servos) / int(n_buses))
+    return (
+        servos_per_bus
+        * float(FS_CYCLE_BYTES_PER_SERVO)
+        * float(bits_per_byte)
+        / float(baudrate)
+        * 1000.0
+    )
+
+
+def validate_serial_control_rate(
+    control_hz: float,
+    *,
+    n_servos: int = 14,
+    baudrate: int = 115200,
+    n_buses: int = 1,
+    strict: bool = False,
+) -> tuple[bool, float, float, str]:
+    """Validate whether ``control_hz`` fits within half-duplex UART wire time.
+
+    Returns ``(feasible, min_wire_ms, headroom_ms, recommendation)``. When
+    ``strict=True`` and ``not feasible``, raises ``ValueError`` with exact
+    wire-time math and actionable remediation.
+    """
+    hz = float(control_hz)
+    if not math.isfinite(hz) or hz <= 0.0:
+        raise ValueError(f'control_hz must be a positive finite number, got {control_hz!r}')
+    min_wire_ms = estimate_serial_cycle_ms(n_servos=n_servos, baudrate=baudrate, n_buses=n_buses)
+    period_ms = 1000.0 / hz
+    headroom_ms = period_ms - min_wire_ms
+    max_hz = 1000.0 / min_wire_ms
+    feasible = headroom_ms >= 0.0
+    if feasible:
+        recommendation = (
+            f'Feasible: {n_servos} servos @ {baudrate} bps ({n_buses} bus) require '
+            f'{min_wire_ms:.2f} ms wire time (max {max_hz:.2f} Hz), leaving '
+            f'{headroom_ms:.2f} ms headroom for {hz:.1f} Hz ({period_ms:.2f} ms period).'
+        )
+    else:
+        recommendation = (
+            f'Infeasible control rate {hz:.1f} Hz ({period_ms:.2f} ms period): '
+            f'{n_servos} servos * {FS_CYCLE_BYTES_PER_SERVO} B * 10 bits / {baudrate} bps = '
+            f'{min_wire_ms:.2f} ms wire time (max {max_hz:.2f} Hz, deficit {-headroom_ms:.2f} ms). '
+            f'Lower control_hz to <= 25 Hz or upgrade baudrate to 1_000_000 bps / dual bus.'
+        )
+        if strict:
+            raise ValueError(recommendation)
+    return feasible, min_wire_ms, headroom_ms, recommendation
 
 
 @dataclass
@@ -395,12 +481,22 @@ class FashionStarConfig:
     servo_neutral_rad: float = 0.5 * math.pi
     dry_run: bool = False
     allow_dry_run_fallback: bool = True
+    strict_hardware: bool = False
+    control_hz: float | None = None
 
     def __post_init__(self) -> None:
         if len(self.servo_ids) != 14:
             raise ValueError('FashionStarConfig requires exactly 14 servo_ids (10 tendon + 4 yaw)')
         if len(self.zero_offsets_rad) != 14 or len(self.directions) != 14:
             raise ValueError('zero_offsets_rad and directions must each have length 14')
+        if int(self.servo_baudrate) <= 0:
+            raise ValueError(f'servo_baudrate must be positive, got {self.servo_baudrate}')
+        if self.strict_hardware:
+            if self.dry_run:
+                raise ValueError('strict_hardware=True forbids dry_run=True')
+            self.allow_dry_run_fallback = False
+        if self.control_hz is not None and (not math.isfinite(float(self.control_hz)) or float(self.control_hz) <= 0.0):
+            raise ValueError(f'control_hz must be a positive finite number, got {self.control_hz!r}')
 
 
 class FashionStarSerialBridge(HardwareBridge):
@@ -409,14 +505,33 @@ class FashionStarSerialBridge(HardwareBridge):
     Operates against real serial ports when ``pyserial`` and ports are available,
     or runs in safe dry-run mode (encoding/validating real wire packets without
     opening hardware ports) when ``dry_run=True`` or ``allow_dry_run_fallback=True``
-    and no port / ``pyserial`` is present.
+    and no port / ``pyserial`` is present. When ``strict_hardware=True`` or
+    ``allow_dry_run_fallback=False``, dry-run fallback is disabled and
+    ``read_sensors()`` never reports ``bus_ok=True`` without an open serial bus.
     """
 
-    def __init__(self, config: FashionStarConfig | None = None):
+    def __init__(
+        self,
+        config: FashionStarConfig | None = None,
+        *,
+        strict_hardware: bool | None = None,
+        control_hz: float | None = None,
+    ):
         self.cfg = config or FashionStarConfig()
+        self.strict_hardware: bool = (
+            bool(self.cfg.strict_hardware) if strict_hardware is None else bool(strict_hardware)
+        )
+        if self.strict_hardware and self.cfg.dry_run:
+            raise ValueError('strict_hardware=True forbids dry_run=True')
+        self._allow_dry_run_fallback: bool = (
+            False if self.strict_hardware else bool(self.cfg.allow_dry_run_fallback)
+        )
+        self._control_hz: float | None = (
+            self.cfg.control_hz if control_hz is None else float(control_hz)
+        )
         self._servo_ser: Any = None
         self._imu_ser: Any = None
-        self.is_dry_run: bool = bool(self.cfg.dry_run)
+        self.is_dry_run: bool = False if self.strict_hardware else bool(self.cfg.dry_run)
         self._connected: bool = False
         self._estop_active: bool = False
 
@@ -431,21 +546,70 @@ class FashionStarSerialBridge(HardwareBridge):
         self.last_tx_frames: list[bytes] = []
         self._t0 = time.monotonic()
 
+        if self._control_hz is not None and self.strict_hardware:
+            self.validate_control_rate(self._control_hz)
+
+    @property
+    def _dry_run(self) -> bool:
+        return self.is_dry_run
+
+    def _has_open_serial(self) -> bool:
+        return (
+            (not self.is_dry_run)
+            and (self._servo_ser is not None)
+            and bool(getattr(self._servo_ser, 'is_open', True))
+        )
+
+    def estimate_serial_cycle_ms(
+        self,
+        n_servos: int | None = None,
+        baudrate: int | None = None,
+        *,
+        n_buses: int = 1,
+    ) -> float:
+        """Estimate minimum half-duplex UART wire time (ms) for one write+query cycle."""
+        return estimate_serial_cycle_ms(
+            n_servos=len(self.cfg.servo_ids) if n_servos is None else int(n_servos),
+            baudrate=int(self.cfg.servo_baudrate) if baudrate is None else int(baudrate),
+            n_buses=n_buses,
+        )
+
+    def validate_control_rate(
+        self,
+        control_hz: float,
+        *,
+        n_buses: int = 1,
+    ) -> tuple[bool, float, float, str]:
+        """Check UART wire-time feasibility for ``control_hz``; raises in ``strict_hardware`` mode."""
+        return validate_serial_control_rate(
+            control_hz=control_hz,
+            n_servos=len(self.cfg.servo_ids),
+            baudrate=int(self.cfg.servo_baudrate),
+            n_buses=n_buses,
+            strict=self.strict_hardware,
+        )
+
     def connect(self) -> None:
         if self._connected:
             return
-        if self.cfg.dry_run:
+        if self._control_hz is not None and self.strict_hardware:
+            self.validate_control_rate(self._control_hz)
+        if self.strict_hardware and self.cfg.dry_run:
+            raise RuntimeError('FashionStarSerialBridge forbids dry_run when strict_hardware=True.')
+        if self.cfg.dry_run and not self.strict_hardware:
             self.is_dry_run = True
             self._connected = True
             return
         if _pyserial is None or not self.cfg.servo_port:
-            if self.cfg.allow_dry_run_fallback:
+            if self._allow_dry_run_fallback and not self.strict_hardware:
                 self.is_dry_run = True
                 self._connected = True
                 return
+            self.is_dry_run = False
+            self._connected = False
             raise RuntimeError(
                 'FashionStarSerialBridge requires pyserial and a valid servo_port '
-                '(or set dry_run=True / allow_dry_run_fallback=True).'
+                '(strict_hardware=True / allow_dry_run_fallback=False forbids dry-run fallback).'
             )
         try:
             self._servo_ser = _pyserial.Serial(
@@ -463,10 +627,11 @@ class FashionStarSerialBridge(HardwareBridge):
             self._connected = True
         except Exception as exc:
             self.close()
-            if self.cfg.allow_dry_run_fallback:
+            if self._allow_dry_run_fallback and not self.strict_hardware:
                 self.is_dry_run = True
                 self._connected = True
                 return
+            self.is_dry_run = False
             raise RuntimeError(f'Failed to open serial bus ({self.cfg.servo_port}): {exc}') from exc
 
     def close(self) -> None:
@@ -527,7 +692,12 @@ class FashionStarSerialBridge(HardwareBridge):
         ))
         frames = [self.build_set_angle_packet(i, float(targets[i])) for i in range(14)]
         self.last_tx_frames = frames
-        if self.is_dry_run or self._servo_ser is None:
+        if not self._has_open_serial():
+            if self.strict_hardware or not self._allow_dry_run_fallback:
+                raise RuntimeError(
+                    'Cannot write targets without an open serial connection '
+                    '(strict_hardware=True / allow_dry_run_fallback=False).'
+                )
             # First-order echo tracking in dry-run so closed-loop HIL behaves smoothly
             self._echo_servo = self._echo_servo + 0.35 * (targets[:10] - self._echo_servo)
             self._echo_yaw = self._echo_yaw + 0.35 * (targets[10:14] - self._echo_yaw)
@@ -555,14 +725,19 @@ class FashionStarSerialBridge(HardwareBridge):
         if not self._connected:
             self.connect()
         now = time.monotonic() - self._t0
-        if self.is_dry_run or self._servo_ser is None:
+        if not self._has_open_serial():
+            dry_bus_ok = (
+                self.is_dry_run
+                and (not self.strict_hardware)
+                and self._allow_dry_run_fallback
+            )
             return SensorReading(
                 servo_rad=self._echo_servo.copy(),
                 yaw_rad=self._echo_yaw.copy(),
                 gyro_rad_s=self._last_gyro.copy(),
                 proj_g=self._last_proj_g.copy(),
                 timestamp_s=now,
-                bus_ok=True,
+                bus_ok=dry_bus_ok,
             )
 
         angles = np.concatenate((self._echo_servo, self._echo_yaw))

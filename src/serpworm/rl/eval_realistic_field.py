@@ -85,9 +85,10 @@ def evaluate_realistic_field(
     task = AutonomousTaskConfig(**td)
 
     n = len(FIELD_SCENARIOS)
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=n, hardware=hw, task=task, dr=DomainRandConfig(enabled=False),
-        device=device, plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        device=device, plate_solver=eff_solver,
         noise=True, forced_regime=0, rom_tangent_interval=rom_tangent_interval,
     )
     model = build_autonomous_model_from_ckpt(ckpt, device=device)
@@ -147,6 +148,8 @@ def evaluate_realistic_field(
     env.c.ground_geom[4, 0] = -slope_tan
     m_up = torch.zeros(n, device=device, dtype=torch.bool)
     m_up[4] = True
+    if hasattr(env.c, 'sync_env_params'):
+        env.c.sync_env_params(torch.ones(n, device=device, dtype=torch.bool))
     env.c.align_pose_to_ground(m_up)
 
     if env.include_path_obs:
@@ -210,6 +213,10 @@ def evaluate_realistic_field(
             in_oil = (0.55 <= s_oil <= 1.35)
             cur_mu_oil = float(oil_mu) if in_oil else nom_mu
             env.c.wheel_mu[3].fill_(cur_mu_oil)
+            if hasattr(env.c, 'sync_env_params'):
+                m_oil = torch.zeros(n, device=device, dtype=torch.bool)
+                m_oil[3] = True
+                env.c.sync_env_params(m_oil)
             mu_hist[k, 3] = cur_mu_oil
 
             # Scenario 5: Switch terrain to rough outdoor gravel + surface undulations once exited pipe!
@@ -218,6 +225,8 @@ def evaluate_realistic_field(
                 m_g[5] = True
                 env._apply_terrain_ids(m_g, torch.full((n,), 3, device=device, dtype=torch.long))  # gravel
                 env.c.ground_geom[5] = torch.tensor([0.025, -0.020, 0.010, 22.0, 22.0], device=device, dtype=env.dtype)
+                if hasattr(env.c, 'sync_env_params'):
+                    env.c.sync_env_params(m_g)
                 gravel_applied = True
 
             # Compute tracker commands & localization degradation per scenario
@@ -384,7 +393,7 @@ def main(argv=None) -> None:
     p.add_argument('checkpoint', type=Path)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--seconds', type=float, default=34.0)
-    p.add_argument('--plate-solver', choices=('rom_cuda', 'fused_cuda', 'segment_lu'), default='rom_cuda')
+    p.add_argument('--plate-solver', choices=('rom_cuda', 'rom_torch', 'rom_rust', 'fused_cuda', 'segment_lu'), default='rom_cuda')
     p.add_argument('--loc-sigma-xy-mm', type=float, default=12.0)
     p.add_argument('--loc-sigma-psi-deg', type=float, default=3.0)
     p.add_argument('--loc-delay-steps', type=int, default=1)

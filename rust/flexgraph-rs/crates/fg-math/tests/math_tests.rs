@@ -6,11 +6,12 @@
 //! - DER / Cosserat stretching, bending, and twisting analytical gradient & Hessian vs finite differences
 
 use fg_math::{
-    beam_local_strain, beam_strain_jacobian, compute_bishop_frames, der_bending_energy_grad_hess,
-    der_stretching_energy_grad_hess, der_twisting_energy_grad_hess, local_beam_matrices,
-    material_frame, parallel_transport, reference_twist, se3_dexp_inv, se3_exp, se3_log,
-    so3_dexp, so3_dexp_inv, so3_exp, so3_log, spatial_cross_force, spatial_cross_motion,
-    BeamMaterial, BeamSection, Mat3, Mat6, Quat, Se3, SpatialInertia, Vec3, Vec6,
+    beam_local_strain, beam_strain_jacobian, beam_tangent_stiffness_exact, compute_bishop_frames,
+    der_bending_energy_grad_hess, der_stretching_energy_grad_hess, der_twisting_energy_grad_hess,
+    local_beam_matrices, material_frame, parallel_transport, reference_twist, se3_dexp_inv,
+    se3_exp, se3_log, so3_dexp, so3_dexp_inv, so3_exp, so3_log, spatial_cross_force,
+    spatial_cross_motion, BeamMaterial, BeamSection, Mat12, Mat3, Mat6, Quat, Se3, SpatialInertia,
+    Vec12, Vec3, Vec6,
 };
 
 #[test]
@@ -460,4 +461,221 @@ fn test_mujoco_solref_solimp_impedance_and_conversions() {
     // 4. Constraint regularizer R = ((1-d)/d) * diag_approx
     let reg = s.constraint_regularizer(s.width, 2.5);
     assert!((reg - ((1.0 - 0.98) / 0.98) * 2.5).abs() < 1e-14);
+}
+
+#[test]
+fn test_beam_exact_geometric_stiffness_matches_se3_energy_hessian() {
+    // Realistic 65Mn spring-steel strip element under large 3D bend + twist + heavy compression
+    // with non-zero rigid-body clamp offsets.
+    let sec = BeamSection::Rectangular {
+        width: 0.016,
+        thickness: 0.00022,
+    };
+    let mat = BeamMaterial::SPRING_STEEL;
+    let length = 0.012;
+    let (k_loc, _) = local_beam_matrices(length, &sec, &mat, true, false);
+
+    // Rest state: pre-curved element
+    let rest_p0 = Vec3::new(0.0, 0.0, 0.0);
+    let rest_q0 = Quat::exp(Vec3::new(0.0, -0.15, 0.0));
+    let rest_p1 = Vec3::new(0.0119, 0.0, 0.0005);
+    let rest_q1 = Quat::exp(Vec3::new(0.0, 0.15, 0.0));
+    let (u_rest, _) = beam_local_strain(rest_p0, rest_q0, rest_p1, rest_q1, length, true);
+
+    // Deformed state: realistic large 3D bend + twist + ~40 N axial compression + non-zero clamp lever arms
+    let p0_body = Vec3::new(0.02, -0.05, 0.11);
+    let q0_body = Quat::exp(Vec3::new(0.24, -0.31, 0.38));
+    let q1_body = Quat::exp(Vec3::new(0.10, -0.02, 0.18));
+    let clamp0 = Se3::new(
+        Vec3::new(-0.0165, 0.046, 0.021),
+        Quat::exp(Vec3::new(0.12, 0.28, -0.19)),
+    );
+    let clamp1 = Se3::new(
+        Vec3::new(0.002, 0.044, 0.019),
+        Quat::exp(Vec3::new(-0.09, -0.25, 0.14)),
+    );
+    // Place body 1 so clamp-to-clamp distance is ~11.85 mm (compressed from 12.0 mm -> realistic heavy load)
+    let off0_init = q0_body.rotate(clamp0.pos);
+    let off1_init = q1_body.rotate(clamp1.pos);
+    let p0_init = p0_body + off0_init;
+    let t_dir = q0_body.mul(clamp0.rot).rotate(Vec3::new(0.96, 0.18, -0.21)).normalized();
+    let p1_body = p0_init + t_dir * 0.01185 - off1_init;
+
+    let eval_energy_and_grad = |xi: Vec12| -> (f64, Vec12) {
+        let pb0 = p0_body + xi.head().lin();
+        let qb0 = Quat::exp(xi.head().ang()).mul(q0_body);
+        let pb1 = p1_body + xi.tail().lin();
+        let qb1 = Quat::exp(xi.tail().ang()).mul(q1_body);
+        let off0 = qb0.rotate(clamp0.pos);
+        let off1 = qb1.rotate(clamp1.pos);
+        let p0 = pb0 + off0;
+        let p3 = pb1 + off1;
+        let q0 = qb0.mul(clamp0.rot);
+        let q1 = qb1.mul(clamp1.rot);
+        let ev = beam_tangent_stiffness_exact(p0, q0, off0, p3, q1, off1, length, &k_loc, u_rest);
+        (ev.energy, -ev.f_el)
+    };
+
+    let off0 = q0_body.rotate(clamp0.pos);
+    let off1 = q1_body.rotate(clamp1.pos);
+    let p0 = p0_body + off0;
+    let p3 = p1_body + off1;
+    let q0 = q0_body.mul(clamp0.rot);
+    let q1 = q1_body.mul(clamp1.rot);
+    let ev0 = beam_tangent_stiffness_exact(p0, q0, off0, p3, q1, off1, length, &k_loc, u_rest);
+    let k_total = ev0.k_mat + ev0.k_geo;
+
+    // 1. Exact symmetry of K_mat, K_geo, and K_total
+    assert!((ev0.k_mat - ev0.k_mat.transpose()).max_abs() < 1e-12 * ev0.k_mat.max_abs().max(1.0));
+    assert!((ev0.k_geo - ev0.k_geo.transpose()).max_abs() < 1e-12 * ev0.k_geo.max_abs().max(1.0));
+    assert!(
+        ev0.k_geo.max_abs() > 1e2,
+        "K_geo must be substantial under large load, got {}",
+        ev0.k_geo.max_abs()
+    );
+
+    // 2. Compare K_total = K_mat + K_geo against exact symmetrized central FD of gradient g = -f_el
+    //    AND 4-point central second derivative of scalar energy E(xi) in exponential chart!
+    //    Recall: sym(dg/dxi) == exact Hessian d^2 E / d(xi)^2 on SE(3).
+    let eps = 5e-7;
+    let mut fd_g_mat = [[0.0; 12]; 12];
+    for col in 0..12 {
+        let mut ep = [0.0; 12];
+        ep[col] = eps;
+        let (e_p, g_p) = eval_energy_and_grad(Vec12(ep));
+        let (e_m, g_m) = eval_energy_and_grad(-Vec12(ep));
+        // First verify gradient matches energy derivative
+        let fd_grad = (e_p - e_m) / (2.0 * eps);
+        let grad_err = (fd_grad - (-ev0.f_el[col])).abs();
+        let grad_scale = 1.0 + ev0.f_el[col].abs();
+        assert!(
+            grad_err / grad_scale < 1e-7,
+            "grad col {col} err={grad_err} scale={grad_scale}"
+        );
+        for row in 0..12 {
+            fd_g_mat[row][col] = (g_p[row] - g_m[row]) / (2.0 * eps);
+        }
+    }
+    let fd_hess_sym = Mat12(fd_g_mat).symmetrize();
+    let max_diff_total = (k_total - fd_hess_sym).max_abs();
+    let max_diff_mat_only = (ev0.k_mat - fd_hess_sym).max_abs();
+    let scale = fd_hess_sym.max_abs().max(1.0);
+    // Also audit per-entry error on the rotational 3x3 blocks (much smaller scale than EA/L)
+    let mut max_rot_rel = 0.0_f64;
+    for &r in &[3, 4, 5, 9, 10, 11] {
+        for &c in &[3, 4, 5, 9, 10, 11] {
+            let err = (k_total.0[r][c] - fd_hess_sym.0[r][c]).abs();
+            let sc = 1.0 + fd_hess_sym.0[r][c].abs();
+            max_rot_rel = max_rot_rel.max(err / sc);
+        }
+    }
+    assert!(
+        max_diff_total / scale < 5e-8 && max_rot_rel < 1e-7,
+        "exact K_mat+K_geo vs SE(3) FD Hessian rel_err={:.3e} rot_rel={:.3e} (abs={:.3e}, scale={:.3e}, mat_only_err={:.3e})",
+        max_diff_total / scale,
+        max_rot_rel,
+        max_diff_total,
+        scale,
+        max_diff_mat_only
+    );
+    assert!(
+        max_diff_total < 1e-6 * max_diff_mat_only,
+        "K_geo must eliminate >99.9999% of Hessian error: total_err={max_diff_total:.3e} vs mat_only={max_diff_mat_only:.3e}"
+    );
+
+    // 3. Direct 4-point scalar energy Hessian spot check on off-diagonal rot-rot and trans-rot entries
+    let eps2 = 1e-5;
+    for &(r, c) in &[(0, 4), (3, 5), (3, 9), (2, 10), (9, 11)] {
+        let mut xpp = [0.0; 12];
+        let mut xpm = [0.0; 12];
+        let mut xmp = [0.0; 12];
+        let mut xmm = [0.0; 12];
+        xpp[r] += eps2;
+        xpp[c] += eps2;
+        xpm[r] += eps2;
+        xpm[c] -= eps2;
+        xmp[r] -= eps2;
+        xmp[c] += eps2;
+        xmm[r] -= eps2;
+        xmm[c] -= eps2;
+        let h_fd = (eval_energy_and_grad(Vec12(xpp)).0 - eval_energy_and_grad(Vec12(xpm)).0
+            - eval_energy_and_grad(Vec12(xmp)).0
+            + eval_energy_and_grad(Vec12(xmm)).0)
+            / (4.0 * eps2 * eps2);
+        let err = (h_fd - k_total.0[r][c]).abs();
+        let sc = 1.0 + h_fd.abs() + k_total.0[r][c].abs();
+        assert!(
+            err / sc < 1e-5,
+            "4-pt scalar Hessian mismatch at ({r},{c}): fd={h_fd:.6e} exact={:.6e} rel={:.3e}",
+            k_total.0[r][c],
+            err / sc
+        );
+    }
+
+    // 4. Physical axial stress-stiffening / compressive softening sign check on straight element:
+    //    Tension (+N) must INCREASE transverse stiffness (+N/L); compression (-N) must DECREASE it (-N/L).
+    let l0 = 0.05;
+    let (k_st, _) = local_beam_matrices(l0, &sec, &mat, false, false);
+    let (u0_st, _) = beam_local_strain(Vec3::ZERO, Quat::IDENTITY, Vec3::new(l0, 0.0, 0.0), Quat::IDENTITY, l0, true);
+    let dl = 1e-4; // axial stretch -> tension N = EA * dl / l0 > 0
+    let n_tension = k_st.0[0][0] * dl;
+    let ev_tens = beam_tangent_stiffness_exact(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        Vec3::new(l0 + dl, 0.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        l0,
+        &k_st,
+        u0_st,
+    );
+    let ev_comp = beam_tangent_stiffness_exact(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        Vec3::new(l0 - dl, 0.0, 0.0),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        l0,
+        &k_st,
+        u0_st,
+    );
+    // For a cubic-Hermite midpoint corotational element (midpoint slope = 1.5*(z1-z0)/L - 0.25*(th0+th1)),
+    // exact transverse shear geometric stiffness (z0, z0) is 0.75 * N / L (tension > 0, compression < 0).
+    let expected_geo_zz = 0.75 * n_tension / l0;
+    assert!(
+        (ev_tens.k_geo.0[2][2] - expected_geo_zz).abs() / expected_geo_zz < 0.02,
+        "tension geometric stiffness mismatch: got {} expected ~{}",
+        ev_tens.k_geo.0[2][2],
+        expected_geo_zz
+    );
+    assert!(
+        (ev_comp.k_geo.0[2][2] + expected_geo_zz).abs() / expected_geo_zz < 0.02,
+        "compression must soften transverse stiffness symmetrically: got {} expected ~{}",
+        ev_comp.k_geo.0[2][2],
+        -expected_geo_zz
+    );
+
+    // 5. Mat12::sym_eigen and Mat12::project_spd verification
+    let k_spd = k_total.project_spd(1e-6);
+    let (evals, v) = k_spd.sym_eigen();
+    let e_tol = (1e-13 * k_total.max_abs()).max(1e-9);
+    assert!(
+        evals.iter().all(|&e| e >= 1e-6 - e_tol),
+        "Mat12::project_spd min_eig violation: min={:.3e} tol={:.3e}",
+        evals.iter().copied().fold(f64::INFINITY, f64::min),
+        e_tol
+    );
+    // Reconstruct V * diag(evals) * V^T == k_spd
+    let mut recon = [[0.0; 12]; 12];
+    for (k, &lam) in evals.iter().enumerate() {
+        for (i, row) in recon.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell += lam * v.0[i][k] * v.0[j][k];
+            }
+        }
+    }
+    let recon_err = (Mat12(recon) - k_spd).max_abs() / k_spd.max_abs().max(1.0);
+    assert!(recon_err < 1e-12, "Mat12::sym_eigen reconstruction err = {recon_err:.3e}");
 }

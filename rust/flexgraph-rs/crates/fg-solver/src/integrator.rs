@@ -23,8 +23,26 @@ pub enum IntegratorKind {
     /// Second-order implicit Lie-group Newmark-$\beta$ solved via Damped Newton-Raphson on $SE(3)$
     /// (default $\beta = 0.25, \gamma = 0.50$: unconditional stability & zero artificial drift).
     NewmarkBeta { beta: f64, gamma: f64 },
+    /// Second-order Lie-group Generalized-$\alpha$ integrator on $SE(3)$ (Chung & Hulbert 1993;
+    /// Brüls & Cardona 2010) with user-tunable high-frequency spectral radius $\rho_\infty \in [0, 1]$:
+    /// - $\rho_\infty = 1.0$: energy-preserving trapezoidal rule (equivalent to Newmark 0.25/0.50),
+    /// - $\rho_\infty \in [0.5, 0.8]$: optimal 2nd-order accuracy with high-frequency steel ringing suppression,
+    /// - $\rho_\infty = 0.0$: maximal asymptotic high-frequency annihilation (all $\lambda_\infty = 0$).
+    GeneralizedAlpha { rho_inf: f64 },
     /// Second-order L-stable implicit Lie-group BDF2 solved via Damped Newton-Raphson on $SE(3)$.
     Bdf2,
+}
+
+/// Optimal Chung-Hulbert (1993) / Brüls-Cardona (2010) Generalized-$\alpha$ parameters
+/// `(alpha_m, alpha_f, beta, gamma)` for high-frequency spectral radius `rho_inf in [0, 1]`.
+#[inline]
+pub fn generalized_alpha_params(rho_inf: f64) -> (f64, f64, f64, f64) {
+    let r = rho_inf.clamp(0.0, 1.0);
+    let alpha_m = (2.0 * r - 1.0) / (r + 1.0);
+    let alpha_f = r / (r + 1.0);
+    let gamma = 0.5 + alpha_f - alpha_m;
+    let beta = 0.25 * (1.0 + alpha_f - alpha_m).powi(2);
+    (alpha_m, alpha_f, beta, gamma)
 }
 
 /// Contact backend selector wiring `fg-contact` Engines A, B, and C into `fg-solver`.
@@ -73,6 +91,17 @@ pub struct SolverConfig {
     /// for corotational beams; when `false`, uses frozen-frame `T^T K T` + `log_legacy` for
     /// exact `< 1e-10` FP64 parity with `serpworm.physics.gpu_core`.
     pub use_strain_jacobian: bool,
+    /// When `true` (requires `use_strain_jacobian = true`), adds the exact $SE(3)$ corotational
+    /// geometric stiffness `K_geo = sym((dJ^T/dxi) f_loc)` to the beam tangent stiffness for exact
+    /// Euler buckling bifurcation, axial stress-stiffening, and quadratic Newton-Raphson convergence.
+    /// Defaults to `false` to preserve exact legacy parity.
+    #[serde(default)]
+    pub use_geometric_stiffness: bool,
+    /// When `true` and `use_geometric_stiffness = true`, projects indefinite element tangent
+    /// stiffnesses `K_mat + K_geo` onto the symmetric PSD cone (`>= 0`) for guaranteed Newton
+    /// Armijo descent during post-buckling snap-through.
+    #[serde(default)]
+    pub project_corot_hessian_spd: bool,
     /// When `true`, keeps rigid-body inertia tensor fixed in world frame without gyroscopic
     /// $\omega \times I \omega$ (exact match to `serpworm.GPUCore.plate_mass`); when `false`,
     /// uses exact rotating world inertia $R I_b R^\top$ and angular-momentum-conserving Euler dynamics.
@@ -106,6 +135,30 @@ pub struct SolverConfig {
     /// when `enable_ccd_clamping == true`.
     #[serde(default)]
     pub use_tight_inclusion_ccd: bool,
+    /// Enable dynamic sphere-sphere collision between non-adjacent rigid bodies (`collision_radius > 0`).
+    #[serde(default)]
+    pub enable_body_collision: bool,
+    /// Normal contact penalty stiffness (N/m) for dynamic rigid-body collisions.
+    #[serde(default = "default_body_collision_k")]
+    pub body_collision_k: f64,
+    /// Normal viscous damping (N*s/m) for dynamic rigid-body collisions.
+    #[serde(default = "default_body_collision_c")]
+    pub body_collision_c: f64,
+    /// Smooth Coulomb friction coefficient for dynamic rigid-body collisions.
+    #[serde(default = "default_body_collision_mu")]
+    pub body_collision_mu: f64,
+}
+
+fn default_body_collision_k() -> f64 {
+    2500.0
+}
+
+fn default_body_collision_c() -> f64 {
+    12.0
+}
+
+fn default_body_collision_mu() -> f64 {
+    0.40
 }
 
 impl Default for SolverConfig {
@@ -114,6 +167,8 @@ impl Default for SolverConfig {
             integrator: IntegratorKind::LinearlyImplicitEuler,
             contact: ContactBackend::Arpc { implicit: true },
             use_strain_jacobian: false,
+            use_geometric_stiffness: false,
+            project_corot_hessian_spd: false,
             world_fixed_inertia: false,
             joint_stribeck_friction: false,
             enable_self_contact: false,
@@ -128,6 +183,10 @@ impl Default for SolverConfig {
             project_der_hessian_spd: true,
             sparse_backend: SparseBackend::Auto,
             use_tight_inclusion_ccd: false,
+            enable_body_collision: false,
+            body_collision_k: default_body_collision_k(),
+            body_collision_c: default_body_collision_c(),
+            body_collision_mu: default_body_collision_mu(),
         }
     }
 }
@@ -174,6 +233,25 @@ impl SolverConfig {
             },
             contact: ContactBackend::Arpc { implicit: true },
             use_strain_jacobian: true,
+            use_geometric_stiffness: true,
+            project_corot_hessian_spd: false,
+            world_fixed_inertia: false,
+            joint_stribeck_friction: true,
+            ..Self::default()
+        }
+    }
+
+    /// Preset for 2nd-order Lie-group Generalized-$\alpha$ on $SE(3)$ with exact corotational
+    /// geometric stiffness `K_geo` and tunable high-frequency spectral radius `rho_inf in [0, 1]`.
+    pub fn nonlinear_generalized_alpha(rho_inf: f64) -> Self {
+        Self {
+            integrator: IntegratorKind::GeneralizedAlpha {
+                rho_inf: rho_inf.clamp(0.0, 1.0),
+            },
+            contact: ContactBackend::Arpc { implicit: true },
+            use_strain_jacobian: true,
+            use_geometric_stiffness: true,
+            project_corot_hessian_spd: false,
             world_fixed_inertia: false,
             joint_stribeck_friction: true,
             ..Self::default()
@@ -219,8 +297,11 @@ pub struct WorldState {
     pub poses: Vec<Se3>,
     /// Global node 6D spatial velocities `[v_lin; omega]` in world orientation.
     pub vels: Vec<Vec6>,
-    /// Global node 6D spatial accelerations (used by `NewmarkBeta`).
+    /// Global node 6D spatial accelerations (used by `NewmarkBeta` / `GeneralizedAlpha`).
     pub accels: Vec<Vec6>,
+    /// Auxiliary 6D accelerations `a_aux` (used by Lie-group `GeneralizedAlpha` recurrence).
+    #[serde(default)]
+    pub aux_accels: Vec<Vec6>,
     /// Previous step Lie-algebra increments `Delta xi_{n-1}` (used by `Bdf2`).
     pub prev_dx: Vec<Vec6>,
     /// Previous step velocities `v_{n-1}` (used by `Bdf2`).
@@ -235,8 +316,11 @@ pub struct WorldState {
     pub contact_slips: Vec<[f64; 2]>,
     /// Per-beam DER Bishop-frame and edge twist state (`Some` for DER beams, `None` for corotational).
     pub der_states: Vec<Option<DerBeamState>>,
-    /// Per-beam DER twist accelerations (used by `NewmarkBeta` / `Bdf2`).
+    /// Per-beam DER twist accelerations (used by `NewmarkBeta` / `GeneralizedAlpha` / `Bdf2`).
     pub der_theta_accels: Vec<Vec<f64>>,
+    /// Per-beam auxiliary DER twist accelerations (used by `GeneralizedAlpha` recurrence).
+    #[serde(default)]
+    pub aux_der_theta_accels: Vec<Vec<f64>>,
     /// Per-beam previous-step DER twist increments `dtheta_{n-1}` (used by `Bdf2`).
     pub prev_der_dtheta: Vec<Vec<f64>>,
     /// Per-beam previous-step DER twist velocities `theta_vel_{n-1}` (used by `Bdf2`).

@@ -26,13 +26,63 @@ from serpworm.paths import INPUTS_DIR
 from serpworm.physics.gpu_core import GPUCore, conj, cross, logq, matrix, mul, rotate
 
 __all__ = [
+    'RomBundleSpec',
     'SteelStripROM',
+    'build_serpworm_bundle_spec',
     'fit_steel_strip_rom',
     'eval_nl_basis_grad_torch',
     'strip_kinematics_torch',
 ]
 
 _MEM_CACHE: dict[str, 'SteelStripROM'] = {}
+
+
+@dataclass
+class RomBundleSpec:
+    """Topology specification decoupling ROM dynamics from fixed 5-segment / 8-strip SerpWorm."""
+
+    n_bodies: int
+    segment_pairs: tuple[tuple[int, int], ...]
+    yaw_pairs: tuple[tuple[int, int], ...]
+    n_strips: int = 8
+    wheels_per_body: int = 2
+    wheel_radius_m: float = 0.018
+    body_masses_kg: tuple[float, ...] | None = None
+    body_inertia_diag: tuple[float, float, float] = (0.0016 * 0.28, 0.0009 * 0.28, 0.0009 * 0.28)
+    connector_arm_m: tuple[float, float, float] = (-0.058, 0.0, -0.0010452742534)
+    has_tendons: bool = True
+
+    @property
+    def n_segments(self) -> int:
+        return len(self.segment_pairs)
+
+    @property
+    def n_yaw_joints(self) -> int:
+        return len(self.yaw_pairs)
+
+
+def build_serpworm_bundle_spec(
+    count: int = 5,
+    n_strips: int = 8,
+    plate_masses_kg: tuple[float, ...] | None = None,
+    has_tendons: bool = True,
+    wheels_per_body: int = 2,
+) -> RomBundleSpec:
+    """Construct a SerpWorm-style bipartite multi-segment ``RomBundleSpec`` for any ``count >= 1``."""
+    s_cnt = max(1, int(count))
+    p_cnt = 2 * s_cnt
+    seg_pairs = tuple((2 * i, 2 * i + 1) for i in range(s_cnt))
+    yaw_pairs = tuple((2 * j + 1, 2 * j + 2) for j in range(max(0, s_cnt - 1)))
+    masses = tuple(float(v) for v in plate_masses_kg[:p_cnt]) if plate_masses_kg is not None and len(plate_masses_kg) >= p_cnt else None
+    return RomBundleSpec(
+        n_bodies=p_cnt,
+        segment_pairs=seg_pairs,
+        yaw_pairs=yaw_pairs,
+        n_strips=int(n_strips),
+        wheels_per_body=int(wheels_per_body),
+        body_masses_kg=masses,
+        has_tendons=bool(has_tendons),
+    )
 
 
 @dataclass
@@ -44,12 +94,16 @@ class SteelStripROM:
     coef_nl: torch.Tensor         # [31] cubic+quartic nonlinear potential coefficients
     bow_coef: torch.Tensor        # [6] mid-arch (node 8) radial bow height coefficients
     bow_q_coef: torch.Tensor      # [14] quarter-arch (nodes 4 & 12) [qx(4), qy_avg(6), qy_diff(4)]
-    t_p0: torch.Tensor            # [8, 3] front-plate clamp positions in plate 0 local frame
-    t_p1: torch.Tensor            # [8, 3] back-plate clamp positions in plate 1 local frame
-    q_sr: torch.Tensor            # [8, 4] rest strip arch-plane quaternions (x, y, z, w) in plate frame
+    t_p0: torch.Tensor            # [K, 3] front-plate clamp positions in plate 0 local frame
+    t_p1: torch.Tensor            # [K, 3] back-plate clamp positions in plate 1 local frame
+    q_sr: torch.Tensor            # [K, 4] rest strip arch-plane quaternions (x, y, z, w) in plate frame
     L_rest: float                 # rest clamp-to-clamp chord length (m)
-    lumped_plate_mass_kg: float   # half of 8 strips' total mass added to each end plate (kg)
+    lumped_plate_mass_kg: float   # half of K strips' total mass added to each end plate (kg)
     fit_stats: dict[str, float]
+
+    @property
+    def n_strips(self) -> int:
+        return int(self.t_p0.shape[0])
 
 
 def _mat_to_quat_single(m: torch.Tensor) -> torch.Tensor:
@@ -80,16 +134,17 @@ def strip_kinematics_torch(
     q_sr: torch.Tensor,
     L_rest: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute local 6-DOF displacement (ut, ur), midpoint frame Rmid, and clamp midpoint Pmid for 8 strips."""
+    """Compute local 6-DOF displacement (ut, ur), midpoint frame Rmid, and clamp midpoint Pmid for ``K`` strips."""
     lead = p0.shape[:-1]
+    k_strips = int(t_p0.shape[0])
     R0, R1 = matrix(q0), matrix(q1)
-    tp0 = t_p0.view(*([1] * len(lead)), 8, 3, 1)
-    tp1 = t_p1.view(*([1] * len(lead)), 8, 3, 1)
+    tp0 = t_p0.view(*([1] * len(lead)), k_strips, 3, 1)
+    tp1 = t_p1.view(*([1] * len(lead)), k_strips, 3, 1)
     P0k = p0[..., None, :] + (R0[..., None, :, :] @ tp0)[..., 0]
     P1k = p1[..., None, :] + (R1[..., None, :, :] @ tp1)[..., 0]
-    qsr = q_sr.view(*([1] * len(lead)), 8, 4).expand(*lead, 8, 4)
-    Q0k = mul(q0[..., None, :].expand(*lead, 8, 4), qsr)
-    Q1k = mul(q1[..., None, :].expand(*lead, 8, 4), qsr)
+    qsr = q_sr.view(*([1] * len(lead)), k_strips, 4).expand(*lead, k_strips, 4)
+    Q0k = mul(q0[..., None, :].expand(*lead, k_strips, 4), qsr)
+    Q1k = mul(q1[..., None, :].expand(*lead, k_strips, 4), qsr)
     wk = logq(mul(conj(Q0k), Q1k))
     thk = wk.norm(dim=-1, keepdim=True)
     sk = torch.where(thk < 1e-8, 0.25 - thk.square() / 384.0, torch.sin(0.25 * thk) / thk.clamp_min(1e-15))
@@ -145,6 +200,7 @@ def _rom_cache_key(hardware: HardwareConfig, inputs_dir: Path) -> str:
         'strip_width_m': getattr(hardware, 'strip_width_m', None),
         'strip_thickness_m': getattr(hardware, 'strip_thickness_m', None),
         'stress_free_bow_m': getattr(hardware, 'stress_free_bow_m', None),
+        'strip_chord_m': getattr(hardware, 'strip_chord_m', None),
         'strip_thin_shell_compat': bool(getattr(hardware, 'strip_thin_shell_compat', False)),
         'strip_prestress_frac': float(getattr(hardware, 'strip_prestress_frac', 0.0)),
         'tendon_model': getattr(hardware, 'tendon_model', 'legacy_wrap'),
@@ -259,18 +315,28 @@ def fit_steel_strip_rom(
     S_flip = torch.diag(torch.tensor([-1.0, 1.0, 1.0, 1.0, 1.0, 1.0], device=fit_dev, dtype=torch.float64))
     K0_u = S_flip @ K0_std @ S_flip
 
-    # Total physical mass of all 8 steel strips per segment -> half lumped onto each end plate
+    # Total physical mass of all K steel strips per segment -> half lumped onto each end plate
+    k_strips = int(t_p0.shape[0])
     strip_w = float(hw.strip_width_m if hw.strip_width_m is not None else c1.parameters['strip_width_m'])
     strip_t = float(hw.strip_thickness_m if hw.strip_thickness_m is not None else c1.parameters['strip_thickness_m'])
     strip_rho = float(c1.parameters.get('steel_density_kg_m3', 7850.0))
     strip_arc_len = float(c1.lengths[0].sum().item())
-    lumped_plate_mass_kg = 0.5 * 8.0 * strip_w * strip_t * strip_arc_len * strip_rho
+    lumped_plate_mass_kg = 0.5 * float(k_strips) * strip_w * strip_t * strip_arc_len * strip_rho
     del c1
 
     # 2. Converge 192 representative tendon-driven equilibria (UTM axial + Exp 126-128 unilat + random L/R)
     B = 192
+    use_fused = False
+    if fit_dev.type == 'cuda':
+        try:
+            from serpworm.physics.fused_cuda import is_available as _fused_cuda_ok
+
+            use_fused = bool(_fused_cuda_ok())
+        except Exception:
+            use_fused = False
     core = GPUCore(
-        1, B, dt=0.001, device=str(fit_dev), plate_solver='segment_lu',
+        1, B, dt=0.001, device=str(fit_dev),
+        plate_solver=('fused_cuda' if use_fused else 'segment_lu'),
         hardware=hw, elements_per_strip=16, ground_contact=False, inputs_dir=idir,
     )
     gen = torch.Generator(device=fit_dev).manual_seed(7)
@@ -290,7 +356,10 @@ def fit_steel_strip_rom(
     for _ in range(420):
         core.v[:, 0] = 0.0
         core.x[:, 0] = x0_ref[0]
-        core.physics()
+        if use_fused:
+            core.advance_steps(1)
+        else:
+            core.physics()
         core.v[:, 1] *= 0.90
 
     # Freeze reached plate poses and relax interior beam nodes to exact static equilibrium (< 1e-3 N)
@@ -301,7 +370,10 @@ def fit_steel_strip_rom(
         core.x[:, 0] = x0_ref[0]
         core.x[:, 1] = p1_frozen
         core.v[:, :2] = 0.0
-        core.physics()
+        if use_fused:
+            core.advance_steps(1)
+        else:
+            core.physics()
         core.v[:, 2:] *= 0.85
 
     u_loc, T2 = core.frames()
@@ -323,7 +395,7 @@ def fit_steel_strip_rom(
     Y_lin = torch.cat((uk_t, uk_r), dim=-1) @ K0_u.T
     Y_res = Yk - Y_lin
 
-    Gnl = eval_nl_basis_grad_torch(uk_t, uk_r).reshape(B, 8, 6, 31)
+    Gnl = eval_nl_basis_grad_torch(uk_t, uk_r).reshape(B, k_strips, 6, 31)
     wt = torch.tensor([1.0, 1.0, 1.0, 10.0, 10.0, 10.0], device=fit_dev, dtype=torch.float64)
     Gnl_w = (Gnl * wt[None, None, :, None]).reshape(-1, 31)
     Yres_w = (Y_res * wt[None, None, :]).reshape(-1, 1)

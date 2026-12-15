@@ -236,11 +236,11 @@ pub struct ArpcTangentialEval {
     pub ct_fwd_tan: f64,
     pub ct_lat_tan: f64,
     pub c_piv_tan: f64,
+    pub free_rolling: bool,
+    pub sliding: bool,
 }
 
-/// Exact FP64 port of `serpworm.physics.wheel_stiction.arpc_tangential_contact`:
-/// Anisotropic Ratchet-Patch Contact tangential force, backlash spin, Stribeck stiction,
-/// lateral rut-wall bulldozing, circular patch pivoting torque, and implicit tangents.
+/// Exact FP64 port of `serpworm.physics.wheel_stiction.arpc_tangential_contact` (`clutch_drag_nm = 0.0`).
 #[allow(clippy::too_many_arguments)]
 pub fn arpc_tangential_contact(
     tangent_v: [f64; 2],
@@ -262,6 +262,53 @@ pub fn arpc_tangential_contact(
     static_mu_ratio: f64,
     wheel_mass: f64,
 ) -> ArpcTangentialEval {
+    arpc_tangential_contact_with_clutch(
+        tangent_v,
+        spin,
+        memory,
+        play,
+        normal,
+        rut,
+        wz_plate,
+        dt,
+        radius,
+        mu_fwd,
+        mu_lat,
+        rolling,
+        backlash_rad,
+        patch_radius,
+        pivot_mu,
+        rut_lat_k,
+        static_mu_ratio,
+        wheel_mass,
+        0.0,
+    )
+}
+
+/// Exact FP64 port of `serpworm.physics.wheel_stiction.arpc_tangential_contact` with
+/// Option-1 drawn-cup metal needle-roller clutch drag torque `clutch_drag_nm` (`T_0 >= 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn arpc_tangential_contact_with_clutch(
+    tangent_v: [f64; 2],
+    spin: f64,
+    memory: [f64; 2],
+    play: f64,
+    normal: f64,
+    rut: f64,
+    wz_plate: f64,
+    dt: f64,
+    radius: f64,
+    mu_fwd: f64,
+    mu_lat: f64,
+    rolling: f64,
+    backlash_rad: f64,
+    patch_radius: f64,
+    pivot_mu: f64,
+    rut_lat_k: f64,
+    static_mu_ratio: f64,
+    wheel_mass: f64,
+    clutch_drag_nm: f64,
+) -> ArpcTangentialEval {
     let inertia = 0.5 * wheel_mass * radius * radius;
     let stiffness = 2000.0;
     let damping = 8.0;
@@ -274,7 +321,7 @@ pub fn arpc_tangential_contact(
     let has_bl = backlash_rad > 0.0;
     let base0 = -stiffness * memory[0] - gain * tangent_v[0];
     let base1 = -stiffness * memory[1] - gain * tangent_v[1];
-    let limit = rolling * normal * radius;
+    let limit = rolling * normal * radius + clutch_drag_nm.max(0.0);
     let omega_min = if has_bl { -play / dt } else { 0.0 };
 
     let n_drive = inv_dt_inertia * spin - radius * base0;
@@ -341,7 +388,8 @@ pub fn arpc_tangential_contact(
     let tau_z = -piv_cap * th_wz;
     let c_piv_tan = (piv_cap / 0.15) * (1.0 - th_wz * th_wz).max(0.0);
 
-    let free_rolling = (n_drive.abs() > limit) && (omega_unc > omega_min);
+    // Post-clip rolling check matching `wheel_stiction.py:200` (accurate when mu*N*r < T_0 stalls wheel)
+    let free_rolling = (n_drive_sat.abs() > limit) && (omega > omega_min);
     let g_roll = gain * (denom_sat / denom_coup);
     let g_fwd = if free_rolling { g_roll } else { gain };
     let ct_fwd_tan = g_fwd * scale;
@@ -358,8 +406,19 @@ pub fn arpc_tangential_contact(
         ct_fwd_tan,
         ct_lat_tan,
         c_piv_tan,
+        free_rolling,
+        sliding,
     }
 }
+
+/// Bitflag indicating active contact in [`ArpcSiteEval::regime_bits`].
+pub const ARPC_REGIME_ACTIVE: u8 = 1 << 0;
+/// Bitflag indicating Coulomb sliding in [`ArpcSiteEval::regime_bits`].
+pub const ARPC_REGIME_SLIDING: u8 = 1 << 1;
+/// Bitflag indicating unlocked free-rolling wheel mode in [`ArpcSiteEval::regime_bits`].
+pub const ARPC_REGIME_FREE_ROLLING: u8 = 1 << 2;
+/// Bitflag indicating reverse-direction friction (`AnisotropicScale`) or negative-backlash wheel spin in [`ArpcSiteEval::regime_bits`].
+pub const ARPC_REGIME_REVERSE_DIR: u8 = 1 << 3;
 
 /// Complete unified ARPC evaluation for one [`ContactSiteSpec`] attached to a rigid body.
 #[derive(Copy, Clone, Debug)]
@@ -378,6 +437,12 @@ pub struct ArpcSiteEval {
     /// Strictly SPD 6x6 `Contact-Schur` LHS stiffness matrix `K_c6` (`Mat6::ZERO` when `implicit = false`).
     pub k_tan: Mat6,
     pub slip_2d: [f64; 2],
+    /// True iff a ratchet wheel is free-rolling (`!locked`) rather than pawl-locked.
+    pub free_rolling: bool,
+    /// True iff tangential bristle friction has saturated onto the Coulomb ellipse.
+    pub sliding: bool,
+    /// Discrete contact/friction/ratchet regime bitflags (`ARPC_REGIME_*`).
+    pub regime_bits: u8,
     pub next_state: ArpcSiteState,
 }
 
@@ -424,6 +489,64 @@ pub fn eval_arpc_site_with_mass(
     dt: f64,
     implicit: bool,
     eff_mass: f64,
+) -> ArpcSiteEval {
+    eval_arpc_site_inner(
+        site,
+        body_pose,
+        body_twist,
+        sdf,
+        materials,
+        state,
+        dt,
+        implicit,
+        eff_mass,
+        dt * dt,
+        dt,
+    )
+}
+
+/// Evaluate exact position-space SPD `6x6` Newton tangent `K + c_v * C` for an active ARPC site.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_arpc_site_newton_tangent(
+    site: &ContactSiteSpec,
+    body_pose: Se3,
+    body_twist: Vec6,
+    sdf: &dyn SdfField,
+    materials: &MaterialLibrary,
+    state: &ArpcSiteState,
+    dt: f64,
+    eff_mass: f64,
+    c_v: f64,
+) -> Mat6 {
+    eval_arpc_site_inner(
+        site,
+        body_pose,
+        body_twist,
+        sdf,
+        materials,
+        state,
+        dt,
+        true,
+        eff_mass,
+        1.0,
+        c_v,
+    )
+    .k_tan
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_arpc_site_inner(
+    site: &ContactSiteSpec,
+    body_pose: Se3,
+    body_twist: Vec6,
+    sdf: &dyn SdfField,
+    materials: &MaterialLibrary,
+    state: &ArpcSiteState,
+    dt: f64,
+    implicit: bool,
+    eff_mass: f64,
+    k_weight: f64,
+    c_weight: f64,
 ) -> ArpcSiteEval {
     let offset_world = body_pose.rot.rotate(site.local_pos);
     let center_world = body_pose.pos + offset_world;
@@ -549,6 +672,7 @@ pub fn eval_arpc_site_with_mass(
         ContactMode::RatchetWheel {
             wheel_mass,
             rolling_resistance,
+            clutch_drag_nm,
             backlash_rad,
             pivot_mu,
             mu_fwd,
@@ -581,7 +705,8 @@ pub fn eval_arpc_site_with_mass(
                 )
             };
 
-            let tang = arpc_tangential_contact(
+            let t0_clutch = clutch_drag_nm.max(0.0);
+            let tang = arpc_tangential_contact_with_clutch(
                 [tv0, tv1],
                 state.spin,
                 [mem0, mem1],
@@ -600,13 +725,37 @@ pub fn eval_arpc_site_with_mass(
                 mat.rut_lat_k,
                 smr_eff,
                 wheel_mass,
+                t0_clutch,
             );
 
             let inertia = 0.5 * wheel_mass * site.radius * site.radius;
-            let next_spin = if active {
-                tang.omega
+            let (next_spin, next_play) = if active {
+                (tang.omega, tang.new_play)
+            } else if t0_clutch > 0.0 {
+                // Exact airborne Option-1 needle-roller clutch braking matching `fused_physics.cu` / `rom_physics.cu`
+                let inv_dt_i = inertia / dt;
+                let denom_sat = inv_dt_i + 2.0e-6;
+                let omega_min = if backlash_rad > 0.0 {
+                    -state.ratchet_play / dt
+                } else {
+                    0.0
+                };
+                let n_air = inv_dt_i * state.spin;
+                let sp_air = (signum_zero(n_air) * (n_air.abs() - t0_clutch).max(0.0) / denom_sat)
+                    .max(omega_min);
+                let play_air = if backlash_rad > 0.0 {
+                    (state.ratchet_play + sp_air * dt)
+                        .max(0.0)
+                        .min(backlash_rad)
+                } else {
+                    0.0
+                };
+                (sp_air, play_air)
             } else {
-                state.spin * (1.0 - dt * 2.0e-6 / inertia.max(1e-12)).max(0.0)
+                (
+                    state.spin * (1.0 - dt * 2.0e-6 / inertia.max(1e-12)).max(0.0),
+                    state.ratchet_play,
+                )
             };
             let next_state = ArpcSiteState {
                 spin: next_spin,
@@ -616,11 +765,7 @@ pub fn eval_arpc_site_with_mass(
                 } else {
                     Vec3::ZERO
                 },
-                ratchet_play: if active {
-                    tang.new_play
-                } else {
-                    state.ratchet_play
-                },
+                ratchet_play: next_play,
                 soil_sinkage: new_rut,
             };
 
@@ -636,6 +781,9 @@ pub fn eval_arpc_site_with_mass(
                     wrench_comp: Vec6::ZERO,
                     k_tan: Mat6::ZERO,
                     slip_2d: tang.slip,
+                    free_rolling: false,
+                    sliding: false,
+                    regime_bits: 0,
                     next_state,
                 };
             }
@@ -650,7 +798,7 @@ pub fn eval_arpc_site_with_mass(
             let base_wrench = Vec6::from_parts(force_world, torque_world);
 
             let (wrench_comp, k_tan) = if implicit {
-                assemble_contact_schur_6x6(
+                assemble_contact_schur_6x6_weighted(
                     arm_world,
                     u0,
                     u1,
@@ -664,11 +812,17 @@ pub fn eval_arpc_site_with_mass(
                     cn_tan,
                     kn_tan,
                     tang.c_piv_tan,
-                    dt,
+                    k_weight,
+                    c_weight,
                 )
             } else {
                 (Vec6::ZERO, Mat6::ZERO)
             };
+
+            let regime_bits = ARPC_REGIME_ACTIVE
+                | if tang.sliding { ARPC_REGIME_SLIDING } else { 0 }
+                | if tang.free_rolling { ARPC_REGIME_FREE_ROLLING } else { 0 }
+                | if tang.omega < -1e-12 { ARPC_REGIME_REVERSE_DIR } else { 0 };
 
             ArpcSiteEval {
                 active: true,
@@ -681,6 +835,9 @@ pub fn eval_arpc_site_with_mass(
                 wrench_comp,
                 k_tan,
                 slip_2d: tang.slip,
+                free_rolling: tang.free_rolling,
+                sliding: tang.sliding,
+                regime_bits,
                 next_state,
             }
         }
@@ -712,6 +869,7 @@ pub fn eval_arpc_site_with_mass(
                 mu_fwd,
                 mu_rev,
                 mu_lat,
+                true,
                 patch_r,
                 if pivot_mu > 0.0 { pivot_mu } else { mat.pivot_mu },
                 mat.rut_lat_k,
@@ -719,6 +877,8 @@ pub fn eval_arpc_site_with_mass(
                 q_contact.mat_id,
                 dt,
                 implicit,
+                k_weight,
+                c_weight,
             )
         }
         ContactMode::IsotropicPad {
@@ -748,6 +908,7 @@ pub fn eval_arpc_site_with_mass(
                 mu_eff,
                 mu_eff,
                 mu_eff * mat.mu_lat_ratio,
+                false,
                 patch_r,
                 if pivot_mu > 0.0 { pivot_mu } else { mat.pivot_mu },
                 mat.rut_lat_k,
@@ -755,6 +916,8 @@ pub fn eval_arpc_site_with_mass(
                 q_contact.mat_id,
                 dt,
                 implicit,
+                k_weight,
+                c_weight,
             )
         }
     }
@@ -783,6 +946,7 @@ fn eval_patch_bristle(
     mu_fwd: f64,
     mu_rev: f64,
     mu_lat: f64,
+    track_reverse_dir: bool,
     patch_radius: f64,
     pivot_mu: f64,
     rut_lat_k: f64,
@@ -790,6 +954,8 @@ fn eval_patch_bristle(
     mat_id: usize,
     dt: f64,
     implicit: bool,
+    k_weight: f64,
+    c_weight: f64,
 ) -> ArpcSiteEval {
     if !active {
         return ArpcSiteEval {
@@ -803,6 +969,9 @@ fn eval_patch_bristle(
             wrench_comp: Vec6::ZERO,
             k_tan: Mat6::ZERO,
             slip_2d: [tv0, tv1],
+            free_rolling: false,
+            sliding: false,
+            regime_bits: 0,
             next_state: ArpcSiteState {
                 soil_sinkage: new_rut,
                 ..Default::default()
@@ -865,13 +1034,21 @@ fn eval_patch_bristle(
     let ct_fwd = gain * scale;
     let ct_lat = gain * scale + c_rut_lat;
     let (wrench_comp, k_tan) = if implicit {
-        assemble_contact_schur_6x6(
+        assemble_contact_schur_6x6_weighted(
             arm_world, u0, u1, up_c, tv0, tv1, vn, wz_n, ct_fwd, ct_lat, cn_tan, kn_tan, c_piv_tan,
-            dt,
+            k_weight, c_weight,
         )
     } else {
         (Vec6::ZERO, Mat6::ZERO)
     };
+
+    let regime_bits = ARPC_REGIME_ACTIVE
+        | if sliding { ARPC_REGIME_SLIDING } else { 0 }
+        | if track_reverse_dir && f0_raw > 0.0 {
+            ARPC_REGIME_REVERSE_DIR
+        } else {
+            0
+        };
 
     ArpcSiteEval {
         active: true,
@@ -884,6 +1061,9 @@ fn eval_patch_bristle(
         wrench_comp,
         k_tan,
         slip_2d: [tv0, tv1],
+        free_rolling: false,
+        sliding,
+        regime_bits,
         next_state: ArpcSiteState {
             spin: 0.0,
             wheel_angle: 0.0,
@@ -894,10 +1074,9 @@ fn eval_patch_bristle(
     }
 }
 
-/// Assemble exact SPD 6x6 `Contact-Schur` tangent `K_c6` and backward-Euler explicit-damping
-/// RHS compensation `f_comp` matching `gpu_core.py:654-682` verbatim!
+/// Assemble exact SPD 6x6 `Contact-Schur` tangent `K_c6` and weighted explicit-damping RHS compensation.
 #[allow(clippy::too_many_arguments)]
-fn assemble_contact_schur_6x6(
+fn assemble_contact_schur_6x6_weighted(
     arm: Vec3,
     u0: Vec3,
     u1: Vec3,
@@ -911,7 +1090,8 @@ fn assemble_contact_schur_6x6(
     c2: f64,
     k2: f64,
     c_piv: f64,
-    dt: f64,
+    k_weight: f64,
+    c_weight: f64,
 ) -> (Vec6, Mat6) {
     let j0 = Vec6::from_parts(u0, arm.cross(u0));
     let j1 = Vec6::from_parts(u1, arm.cross(u1));
@@ -920,10 +1100,10 @@ fn assemble_contact_schur_6x6(
 
     let f_comp = j0 * (c0 * tv0) + j1 * (c1 * tv1) + j2 * (c2 * vn) + jp * (c_piv * wz_n);
 
-    let w0 = dt * c0.max(0.0);
-    let w1 = dt * c1.max(0.0);
-    let w2 = dt * c2.max(0.0) + dt * dt * k2.max(0.0);
-    let wp = dt * c_piv.max(0.0);
+    let w0 = c_weight * c0.max(0.0);
+    let w1 = c_weight * c1.max(0.0);
+    let w2 = c_weight * c2.max(0.0) + k_weight * k2.max(0.0);
+    let wp = c_weight * c_piv.max(0.0);
 
     let k_c6 = j0.outer(j0) * w0 + j1.outer(j1) * w1 + j2.outer(j2) * w2 + jp.outer(jp) * wp;
     (f_comp, k_c6.symmetrize())
@@ -955,6 +1135,122 @@ pub fn eval_sdf_surface_contact(
     implicit: bool,
     k_scale: f64,
 ) -> SdfSurfaceContactEval {
+    eval_sdf_surface_contact_weighted(
+        pos,
+        vel,
+        node_radius,
+        sdf,
+        materials,
+        k_scale,
+        1.0,
+        None,
+        implicit,
+        dt * dt,
+        dt,
+    )
+}
+
+/// Evaluate $C^1$ surface contact with explicit normal stiffness scaling `k_scale`, normal damping
+/// scaling `c_scale`, and optional friction override `mu_override`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_sdf_surface_contact_scaled(
+    pos: Vec3,
+    vel: Vec3,
+    node_radius: f64,
+    sdf: &dyn SdfField,
+    materials: &MaterialLibrary,
+    dt: f64,
+    implicit: bool,
+    k_scale: f64,
+    c_scale: f64,
+    mu_override: Option<f64>,
+) -> SdfSurfaceContactEval {
+    eval_sdf_surface_contact_weighted(
+        pos,
+        vel,
+        node_radius,
+        sdf,
+        materials,
+        k_scale,
+        c_scale,
+        mu_override,
+        implicit,
+        dt * dt,
+        dt,
+    )
+}
+
+/// Strip-bow SDF surface contact with explicit `(k_scale, c_scale, mu_override)` calibration.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn eval_bow_sdf_contact(
+    pos: Vec3,
+    vel: Vec3,
+    node_radius: f64,
+    sdf: &dyn SdfField,
+    materials: &MaterialLibrary,
+    dt: f64,
+    implicit: bool,
+    k_scale: f64,
+    c_scale: f64,
+    mu_override: Option<f64>,
+) -> SdfSurfaceContactEval {
+    eval_sdf_surface_contact_scaled(
+        pos,
+        vel,
+        node_radius,
+        sdf,
+        materials,
+        dt,
+        implicit,
+        k_scale,
+        c_scale,
+        mu_override,
+    )
+}
+
+/// Evaluate exact position-space SPD 3x3 Newton tangent `K + c_v * C` for an SDF surface sphere.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_sdf_surface_newton_tangent(
+    pos: Vec3,
+    vel: Vec3,
+    node_radius: f64,
+    sdf: &dyn SdfField,
+    materials: &MaterialLibrary,
+    k_scale: f64,
+    c_scale: f64,
+    c_v: f64,
+) -> Mat3 {
+    eval_sdf_surface_contact_weighted(
+        pos,
+        vel,
+        node_radius,
+        sdf,
+        materials,
+        k_scale,
+        c_scale,
+        None,
+        true,
+        1.0,
+        c_v,
+    )
+    .k_tan_3x3
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_sdf_surface_contact_weighted(
+    pos: Vec3,
+    vel: Vec3,
+    node_radius: f64,
+    sdf: &dyn SdfField,
+    materials: &MaterialLibrary,
+    k_scale: f64,
+    c_scale: f64,
+    mu_override: Option<f64>,
+    implicit: bool,
+    k_weight: f64,
+    c_weight: f64,
+) -> SdfSurfaceContactEval {
     let q = sdf.query(pos);
     let pen = (node_radius - q.phi).max(0.0);
     if pen <= 0.0 {
@@ -970,7 +1266,7 @@ pub fn eval_sdf_surface_contact(
     let n = q.normal.normalized_or(Vec3::EZ);
     let vn = vel.dot(n);
     let kw = mat.wall_stiffness * k_scale;
-    let cw = mat.wall_damping;
+    let cw = mat.wall_damping * c_scale;
     let raw_fn = kw * pen - cw * vn;
     if raw_fn <= 0.0 {
         return SdfSurfaceContactEval {
@@ -982,6 +1278,7 @@ pub fn eval_sdf_surface_contact(
         };
     }
 
+    let mu_eff = mu_override.unwrap_or(mat.mu);
     let vt = vel - n * vn;
     let vt_mag = vt.norm();
     let v_reg = mat.wall_v_reg.max(1e-6);
@@ -991,14 +1288,14 @@ pub fn eval_sdf_surface_contact(
     } else {
         1.0 / v_reg
     };
-    let f_fric = -vt * (mat.mu * raw_fn * inv_vt);
+    let f_fric = -vt * (mu_eff * raw_fn * inv_vt);
     let mut force_world = n * raw_fn + f_fric;
 
     let k_tan_3x3 = if implicit {
-        let c_t_eff = (mat.mu * raw_fn / v_reg) * (1.0 - th * th).max(0.0);
+        let c_t_eff = (mu_eff * raw_fn / v_reg) * (1.0 - th * th).max(0.0);
         force_world += n * (cw * vn) + vt * c_t_eff;
-        let wn = dt * cw + dt * dt * kw;
-        let wt = dt * c_t_eff;
+        let wn = c_weight * cw + k_weight * kw;
+        let wt = c_weight * c_t_eff;
         let nn = n.outer(n);
         (nn * wn + (Mat3::IDENTITY - nn) * wt).symmetrize()
     } else {

@@ -1298,6 +1298,140 @@ impl Mat12 {
         }
         m
     }
+
+    #[inline]
+    pub fn symmetrize(&self) -> Self {
+        let mut out = [[0.0; 12]; 12];
+        for i in 0..12 {
+            out[i][i] = self.0[i][i];
+            for j in (i + 1)..12 {
+                let avg = 0.5 * (self.0[i][j] + self.0[j][i]);
+                out[i][j] = avg;
+                out[j][i] = avg;
+            }
+        }
+        Self(out)
+    }
+
+    /// Symmetric cyclic Jacobi eigendecomposition returning `(eigenvalues, V)`
+    /// such that `self.symmetrize() == V * diag(evals) * V^T`.
+    pub fn sym_eigen(&self) -> ([f64; 12], Self) {
+        let mut a = self.symmetrize().0;
+        let mut v = Self::identity().0;
+        for _sweep in 0..40 {
+            let mut max_rel = 0.0_f64;
+            let mut rotated = false;
+            for p in 0..11 {
+                for q in (p + 1)..12 {
+                    let apq = a[p][q];
+                    let abs_apq = apq.abs();
+                    let diag_sum = a[p][p].abs() + a[q][q].abs();
+                    let pair_tol = (1e-15 * diag_sum).max(1e-30);
+                    let rel = abs_apq / diag_sum.max(1e-30);
+                    if rel > max_rel {
+                        max_rel = rel;
+                    }
+                    if abs_apq <= pair_tol {
+                        continue;
+                    }
+                    rotated = true;
+                    let app = a[p][p];
+                    let aqq = a[q][q];
+                    let tau = (aqq - app) / (2.0 * apq);
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    };
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+
+                    a[p][p] = app - t * apq;
+                    a[q][q] = aqq + t * apq;
+                    a[p][q] = 0.0;
+                    a[q][p] = 0.0;
+                    for r in 0..12 {
+                        if r != p && r != q {
+                            let arp = a[r][p];
+                            let arq = a[r][q];
+                            a[r][p] = c * arp - s * arq;
+                            a[p][r] = a[r][p];
+                            a[r][q] = s * arp + c * arq;
+                            a[q][r] = a[r][q];
+                        }
+                    }
+                    for row in &mut v {
+                        let vrp = row[p];
+                        let vrq = row[q];
+                        row[p] = c * vrp - s * vrq;
+                        row[q] = s * vrp + c * vrq;
+                    }
+                }
+            }
+            if !rotated || max_rel <= 1e-14 {
+                break;
+            }
+        }
+        let mut evals = [0.0; 12];
+        for i in 0..12 {
+            evals[i] = a[i][i];
+        }
+        (evals, Self(v))
+    }
+
+    /// Fast allocation-free 12x12 Cholesky check on the symmetrized matrix.
+    pub fn is_spd(&self) -> bool {
+        let mut l = self.symmetrize().0;
+        for k in 0..12 {
+            let diag_raw = l[k][k].abs();
+            let mut d = l[k][k];
+            for j in 0..k {
+                let lkj = l[k][j];
+                d -= lkj * lkj;
+            }
+            if !d.is_finite() || d <= 1e-15 * diag_raw.max(1e-30) {
+                return false;
+            }
+            let lkk = d.sqrt();
+            let inv_lkk = 1.0 / lkk;
+            l[k][k] = lkk;
+            for i in (k + 1)..12 {
+                let mut s = l[i][k];
+                for j in 0..k {
+                    s -= l[i][j] * l[k][j];
+                }
+                l[i][k] = s * inv_lkk;
+            }
+        }
+        true
+    }
+
+    /// Project symmetric 12x12 matrix onto the PSD/SPD cone by clamping eigenvalues to `>= min_eig`.
+    pub fn project_spd(&self, min_eig: f64) -> Self {
+        let (evals, v) = self.sym_eigen();
+        if evals.iter().all(|&e| e >= min_eig) {
+            return self.symmetrize();
+        }
+        let mut out = [[0.0; 12]; 12];
+        for k in 0..12 {
+            let lam = evals[k].max(min_eig);
+            if lam == 0.0 {
+                continue;
+            }
+            for i in 0..12 {
+                let lvik = lam * v.0[i][k];
+                for j in i..12 {
+                    out[i][j] += lvik * v.0[j][k];
+                }
+            }
+        }
+        for i in 0..12 {
+            for j in 0..i {
+                out[i][j] = out[j][i];
+            }
+        }
+        Self(out)
+    }
 }
 
 impl Add for Mat12 {

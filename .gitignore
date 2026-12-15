@@ -34,3 +34,6 @@ rust/**/target/
 *.pt
 *.ts
 *.onnx
+
+# Bundled large proprietary font files
+assets/fonts/

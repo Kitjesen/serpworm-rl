@@ -25,6 +25,20 @@ pub enum DiffParamKind {
     TendonStiffness,
     /// Rigid-body mass $m$ (kg).
     BodyMass,
+    /// One-way needle-roller clutch drag torque $T_0$ (N*m) on `RatchetWheel` sites.
+    ClutchDragNm,
+    /// Wheel rolling resistance coefficient $C_{rr}$ on `RatchetWheel` sites.
+    RollingResistance,
+    /// Articulated joint proportional stiffness gain $k_p$.
+    JointKp,
+    /// Articulated joint derivative damping gain $k_d$.
+    JointKd,
+    /// Rigid-body / continuum Rayleigh mass-proportional damping $\alpha_R$ (1/s).
+    RayleighAlpha,
+    /// Shared Rayleigh stiffness-proportional damping $\beta_R$ (s) across solver hints & beams.
+    RayleighBeta,
+    /// SDF surface / pipe / wall contact stiffness `wall_stiffness` (N/m).
+    WallStiffness,
 }
 
 /// Declarative differentiable parameter selection on a `RigidFlexGraph`.

@@ -18,6 +18,7 @@ from torch.nn import functional as F
 
 from serpworm.config import DomainRandConfig, HardwareConfig
 from serpworm.envs.autonomous_env import AutonomousPhaseEnv, AutonomousTaskConfig, mirror_autonomous_batch
+from serpworm.envs.autonomous_obs import _get_mirror_tables
 from serpworm.envs.rewards import AutonomousRewardConfig
 from serpworm.rl.models import ProprioceptiveEstimatorActorCritic
 from serpworm.rl.ppo import advantages, write_json
@@ -30,7 +31,25 @@ from serpworm.rl.world_model import (
     mirror_world_model_chunks,
 )
 
-__all__ = ['AutonomousTrainConfig', 'build_train_config_from_cli', 'save_v6_checkpoint', 'train_autonomous', 'main']
+__all__ = [
+    'AutonomousTrainConfig',
+    'build_train_config_from_cli',
+    'save_v6_checkpoint',
+    'train_autonomous',
+    'main',
+]
+
+
+def _default_plate_solver() -> str:
+    """Prefer zero-nvcc persistent SoA ``rom_hyper`` on CUDA when available, else ``fused_cuda``."""
+    if torch.cuda.is_available():
+        try:
+            from serpworm.physics.rom_hyper import is_hyper_available
+            if is_hyper_available():
+                return 'rom_hyper'
+        except Exception:
+            pass
+    return 'fused_cuda'
 
 
 @dataclass
@@ -71,9 +90,10 @@ class AutonomousTrainConfig:
     initial_std: float = 0.45
     stage_std_floor: float = 0.22
     seed: int = 7
-    plate_solver: str = 'fused_cuda'
+    plate_solver: str = field(default_factory=_default_plate_solver)
     rom_tangent_interval: int = 4
     compile_model: bool = False
+    cuda_graph: bool = True
     amp_bf16: bool = True
     symmetry_aug: bool = True
     stage2_rollout: int = 30
@@ -103,12 +123,18 @@ def save_v6_checkpoint(
     metrics: dict,
     wm_optimizer: torch.optim.Optimizer | None = None,
 ) -> None:
+    opt_sd = optimizer.state_dict()
+    for pg in opt_sd.get('param_groups', ()):
+        if isinstance(pg.get('lr'), torch.Tensor):
+            pg['lr'] = float(pg['lr'].item())
+        if pg.get('capturable', False):
+            pg['capturable'] = False
     payload = {
         'schema': _schema_name(cfg),
         'arch': cfg.arch.lower(),
         'wm_config': asdict(model.cfg) if isinstance(model, ProprioWorldModelActorCritic) else None,
         'model': model.state_dict(),
-        'optimizer': optimizer.state_dict(),
+        'optimizer': opt_sd,
         'wm_optimizer': wm_optimizer.state_dict() if wm_optimizer is not None else None,
         'frame_size': model.frame_size,
         'history_len': model.history_len,
@@ -131,11 +157,54 @@ def save_v6_checkpoint(
     tmp.replace(path)
 
 
-def _load_warm_start(model: ProprioceptiveEstimatorActorCritic, ckpt_path: Path, device: str, initial_std: float) -> None:
-    """Warm-start Actor, EstNet, obs_norm, and compatible Critic prefix from an earlier checkpoint (e.g. 102D -> 108D)."""
+def _load_warm_start(model: nn.Module, ckpt_path: Path, device: str, initial_std: float) -> None:
+    """Warm-start Actor, Critic, WorldModel/EstNet, and norms across obs/priv expansions (e.g. 65D->69D, 51D->65D)."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     src = ckpt['model']
     dst = model.state_dict()
+    src_f = int(src['obs_norm.mean'].shape[0]) if 'obs_norm.mean' in src else int(ckpt.get('frame_size', 0))
+    dst_f = int(getattr(model, 'frame_size', src_f))
+    src_p = int(src['priv_norm.mean'].shape[0]) if 'priv_norm.mean' in src else int(ckpt.get('privileged_size', 0))
+    dst_p = int(getattr(model, 'privileged_size', src_p))
+    src_has_qerr = bool(ckpt.get('include_q_err', src_f >= 65))
+    dst_has_qerr = dst_f >= 65
+
+    def _copy_frame_slice(src_slice: torch.Tensor, dst_slice: torch.Tensor, zero_dst: bool = True) -> None:
+        if zero_dst:
+            dst_slice.zero_()
+        n_src = min(src_slice.shape[-1], dst_slice.shape[-1])
+        if (not src_has_qerr) and dst_has_qerr and src_slice.shape[-1] >= 28 and dst_slice.shape[-1] >= 42:
+            # 51D->65D/69D inserts q_err(14) at index 28
+            dst_slice[..., :28].copy_(src_slice[..., :28])
+            rem = min(src_slice.shape[-1] - 28, dst_slice.shape[-1] - 42)
+            if rem > 0:
+                dst_slice[..., 42 : 42 + rem].copy_(src_slice[..., 28 : 28 + rem])
+        else:
+            dst_slice[..., :n_src].copy_(src_slice[..., :n_src])
+
+    def _copy_mid_pad(src_t: torch.Tensor, dst_t: torch.Tensor, pre: int, tail: int, frame_len: int = 0) -> None:
+        # Preserve default init on newly added cols (e.g. LayerNorm weight=1, bias=0; Linear=0)
+        if dst_t.ndim == 2:
+            dst_t.zero_()
+        if frame_len > 0 and src_f > 0:
+            if pre > 0:
+                dst_t[..., :pre].copy_(src_t[..., :pre])
+            _copy_frame_slice(
+                src_t[..., pre : pre + src_f],
+                dst_t[..., pre : pre + frame_len],
+                zero_dst=False,
+            )
+            if tail > 0:
+                dst_t[..., pre + frame_len : pre + frame_len + tail].copy_(
+                    src_t[..., pre + src_f : pre + src_f + tail]
+                )
+        else:
+            if pre > 0:
+                dst_t[..., :pre].copy_(src_t[..., :pre])
+            if tail > 0:
+                pad = dst_t.shape[-1] - src_t.shape[-1]
+                dst_t[..., pre + pad : pre + pad + tail].copy_(src_t[..., pre : pre + tail])
+
     loaded, padded = 0, 0
     with torch.no_grad():
         for k, v in src.items():
@@ -144,18 +213,110 @@ def _load_warm_start(model: ProprioceptiveEstimatorActorCritic, ckpt_path: Path,
             if k == 'logstd':
                 dst[k].fill_(math.log(max(float(initial_std), 0.05)))
                 continue
-            if dst[k].shape == v.shape:
-                dst[k].copy_(v)
+            dt = dst[k]
+            if dt.shape == v.shape:
+                dt.copy_(v)
                 loaded += 1
-            elif k in ('priv_norm.mean', 'priv_norm.var') and v.ndim == 1 and dst[k].shape[0] > v.shape[0]:
-                dst[k][:v.shape[0]].copy_(v)
+                continue
+            if src_f <= 0 or dst_f <= src_f and dt.shape == v.shape:
+                continue
+            df = dst_f - src_f
+            # 1. 1D RunningNorm buffers
+            if k in ('obs_norm.mean', 'obs_norm.var') and v.ndim == 1 and dt.shape[0] > v.shape[0]:
+                _copy_frame_slice(v, dt, zero_dst=(k == 'obs_norm.mean'))
                 padded += 1
-            elif k == 'critic_mlp.0.weight' and v.ndim == 2 and dst[k].shape[0] == v.shape[0] and dst[k].shape[1] > v.shape[1]:
-                dst[k].zero_()
-                dst[k][:, :v.shape[1]].copy_(v)
+            elif k in ('priv_norm.mean', 'priv_norm.var') and v.ndim == 1 and dt.shape[0] > v.shape[0]:
+                dt[: v.shape[0]].copy_(v)
+                padded += 1
+            # 2. Causal Conv1d first layer weights (out, frame_size, kernel_size)
+            elif (
+                v.ndim == 3
+                and dt.ndim == 3
+                and dt.shape[0] == v.shape[0]
+                and dt.shape[2] == v.shape[2]
+                and v.shape[1] == src_f
+                and dt.shape[1] == dst_f
+            ):
+                _copy_frame_slice(v.transpose(1, 2), dt.transpose(1, 2), zero_dst=True)
+                padded += 1
+            # 3. FlexWM raw_skip_proj.0.weight (out, k_skip * frame_size)
+            elif (
+                k == 'raw_skip_proj.0.weight'
+                and v.ndim == 2
+                and dt.ndim == 2
+                and dt.shape[0] == v.shape[0]
+                and src_f > 0
+                and v.shape[1] % src_f == 0
+                and dt.shape[1] % dst_f == 0
+                and (v.shape[1] // src_f) == (dt.shape[1] // dst_f)
+            ):
+                k_skip = v.shape[1] // src_f
+                _copy_frame_slice(v.reshape(v.shape[0], k_skip, src_f), dt.reshape(dt.shape[0], k_skip, dst_f))
+                padded += 1
+            # 4. Encoder/skip trunks: [tcn_flat, frame(F)]
+            elif (
+                k in (
+                    'encoder_trunk.0.weight',
+                    'ema_encoder_trunk.0.weight',
+                    'cenet_trunk.0.weight',
+                    'est_mlp.0.weight',
+                )
+                and v.ndim == 2
+                and dt.ndim == 2
+                and dt.shape[0] == v.shape[0]
+                and df > 0
+                and dt.shape[1] == v.shape[1] + df
+            ):
+                _copy_mid_pad(v, dt, v.shape[1] - src_f, 0, frame_len=dst_f)
+                padded += 1
+            # 5. Actor MLP (Models / HIMDreamWaQ)
+            elif k == 'actor_mlp.0.weight' and v.ndim == 2 and dt.ndim == 2 and dt.shape[0] == v.shape[0] and df > 0 and dt.shape[1] == v.shape[1] + df:
+                tail = int(getattr(model, 'est_size', 0)) + (
+                    int(getattr(model, 'latent_dim', 0)) if hasattr(model, 'z_gate_head') else 0
+                )
+                _copy_mid_pad(v, dt, v.shape[1] - src_f - tail, tail, frame_len=dst_f)
+                padded += 1
+            # 6. FlexWM Soft-MoE actor input layers: [raw_skip_dim, tcn_flat, frame(F), deter, z, est, f_wm]
+            elif (
+                k in ('actor_moe.in_norm.weight', 'actor_moe.in_norm.bias', 'actor_moe.router.weight', 'actor_moe.stem.0.weight')
+                and dt.shape[:-1] == v.shape[:-1]
+                and df > 0
+                and dt.shape[-1] == v.shape[-1] + df
+                and hasattr(model, 'actor_moe')
+            ):
+                tail = int(model.deter_dim + model.latent_dim + model.est_size + model.f_wm_dim)
+                pre = v.shape[-1] - src_f - tail
+                _copy_mid_pad(v, dt, pre, tail, frame_len=dst_f)
+                padded += 1
+            # 7. FlexWM latent_action_head.0.weight: [deter, z, cmd(3->7), prev_act]
+            elif (
+                k == 'latent_action_head.0.weight'
+                and v.ndim == 2
+                and dt.ndim == 2
+                and dt.shape[0] == v.shape[0]
+                and dt.shape[1] > v.shape[1]
+            ):
+                tail = int(getattr(model, 'action_size', 14))
+                _copy_mid_pad(v, dt, v.shape[1] - tail, tail, frame_len=0)
+                padded += 1
+            # 8. Critic MLP: [critic_tcn_flat, frame(F), priv(P)]
+            elif k == 'critic_mlp.0.weight' and v.ndim == 2 and dt.ndim == 2 and dt.shape[0] == v.shape[0] and dt.shape[1] >= v.shape[1]:
+                dp = max(0, dst_p - src_p)
+                if df > 0 or dp > 0:
+                    pre = v.shape[1] - src_f - src_p
+                    dt.zero_()
+                    if pre > 0:
+                        dt[:, :pre].copy_(v[:, :pre])
+                    if src_f > 0:
+                        _copy_frame_slice(v[:, pre : pre + src_f], dt[:, pre : pre + dst_f], zero_dst=False)
+                    if src_p > 0:
+                        dt[:, pre + dst_f : pre + dst_f + src_p].copy_(v[:, pre + src_f : pre + src_f + src_p])
+                else:
+                    dt.zero_()
+                    dt[:, : v.shape[1]].copy_(v)
                 padded += 1
     model.load_state_dict(dst)
-    print(f"[warm-start] loaded {loaded} tensors (+{padded} expanded critic/norm tensors) from {ckpt_path}", flush=True)
+    print(f"[warm-start] loaded {loaded} tensors (+{padded} expanded critic/obs/wm tensors) from {ckpt_path}", flush=True)
 
 
 def train_autonomous(
@@ -171,6 +332,8 @@ def train_autonomous(
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     if device == 'cuda':
         torch.set_float32_matmul_precision('high')
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cudnn.allow_tf32 = True
 
     env = AutonomousPhaseEnv(
         n=cfg.envs,
@@ -183,8 +346,11 @@ def train_autonomous(
         seed=cfg.seed,
         noise=True,
         rom_tangent_interval=cfg.rom_tangent_interval,
+        zero_copy_step=True,
     )
     is_flexwm = cfg.arch.lower() == 'flexwm'
+    use_compile = bool(cfg.compile_model and device == 'cuda')
+    use_cuda_graph = bool(cfg.cuda_graph and device == 'cuda' and (not use_compile))
     if is_flexwm:
         wm_cfg = WorldModelConfig(
             imagine_horizon=int(cfg.wm_horizon),
@@ -219,8 +385,12 @@ def train_autonomous(
             action_size=env.action_size,
             initial_std=cfg.initial_std,
         ).to(device)
-        adam_kw = {'fused': True} if device == 'cuda' else {}
-        optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5, **adam_kw)
+        if use_cuda_graph:
+            lr_init = torch.tensor(float(cfg.lr), device=device, dtype=torch.float32)
+            optimizer = torch.optim.Adam(model.parameters(), lr=lr_init, eps=1e-5, fused=True, capturable=True)
+        else:
+            adam_kw = {'fused': True} if device == 'cuda' else {}
+            optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5, **adam_kw)
         wm_optimizer = None
 
     start_rollout = 0
@@ -230,6 +400,19 @@ def train_autonomous(
         model.load_state_dict(ckpt['model'])
         if 'optimizer' in ckpt:
             optimizer.load_state_dict(ckpt['optimizer'])
+            if use_cuda_graph and (not is_flexwm):
+                for pg in optimizer.param_groups:
+                    pg['capturable'] = True
+                    pg['fused'] = True
+                    if not isinstance(pg['lr'], torch.Tensor):
+                        pg['lr'] = torch.tensor(float(pg['lr']), device=device, dtype=torch.float32)
+                    else:
+                        pg['lr'] = pg['lr'].to(device=device, dtype=torch.float32)
+            else:
+                for pg in optimizer.param_groups:
+                    pg['capturable'] = False
+                    if isinstance(pg.get('lr'), torch.Tensor):
+                        pg['lr'] = float(pg['lr'].item())
         if wm_optimizer is not None and ckpt.get('wm_optimizer') is not None:
             wm_optimizer.load_state_dict(ckpt['wm_optimizer'])
         start_rollout = int(ckpt.get('rollout', 0))
@@ -277,13 +460,18 @@ def train_autonomous(
         pack_m: torch.Tensor,
         ent_coef_t: torch.Tensor,
         est_w_t: torch.Tensor,
+        mo_s: torch.Tensor | None = None,
+        mp_s: torch.Tensor | None = None,
+        me_s: torch.Tensor | None = None,
+        ml_s: torch.Tensor | None = None,
     ):
         k_sub = ob_s.shape[0]
         if sym_aug:
-            with torch.no_grad():
-                mo_s, mp_s, me_s, ml_s = mirror_autonomous_batch(
-                    ob_s, pr_s, es_s, la_s, include_q_err=inc_q_err, include_path_obs=inc_path_obs
-                )
+            if mo_s is None or mp_s is None or me_s is None or ml_s is None:
+                with torch.no_grad():
+                    mo_s, mp_s, me_s, ml_s = mirror_autonomous_batch(
+                        ob_s, pr_s, es_s, la_s, include_q_err=inc_q_err, include_path_obs=inc_path_obs
+                    )
             ob_mb = torch.cat((ob_s, mo_s), dim=0)
             pr_mb = torch.cat((pr_s, mp_s), dim=0)
             es_mb = torch.cat((es_s, me_s), dim=0)
@@ -312,6 +500,30 @@ def train_autonomous(
             new_logp_r, ent_r, new_val_r, loc_r, std_r, est_r = model.evaluate_full_dist(ob_mb, pr_mb, la_mb)
             router_w_r = None
 
+        return _ppo_loss_from_eval(
+            k_sub, new_logp_r, ent_r, new_val_r, loc_r, std_r, est_r, router_w_r,
+            es_mb, ret_mb, adv_s, old_lp, old_loc, old_std, val_old, ent_coef_t, est_w_t,
+        )
+
+    def _ppo_loss_from_eval(
+        k_sub: int,
+        new_logp_r: torch.Tensor,
+        ent_r: torch.Tensor,
+        new_val_r: torch.Tensor,
+        loc_r: torch.Tensor,
+        std_r: torch.Tensor,
+        est_r: torch.Tensor,
+        router_w_r: torch.Tensor | None,
+        es_mb: torch.Tensor,
+        ret_mb: torch.Tensor,
+        adv_s: torch.Tensor,
+        old_lp: torch.Tensor,
+        old_loc: torch.Tensor,
+        old_std: torch.Tensor,
+        val_old: torch.Tensor,
+        ent_coef_t: torch.Tensor,
+        est_w_t: torch.Tensor,
+    ):
         new_logp = new_logp_r.float()
         ent = ent_r.float()
         new_val = new_val_r.float()
@@ -383,10 +595,7 @@ def train_autonomous(
 
         return loss, kl.detach(), stats, moe_out
 
-    # Compile actual hot-path methods with static shapes (dynamic=False):
-    #   - Fused PPO minibatch (FP16 obs + packed BF16 WM cache + loss) gives ~2.5x PPO speedup!
-    #   - Inductor CUDA Graphs (mode='reduce-overhead') on WM gives ~7.9x speedup at M=512 (zero batch-size change)!
-    use_compile = bool(cfg.compile_model and device == 'cuda')
+    # Compile actual hot-path methods with static shapes (dynamic=False) when --compile is explicitly requested:
     mark_cg_step = getattr(getattr(torch, 'compiler', None), 'cudagraph_mark_step_begin', None)
     if is_flexwm:
         assert isinstance(model, ProprioWorldModelActorCritic)
@@ -410,6 +619,238 @@ def train_autonomous(
         else nullcontext
     )
 
+    H, N = cfg.horizon, cfg.envs
+    base_b = H * N
+    total_b = (2 * base_b) if sym_aug else base_b
+    mb_size = max(64, total_b // cfg.minibatches)
+    half_mb = max(1, min(base_b, mb_size // 2)) if sym_aug else max(1, min(base_b, mb_size))
+    full_mb = (2 * half_mb) if sym_aug else half_mb
+
+    obs_buf_dtype = torch.bfloat16 if (cfg.amp_bf16 and device == 'cuda') else torch.float32
+    obs_buf = torch.zeros((H, N, env.history_len, env.frame_size), device=device, dtype=obs_buf_dtype)
+    priv_buf = torch.zeros((H, N, env.privileged_size), device=device, dtype=torch.float32)
+    est_buf = torch.zeros((H, N, env.est_size), device=device, dtype=torch.float32)
+    lat_buf = torch.zeros((H, N, env.action_size), device=device, dtype=torch.float32)
+    act_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32) if is_flexwm else None
+    mu_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32) if is_flexwm else None
+    risk_buf = torch.empty((H, N, 3), device=device, dtype=torch.float32) if is_flexwm else None
+    next_risk_buf = torch.empty((H, N, 3), device=device, dtype=torch.float32) if is_flexwm else None
+    cur_risk = torch.zeros((N, 3), device=device, dtype=torch.float32) if is_flexwm else None
+    rew_buf = torch.empty((H, N), device=device, dtype=torch.float32)
+    val_buf = torch.empty((H, N), device=device, dtype=torch.float32)
+    nval_buf = torch.empty((H, N), device=device, dtype=torch.float32)
+    term_buf = torch.empty((H, N), device=device, dtype=torch.bool)
+    trunc_buf = torch.empty((H, N), device=device, dtype=torch.bool)
+    zero_n = torch.zeros((N,), device=device, dtype=torch.float32)
+
+    # Static flat views & persistent rollout buffers (fixed data_ptr across rollouts for CUDAGraph!)
+    f_obs = obs_buf.reshape(base_b, env.history_len, env.frame_size)
+    f_priv = priv_buf.reshape(base_b, env.privileged_size)
+    f_est = est_buf.reshape(base_b, env.est_size)
+    f_lat = lat_buf.reshape(base_b, env.action_size)
+    f_adv = torch.zeros((base_b,), device=device, dtype=torch.float32)
+    f_ret = torch.zeros((base_b,), device=device, dtype=torch.float32)
+    f_logp = torch.zeros((base_b,), device=device, dtype=torch.float32)
+    f_val = torch.zeros((total_b,), device=device, dtype=torch.float32)
+    f_val_m = f_val[base_b:] if sym_aug else f_val[:0]
+    f_loc = torch.zeros((base_b, env.action_size), device=device, dtype=torch.float32)
+    f_std = torch.full((base_b, env.action_size), max(float(cfg.initial_std), 0.1), device=device, dtype=torch.float32)
+
+    # VRAM-safe once-per-rollout Z2 mirror precomputation (replaces 120x+ redundant mirror calls!)
+    mirror_bytes = base_b * (
+        env.history_len * env.frame_size * obs_buf.element_size()
+        + (env.privileged_size + env.est_size + env.action_size) * 4
+    )
+    precompute_mirror = bool(sym_aug and mirror_bytes <= 1024 * 1024 * 1024)
+    if precompute_mirror:
+        m_obs_buf: torch.Tensor | None = torch.zeros_like(f_obs)
+        m_priv_buf: torch.Tensor | None = torch.zeros_like(f_priv)
+        m_est_buf: torch.Tensor | None = torch.zeros_like(f_est)
+        m_lat_buf: torch.Tensor | None = torch.zeros_like(f_lat)
+        mir_obs_p, mir_obs_s, mir_priv_p, mir_priv_s, mir_est_s, mir_lat_p, mir_lat_s = _get_mirror_tables(
+            obs_buf.device, inc_q_err, env.privileged_size, include_path_obs=inc_path_obs
+        )
+        mir_obs_s_cast = mir_obs_s.to(dtype=obs_buf_dtype)
+    else:
+        m_obs_buf = m_priv_buf = m_est_buf = m_lat_buf = None
+        mir_obs_p = mir_obs_s_cast = mir_priv_p = mir_priv_s = mir_est_s = mir_lat_p = mir_lat_s = None
+
+    cache_dtype = torch.bfloat16 if (cfg.amp_bf16 and device == 'cuda') else torch.float32
+    grad_params = model.policy_parameters() if is_flexwm else list(model.parameters())
+    ent_coef_t = torch.tensor(float(cfg.entropy_coef), device=device, dtype=torch.float32)
+    est_w_t = torch.tensor(float(cfg.est_coef), device=device, dtype=torch.float32)
+    opt_stats = torch.zeros(8, device=device, dtype=torch.float32)
+    ep_kl_t = torch.zeros((), device=device, dtype=torch.float32)
+    empty_pack = torch.empty((0, 0), device=device, dtype=cache_dtype)
+    empty_val = torch.empty((0,), device=device, dtype=torch.float32)
+
+    # Native torch.cuda.CUDAGraph capture (zero Triton required — full Windows Blackwell/Ada/Ampere support!)
+    cg_sample: torch.cuda.CUDAGraph | None = None
+    cg_value: torch.cuda.CUDAGraph | None = None
+    cg_ref_eval: torch.cuda.CUDAGraph | None = None
+    cg_ppo: torch.cuda.CUDAGraph | None = None
+    cg_s_obs = cg_s_priv = cg_s_act = cg_s_lat = cg_s_val = cg_s_det = None
+    cg_v_obs = cg_v_priv = cg_v_out = None
+    cg_sub = cg_ref_lp = cg_ref_val = cg_ref_loc = cg_ref_std = None
+
+    if use_cuda_graph:
+        cg_stream = torch.cuda.Stream()
+        cg_s_obs = torch.zeros((N, env.history_len, env.frame_size), device=device, dtype=torch.float32)
+        cg_s_priv = torch.zeros((N, env.privileged_size), device=device, dtype=torch.float32)
+        cg_v_obs = torch.zeros((N, env.history_len, env.frame_size), device=device, dtype=torch.float32)
+        cg_v_priv = torch.zeros((N, env.privileged_size), device=device, dtype=torch.float32)
+        try:
+            cg_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(cg_stream):
+                with torch.no_grad(), amp_ctx():
+                    for _ in range(2):
+                        if is_flexwm:
+                            assert isinstance(model, ProprioWorldModelActorCritic)
+                            _ = model.sample_with_mean(cg_s_obs, cg_s_priv)
+                        else:
+                            _ = model.sample(cg_s_obs, cg_s_priv)
+                        _ = model.value(cg_v_obs, cg_v_priv)
+            torch.cuda.current_stream().wait_stream(cg_stream)
+
+            g_s = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_s, stream=cg_stream):
+                with torch.no_grad(), amp_ctx():
+                    if is_flexwm:
+                        assert isinstance(model, ProprioWorldModelActorCritic)
+                        cg_s_act, cg_s_lat, _, cg_s_val, cg_s_det = model.sample_with_mean(cg_s_obs, cg_s_priv)
+                    else:
+                        cg_s_act, cg_s_lat, _, cg_s_val = model.sample(cg_s_obs, cg_s_priv)
+                        cg_s_det = None
+            cg_sample = g_s
+
+            g_v = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_v, stream=cg_stream):
+                with torch.no_grad(), amp_ctx():
+                    cg_v_out = model.value(cg_v_obs, cg_v_priv).float()
+            cg_value = g_v
+        except RuntimeError:
+            cg_sample = None
+            cg_value = None
+
+        # Full CUDAGraph for estnet ref-eval + PPO update (gather + fwd + loss + bwd + clip + fused Adam + clamp)
+        if (not is_flexwm) and (precompute_mirror or (not sym_aug)):
+            cg_sub = torch.arange(half_mb, device=device, dtype=torch.long)
+            cg_mb_obs = torch.zeros((full_mb, env.history_len, env.frame_size), device=device, dtype=obs_buf_dtype)
+            cg_mb_priv = torch.zeros((full_mb, env.privileged_size), device=device, dtype=torch.float32)
+            cg_mb_est = torch.zeros((full_mb, env.est_size), device=device, dtype=torch.float32)
+            cg_mb_lat = torch.zeros((full_mb, env.action_size), device=device, dtype=torch.float32)
+            cg_mb_ret = torch.zeros((full_mb,), device=device, dtype=torch.float32)
+            cg_mb_val_old = torch.zeros((full_mb,), device=device, dtype=torch.float32)
+            cg_mb_adv = torch.zeros((half_mb,), device=device, dtype=torch.float32)
+            cg_mb_lp = torch.zeros((half_mb,), device=device, dtype=torch.float32)
+            cg_mb_loc = torch.zeros((half_mb, env.action_size), device=device, dtype=torch.float32)
+            cg_mb_std = torch.full((half_mb, env.action_size), 0.45, device=device, dtype=torch.float32)
+
+            def _gather_ref_inputs() -> None:
+                if sym_aug:
+                    assert m_obs_buf is not None and m_priv_buf is not None and m_lat_buf is not None
+                    torch.index_select(f_obs, 0, cg_sub, out=cg_mb_obs[:half_mb])
+                    torch.index_select(m_obs_buf, 0, cg_sub, out=cg_mb_obs[half_mb:])
+                    torch.index_select(f_priv, 0, cg_sub, out=cg_mb_priv[:half_mb])
+                    torch.index_select(m_priv_buf, 0, cg_sub, out=cg_mb_priv[half_mb:])
+                    torch.index_select(f_lat, 0, cg_sub, out=cg_mb_lat[:half_mb])
+                    torch.index_select(m_lat_buf, 0, cg_sub, out=cg_mb_lat[half_mb:])
+                else:
+                    torch.index_select(f_obs, 0, cg_sub, out=cg_mb_obs)
+                    torch.index_select(f_priv, 0, cg_sub, out=cg_mb_priv)
+                    torch.index_select(f_lat, 0, cg_sub, out=cg_mb_lat)
+
+            def _cg_ppo_one_step() -> None:
+                _gather_ref_inputs()
+                if sym_aug:
+                    assert m_est_buf is not None
+                    torch.index_select(f_est, 0, cg_sub, out=cg_mb_est[:half_mb])
+                    torch.index_select(m_est_buf, 0, cg_sub, out=cg_mb_est[half_mb:])
+                    torch.index_select(f_ret, 0, cg_sub, out=cg_mb_ret[:half_mb])
+                    cg_mb_ret[half_mb:].copy_(cg_mb_ret[:half_mb])
+                    torch.index_select(f_val, 0, cg_sub, out=cg_mb_val_old[:half_mb])
+                    torch.index_select(f_val_m, 0, cg_sub, out=cg_mb_val_old[half_mb:])
+                else:
+                    torch.index_select(f_est, 0, cg_sub, out=cg_mb_est)
+                    torch.index_select(f_ret, 0, cg_sub, out=cg_mb_ret)
+                    torch.index_select(f_val, 0, cg_sub, out=cg_mb_val_old)
+                torch.index_select(f_adv, 0, cg_sub, out=cg_mb_adv)
+                torch.index_select(f_logp, 0, cg_sub, out=cg_mb_lp)
+                torch.index_select(f_loc, 0, cg_sub, out=cg_mb_loc)
+                torch.index_select(f_std, 0, cg_sub, out=cg_mb_std)
+
+                optimizer.zero_grad(set_to_none=False)
+                with amp_ctx():
+                    new_lp, ent_r, new_v, loc_r, std_r, est_r = model.evaluate_full_dist(
+                        cg_mb_obs, cg_mb_priv, cg_mb_lat
+                    )
+                    loss_g, kl_g, stats_g, _ = _ppo_loss_from_eval(
+                        half_mb, new_lp, ent_r, new_v, loc_r, std_r, est_r, None,
+                        cg_mb_est, cg_mb_ret, cg_mb_adv, cg_mb_lp, cg_mb_loc, cg_mb_std,
+                        cg_mb_val_old, ent_coef_t, est_w_t,
+                    )
+                loss_g.backward()
+                nn.utils.clip_grad_norm_(grad_params, cfg.max_grad_norm)
+                optimizer.step()
+                model.logstd.data.clamp_(-2.6, logstd_ceil)
+                opt_stats.add_(stats_g)
+                ep_kl_t.add_(kl_g)
+
+            # Snapshot initial weights & optimizer state so warmup+capture is 100% side-effect free!
+            param_snap = [p.detach().clone() for p in grad_params]
+            opt_state_snap = {
+                id(p): {k: v.detach().clone() for k, v in st.items() if isinstance(v, torch.Tensor)}
+                for p, st in optimizer.state.items()
+            }
+            try:
+                cg_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(cg_stream):
+                    with torch.no_grad(), amp_ctx():
+                        for _ in range(2):
+                            _gather_ref_inputs()
+                            _ = model.evaluate_full_dist(cg_mb_obs, cg_mb_priv, cg_mb_lat)
+                    for _ in range(3):
+                        _cg_ppo_one_step()
+                torch.cuda.current_stream().wait_stream(cg_stream)
+
+                g_ref = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_ref, stream=cg_stream):
+                    with torch.no_grad(), amp_ctx():
+                        _gather_ref_inputs()
+                        _rlp, _, _rv, _rloc, _rstd, _ = model.evaluate_full_dist(cg_mb_obs, cg_mb_priv, cg_mb_lat)
+                        cg_ref_lp = _rlp[:half_mb].float()
+                        cg_ref_loc = _rloc[:half_mb].float()
+                        cg_ref_std = _rstd[:half_mb].float()
+                        cg_ref_val = _rv.float()
+                cg_ref_eval = g_ref
+
+                g_ppo = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_ppo, stream=cg_stream):
+                    _cg_ppo_one_step()
+                cg_ppo = g_ppo
+                torch.cuda.current_stream().wait_stream(cg_stream)
+            except RuntimeError:
+                cg_ref_eval = None
+                cg_ppo = None
+            finally:
+                # Restore weights & Adam state strictly IN-PLACE so all captured VRAM pointers remain identical!
+                with torch.no_grad():
+                    for p, snap in zip(grad_params, param_snap):
+                        p.copy_(snap)
+                        if p.grad is not None:
+                            p.grad.zero_()
+                    for p, st in optimizer.state.items():
+                        saved_st = opt_state_snap.get(id(p))
+                        for k, v in st.items():
+                            if isinstance(v, torch.Tensor):
+                                if saved_st is not None and k in saved_st:
+                                    v.copy_(saved_st[k])
+                                else:
+                                    v.zero_()
+                    opt_stats.zero_()
+                    ep_kl_t.zero_()
+                del param_snap, opt_state_snap
+
     write_json(out / 'config.json', {
         'schema': _schema_name(cfg),
         'arch': cfg.arch.lower(),
@@ -428,26 +869,11 @@ def train_autonomous(
         'action_size': env.action_size,
         'effective_plate_solver': env.c.plate_solver,
         'cuda_graph_steps': env.c.graph_steps,
+        'cuda_graph_ppo': bool(cg_ppo is not None),
+        'cuda_graph_sample': bool(cg_sample is not None),
         'device': device,
         'gpu': torch.cuda.get_device_name() if device == 'cuda' else 'cpu',
     })
-
-    H, N = cfg.horizon, cfg.envs
-    obs_buf_dtype = torch.float16 if (cfg.amp_bf16 and device == 'cuda') else torch.float32
-    obs_buf = torch.empty((H, N, env.history_len, env.frame_size), device=device, dtype=obs_buf_dtype)
-    priv_buf = torch.empty((H, N, env.privileged_size), device=device, dtype=torch.float32)
-    est_buf = torch.empty((H, N, env.est_size), device=device, dtype=torch.float32)
-    lat_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32)
-    act_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32) if is_flexwm else None
-    mu_buf = torch.empty((H, N, env.action_size), device=device, dtype=torch.float32) if is_flexwm else None
-    risk_buf = torch.empty((H, N, 3), device=device, dtype=torch.float32) if is_flexwm else None
-    next_risk_buf = torch.empty((H, N, 3), device=device, dtype=torch.float32) if is_flexwm else None
-    cur_risk = torch.zeros((N, 3), device=device, dtype=torch.float32) if is_flexwm else None
-    rew_buf = torch.empty((H, N), device=device, dtype=torch.float32)
-    val_buf = torch.empty((H, N), device=device, dtype=torch.float32)
-    nval_buf = torch.empty((H, N), device=device, dtype=torch.float32)
-    term_buf = torch.empty((H, N), device=device, dtype=torch.bool)
-    trunc_buf = torch.empty((H, N), device=device, dtype=torch.bool)
 
     guard_names = ('joint_limit', 'tilt', 'height', 'wheel_clearance', 'nonfinite')
 
@@ -457,6 +883,27 @@ def train_autonomous(
     best_reward = -1e9
     history_log = []
     t_start = time.monotonic()
+
+    # Prebuild static rollout telemetry buckets & masks once
+    if cfg.task.diverse_v8:
+        b_names = ('open', 'str', 'b90', 'scv', 'L90', 'U180', 'tap', 'Z2L', 'W3', 'grv', 'grs', 'soil')
+    elif cfg.task.curved_pipes:
+        b_names = ('open', 'straight', 'bend90', 'scurve', 'L_duct', 'soil')
+    else:
+        b_names = ('open', 'pipe', 'post_pipe', 'soil')
+    nb = len(b_names)
+    arc_buckets = (2, 3, 4, 5, 6, 7, 8) if cfg.task.diverse_v8 else (2, 3, 4)
+    arc_mask_b = torch.tensor([bi in arc_buckets for bi in range(nb)], device=device, dtype=torch.bool)
+    b_cnt = torch.zeros(nb, device=device, dtype=torch.float32)
+    b_vx = torch.zeros(nb, device=device, dtype=torch.float32)
+    b_yaw = torch.zeros(nb, device=device, dtype=torch.float32)
+    b_ten = torch.zeros(nb, device=device, dtype=torch.float32)
+    b_wall = torch.zeros(nb, device=device, dtype=torch.float32)
+    b_slip = torch.zeros(nb, device=device, dtype=torch.float32)
+    b_rlock = torch.zeros(nb, device=device, dtype=torch.float32)
+    min_strip_z_t = torch.tensor(1.0, device=device, dtype=torch.float32)
+    guard_totals = torch.zeros(len(guard_names), device=device, dtype=torch.long)
+    arange_base = torch.arange(base_b, device=device, dtype=torch.long)
 
     for rollout in range(start_rollout + 1, start_rollout + cfg.rollouts + 1):
         prev_stage = env.stage
@@ -483,46 +930,38 @@ def train_autonomous(
         ent_coef = ent_floor + 0.5 * (cfg.entropy_coef - ent_floor) * (1.0 + math.cos(math.pi * progress))
 
         t0 = time.monotonic()
-        # Telemetry buckets:
-        #   v6: 4 buckets (open, pipe, post_pipe, soil)
-        #   v7 curved_pipes: 6 buckets (open, straight, bend90, scurve, L_duct, soil)
-        #   v8 diverse_v8: 12 buckets (open, str, b90, scv, L90, U180, tap, Z2L, W3, grv, grs, soil)
-        if cfg.task.diverse_v8:
-            b_names = ('open', 'str', 'b90', 'scv', 'L90', 'U180', 'tap', 'Z2L', 'W3', 'grv', 'grs', 'soil')
-        elif cfg.task.curved_pipes:
-            b_names = ('open', 'straight', 'bend90', 'scurve', 'L_duct', 'soil')
-        else:
-            b_names = ('open', 'pipe', 'post_pipe', 'soil')
-        nb = len(b_names)
-        b_cnt = torch.zeros(nb, device=device, dtype=torch.float64)
-        b_vx = torch.zeros(nb, device=device, dtype=torch.float64)
-        b_yaw = torch.zeros(nb, device=device, dtype=torch.float64)
-        b_ten = torch.zeros(nb, device=device, dtype=torch.float64)
-        b_wall = torch.zeros(nb, device=device, dtype=torch.float64)
-        b_slip = torch.zeros(nb, device=device, dtype=torch.float64)
-        b_rlock = torch.zeros(nb, device=device, dtype=torch.float64)
+        b_cnt.zero_()
+        b_vx.zero_()
+        b_yaw.zero_()
+        b_ten.zero_()
+        b_wall.zero_()
+        b_slip.zero_()
+        b_rlock.zero_()
         has_rlock = False
-        arc_buckets = (2, 3, 4, 5, 6, 7, 8) if cfg.task.diverse_v8 else (2, 3, 4)
-        arc_mask_b = torch.tensor([bi in arc_buckets for bi in range(nb)], device=device, dtype=torch.bool)
-        min_strip_z_t = torch.tensor(1.0, device=device, dtype=torch.float32)
-        guard_totals = torch.zeros(len(guard_names), device=device, dtype=torch.long)
+        min_strip_z_t.fill_(1.0)
+        guard_totals.zero_()
 
-        nval_buf.zero_()
         with torch.no_grad():
             for t in range(H):
                 model.obs_norm.update(obs[:, -1, :])
                 model.priv_norm.update(priv)
-                with amp_ctx():
-                    if is_flexwm:
-                        act, latent, _lp, val, det_act = sample_fn(obs, priv)
-                    else:
-                        act, latent, _lp, val = sample_fn(obs, priv)
-                        det_act = None
+                if cg_sample is not None:
+                    assert cg_s_obs is not None and cg_s_priv is not None
+                    assert cg_s_act is not None and cg_s_lat is not None and cg_s_val is not None
+                    cg_s_obs.copy_(obs)
+                    cg_s_priv.copy_(priv)
+                    cg_sample.replay()
+                    act, latent, val, det_act = cg_s_act, cg_s_lat, cg_s_val, cg_s_det
+                else:
+                    with amp_ctx():
+                        if is_flexwm:
+                            act, latent, _lp, val, det_act = sample_fn(obs, priv)
+                        else:
+                            act, latent, _lp, val = sample_fn(obs, priv)
+                            det_act = None
                 act_f = act.float()
                 nobs, npriv, nest, rew, term, trunc, tobs, tpriv, info = env.step(act_f)
                 done_m = term | trunc
-                # GAE only bootstraps time-limit truncations (~terminated & truncated), skipping dead terminated envs
-                trunc_idx = (trunc & (~term)).nonzero(as_tuple=False).squeeze(-1)
 
                 obs_buf[t] = obs
                 priv_buf[t] = priv
@@ -545,9 +984,17 @@ def train_autonomous(
                     cur_risk = torch.where(done_m[:, None], 0.0, next_risk)
                 rew_buf[t] = rew
                 val_buf[t] = val.float()
-                if trunc_idx.numel() > 0:
+                # Branchless zero-sync GAE bootstrap: exact V(tobs, tpriv) on (trunc & ~term), zero CPU sync!
+                if cg_value is not None:
+                    assert cg_v_obs is not None and cg_v_priv is not None and cg_v_out is not None
+                    cg_v_obs.copy_(tobs)
+                    cg_v_priv.copy_(tpriv)
+                    cg_value.replay()
+                    val_term = cg_v_out
+                else:
                     with amp_ctx():
-                        nval_buf[t, trunc_idx] = model.value(tobs[trunc_idx], tpriv[trunc_idx]).float()
+                        val_term = model.value(tobs, tpriv).float()
+                nval_buf[t] = torch.where(trunc & (~term), val_term, zero_n)
                 term_buf[t] = term
                 trunc_buf[t] = trunc
 
@@ -597,17 +1044,17 @@ def train_autonomous(
                 rlock_t = info.get('ratchet_lock_pct')
                 if rlock_t is not None:
                     has_rlock = True
-                # Single fused matmul accumulates all 12 regime buckets x 7 metrics (replaces 84 kernel launches/step!)
+                # Single fused FP32 matmul accumulates all 12 regime buckets x 7 metrics (zero FP64 on CUDA!)
                 m_mat = torch.stack(masks, dim=0).float()  # [nb, N]
-                b_cnt.add_(m_mat.sum(-1).to(torch.float64))
+                b_cnt.add_(m_mat.sum(-1))
                 use_arc_m = (cfg.task.diverse_v8 or cfg.task.curved_pipes) and ('arc_vel' in info)
                 bv_clean = torch.nan_to_num(info['body_vel'][:, 0].float(), nan=0.0, posinf=0.0, neginf=0.0)
                 if use_arc_m:
                     vx_b = m_mat @ bv_clean
                     va_b = m_mat @ torch.nan_to_num(info['arc_vel'].float(), nan=0.0, posinf=0.0, neginf=0.0)
-                    b_vx.add_(torch.where(arc_mask_b, va_b, vx_b).to(torch.float64))
+                    b_vx.add_(torch.where(arc_mask_b, va_b, vx_b))
                 else:
-                    b_vx.add_((m_mat @ bv_clean).to(torch.float64))
+                    b_vx.add_(m_mat @ bv_clean)
                 metric_cols = [
                     info['yaw_rms_deg'].float(),
                     info['ten_act'].float(),
@@ -617,7 +1064,7 @@ def train_autonomous(
                 if rlock_t is not None:
                     metric_cols.append((rlock_t * 100.0).float())
                 m_vals = torch.nan_to_num(torch.stack(metric_cols, dim=-1), nan=0.0, posinf=0.0, neginf=0.0)
-                m_sums = (m_mat @ m_vals).to(torch.float64)  # [nb, 4 or 5]
+                m_sums = m_mat @ m_vals  # [nb, 4 or 5]
                 b_yaw.add_(m_sums[:, 0])
                 b_ten.add_(m_sums[:, 1])
                 b_wall.add_(m_sums[:, 2])
@@ -636,12 +1083,21 @@ def train_autonomous(
             done_all = term_buf | trunc_buf
             if H > 1:
                 nval_buf[:-1] = torch.where(done_all[:-1], nval_buf[:-1], val_buf[1:])
-            with amp_ctx():
-                last_val = model.value(obs, priv).float()
+            if cg_value is not None:
+                assert cg_v_obs is not None and cg_v_priv is not None and cg_v_out is not None
+                cg_v_obs.copy_(obs)
+                cg_v_priv.copy_(priv)
+                cg_value.replay()
+                last_val = cg_v_out
+            else:
+                with amp_ctx():
+                    last_val = model.value(obs, priv).float()
             nval_buf[-1] = torch.where(done_all[-1], nval_buf[-1], last_val)
 
             adv, ret = advantages(rew_buf, val_buf, nval_buf, term_buf, trunc_buf, cfg.gamma, cfg.gae_lambda)
             adv = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-8)
+            f_adv.copy_(adv.reshape(base_b))
+            f_ret.copy_(ret.reshape(base_b))
 
         if device == 'cuda':
             torch.cuda.synchronize()
@@ -649,22 +1105,29 @@ def train_autonomous(
         min_strip_z_roll = float(min_strip_z_t.item())
         total_samples += H * N
 
-        base_b = H * N
-        f_obs = obs_buf.reshape(base_b, env.history_len, env.frame_size)
-        f_priv = priv_buf.reshape(base_b, env.privileged_size)
-        f_est = est_buf.reshape(base_b, env.est_size)
-        f_lat = lat_buf.reshape(base_b, env.action_size)
-        f_adv = adv.reshape(base_b)
-        f_ret = ret.reshape(base_b)
-
-        total_b = (2 * base_b) if cfg.symmetry_aug else base_b
-        mb_size = max(64, total_b // cfg.minibatches)
-        half_mb = max(1, min(base_b, mb_size // 2)) if cfg.symmetry_aug else max(1, min(base_b, mb_size))
         t_opt0 = time.monotonic()
 
+        # Precompute Z2 mirror ONCE per rollout directly into persistent buffers (zero temp allocs!)
+        if precompute_mirror:
+            assert (
+                m_obs_buf is not None and m_priv_buf is not None
+                and m_est_buf is not None and m_lat_buf is not None
+                and mir_obs_p is not None and mir_obs_s_cast is not None
+                and mir_priv_p is not None and mir_priv_s is not None
+                and mir_est_s is not None and mir_lat_p is not None and mir_lat_s is not None
+            )
+            with torch.no_grad():
+                torch.index_select(f_obs, -1, mir_obs_p, out=m_obs_buf)
+                m_obs_buf.mul_(mir_obs_s_cast)
+                torch.index_select(f_priv, -1, mir_priv_p, out=m_priv_buf)
+                m_priv_buf.mul_(mir_priv_s)
+                torch.mul(f_est, mir_est_s, out=m_est_buf)
+                torch.index_select(f_lat, -1, mir_lat_p, out=m_lat_buf)
+                m_lat_buf.mul_(mir_lat_s)
+                model.obs_norm.update(m_obs_buf[:, -1, :].float())
+                model.priv_norm.update(m_priv_buf)
+
         # Precompute reference policy stats (+ once-per-rollout packed contiguous BF16 WM feature cache)
-        # Keeping obs in FP16 + packing all 5 WM tensors into one contiguous buffer eliminates 5x scatter/gather!
-        cache_dtype = torch.bfloat16 if (cfg.amp_bf16 and device == 'cuda') else torch.float32
         if is_flexwm:
             assert isinstance(model, ProprioWorldModelActorCritic) and wm_cache_fn is not None and c_dims is not None
             c_pack: torch.Tensor | None = torch.empty((total_b, sum(c_dims)), device=device, dtype=cache_dtype)
@@ -672,23 +1135,38 @@ def train_autonomous(
             c_pack = None
 
         with torch.no_grad():
-            f_logp = torch.empty(base_b, device=device, dtype=torch.float32)
-            f_val = torch.empty(total_b, device=device, dtype=torch.float32)
-            f_loc = torch.empty((base_b, env.action_size), device=device, dtype=torch.float32)
-            f_std = torch.empty((base_b, env.action_size), device=device, dtype=torch.float32)
             for s0 in range(0, base_b, half_mb):
                 s1 = min(base_b, s0 + half_mb)
                 k = s1 - s0
+                if cg_ref_eval is not None and k == half_mb:
+                    assert (
+                        cg_sub is not None and cg_ref_lp is not None
+                        and cg_ref_loc is not None and cg_ref_std is not None and cg_ref_val is not None
+                    )
+                    cg_sub.copy_(arange_base[s0:s1])
+                    cg_ref_eval.replay()
+                    f_logp[s0:s1].copy_(cg_ref_lp)
+                    f_loc[s0:s1].copy_(cg_ref_loc)
+                    f_std[s0:s1].copy_(cg_ref_std)
+                    f_val[s0:s1].copy_(cg_ref_val[:k])
+                    if sym_aug:
+                        f_val_m[s0:s1].copy_(cg_ref_val[k:])
+                    continue
+
                 ob = f_obs[s0:s1]
                 pr = f_priv[s0:s1]
                 es = f_est[s0:s1]
                 la = f_lat[s0:s1]
-                if cfg.symmetry_aug:
-                    mo, mp, _, ml = mirror_autonomous_batch(
-                        ob, pr, es, la, include_q_err=cfg.task.include_q_err, include_path_obs=cfg.task.include_path_obs
-                    )
-                    model.obs_norm.update(mo[:, -1, :].float())
-                    model.priv_norm.update(mp)
+                if sym_aug:
+                    if precompute_mirror:
+                        assert m_obs_buf is not None and m_priv_buf is not None and m_lat_buf is not None
+                        mo, mp, ml = m_obs_buf[s0:s1], m_priv_buf[s0:s1], m_lat_buf[s0:s1]
+                    else:
+                        mo, mp, _, ml = mirror_autonomous_batch(
+                            ob, pr, es, la, include_q_err=inc_q_err, include_path_obs=inc_path_obs
+                        )
+                        model.obs_norm.update(mo[:, -1, :].float())
+                        model.priv_norm.update(mp)
                     ob_in = torch.cat((ob, mo), dim=0)
                     pr_in = torch.cat((pr, mp), dim=0)
                     la_in = torch.cat((la, ml), dim=0)
@@ -703,7 +1181,7 @@ def train_autonomous(
                             (wc_mb.ctx_enc, wc_mb.h, wc_mb.z, wc_mb.est_pred, wc_mb.f_wm), dim=-1
                         ).to(cache_dtype)
                         c_pack[s0:s1] = packed_mb[:k]
-                        if cfg.symmetry_aug:
+                        if sym_aug:
                             c_pack[base_b + s0 : base_b + s1] = packed_mb[k:]
                         lp_ref, _, v_ref, loc_ref, std_ref, _, _ = (
                             ref_eval_fn if use_c else model.evaluate_from_world_cache
@@ -716,76 +1194,81 @@ def train_autonomous(
                 f_loc[s0:s1] = loc_ref[:k].float()
                 f_std[s0:s1] = std_ref[:k].float()
                 f_val[s0:s1] = v_ref[:k].float()
-                if cfg.symmetry_aug:
-                    f_val[base_b + s0 : base_b + s1] = v_ref[k:].float()
+                if sym_aug:
+                    f_val_m[s0:s1] = v_ref[k:].float()
 
-        opt_stats = torch.zeros(8, device=device, dtype=torch.float64)
+        opt_stats.zero_()
         opt_steps = 0
         moe_usage_acc = (
-            torch.zeros(model.cfg.num_experts, device=device, dtype=torch.float64)
+            torch.zeros(model.cfg.num_experts, device=device, dtype=torch.float32)
             if isinstance(model, ProprioWorldModelActorCritic)
             else None
         )
-        moe_ent_acc = torch.zeros((), device=device, dtype=torch.float64)
-        moe_z2_acc = torch.zeros((), device=device, dtype=torch.float64)
-        ent_coef_t = torch.tensor(ent_coef, device=device, dtype=torch.float32)
-        est_w_t = torch.tensor(cfg.est_coef * (0.5 if env.stage >= 3 else 1.0), device=device, dtype=torch.float32)
-        grad_params = model.policy_parameters() if is_flexwm else list(model.parameters())
-        empty_pack = torch.empty((0, 0), device=device, dtype=cache_dtype)
-        empty_val = torch.empty((0,), device=device, dtype=torch.float32)
+        moe_ent_acc = torch.zeros((), device=device, dtype=torch.float32)
+        moe_z2_acc = torch.zeros((), device=device, dtype=torch.float32)
+        ent_coef_t.fill_(ent_coef)
+        est_w_t.fill_(cfg.est_coef * (0.5 if env.stage >= 3 else 1.0))
+        zero_grad_none = (cg_ppo is None)
         stop_early = False
         for ep in range(cfg.epochs):
             perm = torch.randperm(base_b, device=device)
-            ep_kl_t = torch.zeros((), device=device, dtype=torch.float64)
+            ep_kl_t.zero_()
             ep_kl_n = 0
             for _mb_idx, start in enumerate(range(0, base_b, half_mb)):
                 sub = perm[start:start + half_mb]
                 k_sub = sub.shape[0]
-                sub_m = (sub + base_b) if cfg.symmetry_aug else None
-                val_m = f_val[sub_m] if sub_m is not None else empty_val
-                if is_flexwm:
-                    assert c_pack is not None
-                    pack_o = c_pack[sub]
-                    pack_m = c_pack[sub_m] if sub_m is not None else empty_pack
+                if cg_ppo is not None and k_sub == half_mb:
+                    assert cg_sub is not None
+                    cg_sub.copy_(sub)
+                    cg_ppo.replay()
+                    opt_steps += 1
+                    ep_kl_n += 1
                 else:
-                    pack_o = empty_pack
-                    pack_m = empty_pack
-                fn_ppo = ppo_mb_fn if (k_sub == half_mb) else _ppo_mb_loss
-                with amp_ctx():
-                    loss, kl_det, mb_stats, moe_out = fn_ppo(
-                        f_obs[sub],
-                        f_priv[sub],
-                        f_est[sub],
-                        f_lat[sub],
-                        f_ret[sub],
-                        f_adv[sub],
-                        f_logp[sub],
-                        f_loc[sub],
-                        f_std[sub],
-                        f_val[sub],
-                        val_m,
-                        pack_o,
-                        pack_m,
-                        ent_coef_t,
-                        est_w_t,
-                    )
+                    val_m = f_val_m[sub] if sym_aug else empty_val
+                    if is_flexwm:
+                        assert c_pack is not None
+                        pack_o = c_pack[sub]
+                        pack_m = c_pack[sub + base_b] if sym_aug else empty_pack
+                    else:
+                        pack_o = empty_pack
+                        pack_m = empty_pack
+                    if precompute_mirror:
+                        assert m_obs_buf is not None and m_priv_buf is not None and m_est_buf is not None and m_lat_buf is not None
+                        mo_s, mp_s, me_s, ml_s = m_obs_buf[sub], m_priv_buf[sub], m_est_buf[sub], m_lat_buf[sub]
+                    else:
+                        mo_s = mp_s = me_s = ml_s = None
+                    fn_ppo = ppo_mb_fn if (k_sub == half_mb and not precompute_mirror) else _ppo_mb_loss
+                    with amp_ctx():
+                        if precompute_mirror:
+                            loss, kl_det, mb_stats, moe_out = _ppo_mb_loss(
+                                f_obs[sub], f_priv[sub], f_est[sub], f_lat[sub],
+                                f_ret[sub], f_adv[sub], f_logp[sub], f_loc[sub], f_std[sub],
+                                f_val[sub], val_m, pack_o, pack_m, ent_coef_t, est_w_t,
+                                mo_s=mo_s, mp_s=mp_s, me_s=me_s, ml_s=ml_s,
+                            )
+                        else:
+                            loss, kl_det, mb_stats, moe_out = fn_ppo(
+                                f_obs[sub], f_priv[sub], f_est[sub], f_lat[sub],
+                                f_ret[sub], f_adv[sub], f_logp[sub], f_loc[sub], f_std[sub],
+                                f_val[sub], val_m, pack_o, pack_m, ent_coef_t, est_w_t,
+                            )
 
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                nn.utils.clip_grad_norm_(grad_params, cfg.max_grad_norm)
-                optimizer.step()
-                model.logstd.data.clamp_(-2.6, logstd_ceil)
+                    optimizer.zero_grad(set_to_none=zero_grad_none)
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(grad_params, cfg.max_grad_norm)
+                    optimizer.step()
+                    model.logstd.data.clamp_(-2.6, logstd_ceil)
 
-                if moe_out is not None and moe_usage_acc is not None:
-                    p_bar_d, r_ent_d, moe_z2_d = moe_out
-                    moe_usage_acc.add_(p_bar_d.to(torch.float64))
-                    moe_ent_acc.add_(r_ent_d.to(torch.float64))
-                    moe_z2_acc.add_(moe_z2_d.to(torch.float64))
+                    if moe_out is not None and moe_usage_acc is not None:
+                        p_bar_d, r_ent_d, moe_z2_d = moe_out
+                        moe_usage_acc.add_(p_bar_d)
+                        moe_ent_acc.add_(r_ent_d)
+                        moe_z2_acc.add_(moe_z2_d)
 
-                opt_stats.add_(mb_stats.to(torch.float64))
-                opt_steps += 1
-                ep_kl_t.add_(kl_det.to(torch.float64))
-                ep_kl_n += 1
+                    opt_stats.add_(mb_stats)
+                    opt_steps += 1
+                    ep_kl_t.add_(kl_det)
+                    ep_kl_n += 1
                 # Check KL early-stop every 4 minibatches (or epoch end) to avoid per-minibatch GPU pipeline stalls
                 if cfg.target_kl > 0 and ep > 0 and (ep_kl_n % 4 == 0):
                     if float(ep_kl_t.item()) / ep_kl_n > 3.0 * cfg.target_kl:
@@ -803,7 +1286,7 @@ def train_autonomous(
             assert isinstance(model, ProprioWorldModelActorCritic)
             assert act_buf is not None and mu_buf is not None and risk_buf is not None and next_risk_buf is not None
             done_buf = term_buf | trunc_buf
-            wm_acc = torch.zeros(12, device=device, dtype=torch.float64)
+            wm_acc = torch.zeros(12, device=device, dtype=torch.float32)
             wm_steps = 0
             # Smooth EMA momentum & closed-loop rollout warmup over rollouts 1..20 (resume-safe!)
             warmup_ramp = min(1.0, max(0.0, (rollout - 1) / 20.0))
@@ -866,7 +1349,7 @@ def train_autonomous(
                         wm_m['cl_vx_mae_kend'] * vx_scale_mm,
                         wm_m['risk_spike_mae'],
                         wm_m['clearance_risk_mae'],
-                    )).to(torch.float64))
+                    )).float())
                     wm_steps += 1
             if wm_steps > 0:
                 wvals = (wm_acc / float(wm_steps)).cpu().tolist()
@@ -904,7 +1387,10 @@ def train_autonomous(
                 current_lr = min(lr_ceil, current_lr * 1.15)
             current_lr = min(current_lr, lr_ceil)
             for pg in optimizer.param_groups:
-                pg['lr'] = current_lr
+                if isinstance(pg['lr'], torch.Tensor):
+                    pg['lr'].fill_(current_lr)
+                else:
+                    pg['lr'] = current_lr
 
         mean_rew = float(rew_buf.mean().item())
         sps = (H * N) / max(t_sim + t_opt, 1e-6)
@@ -1067,9 +1553,11 @@ def build_train_config_from_cli(argv=None) -> tuple[AutonomousTrainConfig, argpa
     p.add_argument('--lr', type=float, default=5e-4)
     p.add_argument('--target-kl', type=float, default=0.015)
     p.add_argument('--seed', type=int, default=7)
-    p.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu', 'rom_cuda'), default='fused_cuda')
-    p.add_argument('--rom-tangent-interval', type=int, default=4, help='Elastic stiffness reuse interval for plate_solver=rom_cuda (1=exact every substep, 4=fast elastic cache + exact per-substep wheel contact)')
+    p.add_argument('--plate-solver', choices=('auto', 'fused_cuda', 'segment_lu', 'rom_cuda', 'rom_hyper', 'rom_torch', 'rom_rust'), default='auto',
+                   help='Physics backend (auto picks persistent SoA rom_hyper on CUDA when available)')
+    p.add_argument('--rom-tangent-interval', type=int, default=4, help='Elastic stiffness reuse interval for plate_solver=rom_cuda/rom_hyper/rom_torch/rom_rust (1=exact every substep, 4=fast elastic cache + exact per-substep wheel contact)')
     p.add_argument('--compile', action=argparse.BooleanOptionalAction, default=False, help='Enable torch.compile on CUDA policy/world-model hot paths')
+    p.add_argument('--cuda-graph', action=argparse.BooleanOptionalAction, default=True, help='Enable native torch.cuda.CUDAGraph for static-shape policy sampling, value bootstrap, and PPO updates')
     p.add_argument('--amp', action=argparse.BooleanOptionalAction, default=True)
     p.add_argument('--symmetry-aug', action=argparse.BooleanOptionalAction, default=True)
     args = p.parse_args(argv)
@@ -1127,6 +1615,7 @@ def build_train_config_from_cli(argv=None) -> tuple[AutonomousTrainConfig, argpa
     if args.work_weight is not None:
         reward.work_weight = float(args.work_weight)
     est_coef_eff = (2.0 if args.arch.lower() == 'flexwm' else 1.0) if args.est_coef is None else float(args.est_coef)
+    eff_solver = _default_plate_solver() if args.plate_solver == 'auto' else args.plate_solver
     cfg = AutonomousTrainConfig(
         hardware=hw, task=task, dr=dr, reward=reward,
         arch=args.arch, wm_horizon=args.wm_horizon, plan_horizon=args.plan_horizon,
@@ -1137,8 +1626,9 @@ def build_train_config_from_cli(argv=None) -> tuple[AutonomousTrainConfig, argpa
         stage2_rollout=args.stage2_rollout, stage3_rollout=args.stage3_rollout,
         eval_every=args.eval_every, save_every=args.save_every, est_coef=est_coef_eff,
         lr=args.lr, target_kl=args.target_kl, initial_std=args.initial_std, seed=args.seed,
-        plate_solver=args.plate_solver, rom_tangent_interval=args.rom_tangent_interval,
-        compile_model=bool(args.compile), amp_bf16=args.amp, symmetry_aug=args.symmetry_aug,
+        plate_solver=eff_solver, rom_tangent_interval=args.rom_tangent_interval,
+        compile_model=bool(args.compile), cuda_graph=bool(args.cuda_graph),
+        amp_bf16=args.amp, symmetry_aug=args.symmetry_aug,
     )
     return cfg, args
 

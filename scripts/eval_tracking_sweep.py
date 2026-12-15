@@ -84,6 +84,7 @@ def load_ckpt_and_model(ckpt_path: Path, device: str):
     hw = HardwareConfig(**{k: v for k, v in ckpt['hardware'].items() if k in hw_fields})
     t_fields = {f.name for f in dc_fields(AutonomousTaskConfig)}
     td = {k: v for k, v in ckpt['task'].items() if k in t_fields}
+    td['include_path_obs'] = bool(ckpt.get('include_path_obs', td.get('include_path_obs', int(ckpt['frame_size']) in (55, 69))))
 
     model = build_autonomous_model_from_ckpt(ckpt, device=device)
     return ckpt, hw, td, model
@@ -94,17 +95,22 @@ def make_env(hw: HardwareConfig, td: dict, n: int, episode_s: float, device: str
     td_eval['episode_seconds'] = float(episode_s) + 5.0
     td_eval['command_switch_s'] = 1e6
     task = AutonomousTaskConfig(**td_eval)
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu', 'rom_hyper')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=n,
         hardware=hw,
         task=task,
         dr=DomainRandConfig(enabled=False),
         device=device,
-        plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        plate_solver=eff_solver,
         noise=False,
         forced_regime=0,  # open_hard
     )
     return env
+
+
+def _pack_env_obs(env: AutonomousPhaseEnv) -> torch.Tensor:
+    return env._pack_obs(env.history.clone()) if hasattr(env, '_pack_obs') else env.history.clone()
 
 
 def set_env_commands(env: AutonomousPhaseEnv, cmd_tensor: torch.Tensor, *, reset_history: bool = False) -> None:
@@ -151,7 +157,7 @@ def run_steady_sweep(
         dtype=env.dtype,
     )
     set_env_commands(env, cmd_tensor, reset_history=True)
-    obs = env.history.clone()
+    obs = _pack_env_obs(env)
 
     dt = float(env.policy_dt)
     steps = int(round(seconds / dt))
@@ -382,7 +388,7 @@ def run_dynamic_profile(
         torch.tensor([[c0[0] * 1e-3, c0[1], c0[2]]], device=env.device, dtype=env.dtype),
         reset_history=True,
     )
-    obs = env.history.clone()
+    obs = _pack_env_obs(env)
 
     for s in range(steps):
         t_cur = s * dt
@@ -400,7 +406,7 @@ def run_dynamic_profile(
             torch.tensor([[vx_c * 1e-3, wz_c, st_c]], device=env.device, dtype=env.dtype),
             reset_history=False,
         )
-        obs = env.history.clone()
+        obs = _pack_env_obs(env)
         with torch.no_grad():
             act, est_p = policy.action_with_estimate(obs)
         obs, _, _, _, term, _, _, _, info = env.step(act)
@@ -584,7 +590,7 @@ def main():
     )
     parser.add_argument('--out-dir', type=Path, default=Path('runs/tracking_eval'))
     parser.add_argument('--device', default='cuda')
-    parser.add_argument('--plate-solver', default='fused_cuda')
+    parser.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu', 'rom_cuda', 'rom_hyper', 'rom_torch', 'rom_rust'), default='fused_cuda')
     parser.add_argument('--seconds', type=float, default=20.0)
     parser.add_argument('--steady-start-s', type=float, default=6.0)
     parser.add_argument('--step-seconds', type=float, default=30.0)

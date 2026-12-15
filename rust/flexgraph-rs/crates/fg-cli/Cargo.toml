@@ -1,0 +1,18 @@
+[package]
+name = "fg-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Standalone zero-Python FlexGraph Rust CLI for CPU/Rayon multi-body physics, NVRTC GPU probe, and .swb deployment benchmarks"
+
+[[bin]]
+name = "fg-cli"
+path = "src/main.rs"
+
+[dependencies]
+fg-solver = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serpworm-deploy-rs = { path = "../../../serpworm-deploy-rs" }

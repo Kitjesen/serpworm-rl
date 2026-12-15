@@ -349,10 +349,15 @@ pub enum ContactAttachment {
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum ContactMode {
-    /// Passive one-way ratchet wheel with spin inertia, rolling resistance, pawl backlash & pivoting patch.
+    /// Passive one-way ratchet / drawn-cup needle-roller clutch wheel with spin inertia,
+    /// tire rolling hysteresis, load-independent clutch drag `T_0`, pawl/clutch backlash & pivoting patch.
     RatchetWheel {
         wheel_mass: f64,
         rolling_resistance: f64,
+        /// Constant load-independent one-way needle-roller clutch spring/grease drag torque `T_0` (N*m).
+        /// Defaults to `0.0` (legacy 3D-printed pawl parity); Option-1 INA HF/EWC metal clutch uses `0.0018`.
+        #[serde(default)]
+        clutch_drag_nm: f64,
         backlash_rad: f64,
         pivot_mu: f64,
         mu_fwd: f64,
@@ -397,6 +402,79 @@ pub struct ContactSiteSpec {
     /// Optional MuJoCo-compatible soft-constraint impedance & stiffness parameters.
     #[serde(default)]
     pub solref_imp: Option<SolRefImp>,
+}
+
+fn default_bow_contact_radius() -> f64 {
+    0.002
+}
+
+/// Polynomial residual nonlinear potential basis for reduced-order continuum connectors.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NlBasisKind {
+    /// 31-term $\mathbb{Z}_2$ reflection-symmetric cubic/quartic potential for pre-curved steel strips.
+    #[default]
+    Z2Bow31,
+    /// Axisymmetric cubic/quartic potential for circular rods, catheters, and cables.
+    AxisymmetricCubic,
+    /// Planar bending cubic/quartic potential for symmetric flat leaf springs and blades.
+    PlanarLeafBending,
+    /// Purely linear static Schur condensation ($K_0$ only, zero nonlinear residual potential).
+    IsotropicLinear,
+}
+
+/// Declarative ROM bundle grouping and calibration hints for a homologous group of flexible beams.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RomBundleSpec {
+    pub name: String,
+    /// Indices into `RigidFlexGraph::beams` belonging to this bundle (empty = infer homologous beams).
+    #[serde(default)]
+    pub beam_ids: Vec<usize>,
+    /// Polynomial nonlinear potential basis used to augment condensed linear stiffness `K_0`.
+    #[serde(default)]
+    pub nl_basis: NlBasisKind,
+    /// Enable analytic multi-point strip/backbone bow SDF contact without interior nodes.
+    #[serde(default)]
+    pub enable_bow_contact: bool,
+    /// Nominal collision envelope radius (m) for analytic bow contact points.
+    #[serde(default = "default_bow_contact_radius")]
+    pub bow_contact_radius_m: f64,
+    /// Optional number of quasi-static FEM equilibria for nonlinear ROM fitting (`0` = default).
+    #[serde(default)]
+    pub calibration_samples: usize,
+}
+
+impl Default for RomBundleSpec {
+    fn default() -> Self {
+        Self {
+            name: "default_bundle".to_string(),
+            beam_ids: Vec::new(),
+            nl_basis: NlBasisKind::Z2Bow31,
+            enable_bow_contact: false,
+            bow_contact_radius_m: default_bow_contact_radius(),
+            calibration_samples: 0,
+        }
+    }
+}
+
+/// Optional graph-level ROM grouping and basis configuration for reduced-order simulation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GraphRomSpec {
+    #[serde(default)]
+    pub default_basis: NlBasisKind,
+    #[serde(default)]
+    pub bundles: Vec<RomBundleSpec>,
+    #[serde(default)]
+    pub fit_samples: usize,
+}
+
+/// Backward-compatible JSON/YAML envelope pairing [`RigidFlexGraph`] with optional top-level `rom_hints`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RigidFlexGraphWithRomHints {
+    #[serde(flatten)]
+    pub graph: RigidFlexGraph,
+    #[serde(default)]
+    pub rom_hints: Option<GraphRomSpec>,
 }
 
 /// Solver hints embedded in a robot description.
@@ -646,14 +724,18 @@ impl RigidFlexGraph {
                 }
             }
             let max_id = match dp.kind {
-                DiffParamKind::BeamYoungsModulus | DiffParamKind::BeamDampingBeta => {
-                    self.beams.len()
-                }
+                DiffParamKind::BeamYoungsModulus
+                | DiffParamKind::BeamDampingBeta
+                | DiffParamKind::RayleighBeta => self.beams.len(),
                 DiffParamKind::ContactMuFwd
                 | DiffParamKind::ContactMuRev
-                | DiffParamKind::ContactStiffness => self.contact_sites.len(),
+                | DiffParamKind::ContactStiffness
+                | DiffParamKind::ClutchDragNm
+                | DiffParamKind::RollingResistance
+                | DiffParamKind::WallStiffness => self.contact_sites.len(),
+                DiffParamKind::JointKp | DiffParamKind::JointKd => self.joints.len(),
                 DiffParamKind::TendonStiffness => self.tendons.len(),
-                DiffParamKind::BodyMass => nb,
+                DiffParamKind::BodyMass | DiffParamKind::RayleighAlpha => nb,
             };
             for &tid in &dp.target_ids {
                 if tid >= max_id {
@@ -783,5 +865,113 @@ impl RigidFlexGraph {
     /// Deserialize from YAML string.
     pub fn from_yaml_str(s: &str) -> Result<Self, IrError> {
         Ok(serde_yaml::from_str(s)?)
+    }
+
+    /// Deserialize a [`RigidFlexGraph`] along with optional top-level `rom_hints` from JSON.
+    pub fn from_json_with_rom_hints(s: &str) -> Result<(Self, Option<GraphRomSpec>), IrError> {
+        let env: RigidFlexGraphWithRomHints = serde_json::from_str(s)?;
+        if let Some(ref hints) = env.rom_hints {
+            env.graph.validate_rom_hints(hints)?;
+        }
+        Ok((env.graph, env.rom_hints))
+    }
+
+    /// Serialize a [`RigidFlexGraph`] and optional [`GraphRomSpec`] as a single flattened JSON document.
+    pub fn to_json_with_rom_hints(&self, rom_hints: Option<&GraphRomSpec>) -> Result<String, IrError> {
+        let env = RigidFlexGraphWithRomHints {
+            graph: self.clone(),
+            rom_hints: rom_hints.cloned(),
+        };
+        Ok(serde_json::to_string_pretty(&env)?)
+    }
+
+    /// Validate optional [`GraphRomSpec`] bundle references against `self.beams`.
+    pub fn validate_rom_hints(&self, hints: &GraphRomSpec) -> Result<(), IrError> {
+        let nb = self.beams.len();
+        for b in &hints.bundles {
+            if !b.bow_contact_radius_m.is_finite() || b.bow_contact_radius_m < 0.0 {
+                return Err(IrError::InvalidCollider(format!(
+                    "rom bundle {}: bow_contact_radius_m {} must be finite and >= 0",
+                    b.name, b.bow_contact_radius_m
+                )));
+            }
+            for &bid in &b.beam_ids {
+                if bid >= nb {
+                    return Err(IrError::InvalidBeamContactSite {
+                        site_id: 0,
+                        beam_id: bid,
+                        node_idx: 0,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Infer default homogeneous [`RomBundleSpec`] groupings and polynomial bases directly from graph topology.
+    pub fn infer_rom_spec(&self) -> GraphRomSpec {
+        let mut bundles: Vec<RomBundleSpec> = Vec::new();
+        let mut keys: Vec<(u8, usize, i64, i64, i64, i64, bool)> = Vec::new();
+
+        for (bi, b) in self.beams.iter().enumerate() {
+            let props = b.section.properties();
+            let form_tag = match b.formulation {
+                BeamFormulation::CorotationalEulerBernoulli => 0,
+                BeamFormulation::CorotationalTimoshenko => 1,
+                BeamFormulation::DiscreteElasticRod => 2,
+            };
+            let arc_len: f64 = b.resolved_lengths().iter().sum();
+            let p0 = self.bodies[b.body_a].rest_pose.transform_point(b.clamp_a.pos);
+            let p1 = match (b.body_b, b.clamp_b) {
+                (Some(bb), Some(cb)) => self.bodies[bb].rest_pose.transform_point(cb.pos),
+                _ => b.centerline_rest_poses.last().map_or(p0, |p| p.pos),
+            };
+            let chord = p1 - p0;
+            let chord_len = chord.norm();
+            let ex = chord / chord_len.max(1e-12);
+            let mid = b.centerline_rest_poses[b.n_elements / 2].pos - 0.5 * (p0 + p1);
+            let bow = (mid - ex * mid.dot(ex)).norm();
+
+            let key = (
+                form_tag,
+                b.n_elements,
+                (arc_len * 1e6).round() as i64,
+                (props.area * 1e10).round() as i64,
+                (b.material.youngs_modulus / 1e4).round() as i64,
+                (bow * 1e5).round() as i64,
+                b.body_b.is_none(),
+            );
+            if let Some(pos) = keys.iter().position(|k| *k == key) {
+                bundles[pos].beam_ids.push(bi);
+            } else {
+                let nl_basis = if bow > 1e-4 && matches!(b.section, BeamSection::Rectangular { .. }) {
+                    NlBasisKind::Z2Bow31
+                } else if matches!(b.formulation, BeamFormulation::DiscreteElasticRod)
+                    || matches!(b.section, BeamSection::Circular { .. })
+                {
+                    NlBasisKind::AxisymmetricCubic
+                } else if matches!(b.section, BeamSection::Rectangular { .. }) {
+                    NlBasisKind::PlanarLeafBending
+                } else {
+                    NlBasisKind::IsotropicLinear
+                };
+                keys.push(key);
+                bundles.push(RomBundleSpec {
+                    name: format!("bundle_{}", bundles.len()),
+                    beam_ids: vec![bi],
+                    nl_basis,
+                    enable_bow_contact: bow > 1e-4 || b.interior_node_contact_radius.is_some(),
+                    bow_contact_radius_m: b.interior_node_contact_radius.unwrap_or(0.002),
+                    calibration_samples: 0,
+                });
+            }
+        }
+        GraphRomSpec {
+            default_basis: bundles
+                .first()
+                .map_or(NlBasisKind::IsotropicLinear, |b| b.nl_basis),
+            bundles,
+            fit_samples: 0,
+        }
     }
 }

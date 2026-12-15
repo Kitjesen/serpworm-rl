@@ -1,0 +1,986 @@
+{
+  "v9_base_4branch": {
+    "morph": {
+      "alpha_t": 1.0,
+      "alpha_b": 1.0,
+      "alpha_L": 1.0,
+      "alpha_W": 1.0
+    },
+    "physical_dims_mm": {
+      "hardware_preset": "v9_needle_clutch_soft_soil",
+      "strip_width_mm": 16.0,
+      "strip_thickness_mm": 0.22,
+      "bow_height_mm": 30.0,
+      "strip_chord_mm": 101.0,
+      "strip_arc_length_mm": 121.22,
+      "intra_plate_spacing_mm": 117.5,
+      "module_pitch_mm": 175.5,
+      "wheel_track_mm": 123.52,
+      "total_mass_kg": 2.73848,
+      "total_weight_n": 26.8645,
+      "peak_stress_36mm_mpa": 1488.9,
+      "yield_strength_mpa": 1150.0,
+      "spec_hash": "5269ff3718cc9b0c"
+    },
+    "t_fork_s": 2.5,
+    "t_end_s": 6.0,
+    "dx_m": 0.0115,
+    "branches": {
+      "A_closed_loop": {
+        "post_fork_dist_mm": 17.28,
+        "total_dist_mm": 52.8,
+        "speed_pre_0_to_fork_mm_s": 10.9,
+        "speed_mid_fork_to_5s_mm_s": 5.26,
+        "speed_late_5s_to_end_mm_s": 3.41,
+        "com_z_at_fork_mm": 125.2,
+        "com_z_end_mm": 123.75,
+        "com_z_drop_after_fork_mm": 1.44,
+        "mean_fz_post_n": 26.906,
+        "robot_weight_n": 26.865,
+        "min_belly_clearance_mm": 39.87,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 702379743,
+          "n_shear_return": 117336409,
+          "n_g2p_repelled": 1,
+          "n_g2p_impulse_applied": 937886,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 713.0,
+          "raw_force_l2": 16430.093618392944,
+          "applied_force_l2": 16430.093618392944,
+          "raw_impulse_l2": 32.86018875800073,
+          "applied_impulse_l2": 32.86018979176879
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 12.77,
+            "com_z_mm": 126.41
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 24.06,
+            "com_z_mm": 126.11
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 30.08,
+            "com_z_mm": 125.49
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 30.67,
+            "com_z_mm": 125.33
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 35.52,
+            "com_z_mm": 125.2
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 41.19,
+            "com_z_mm": 125.18
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 44.93,
+            "com_z_mm": 124.6
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 43.92,
+            "com_z_mm": 123.97
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 47.91,
+            "com_z_mm": 124.13
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 48.52,
+            "com_z_mm": 124.23
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 52.07,
+            "com_z_mm": 123.86
+          }
+        ],
+        "finite": true
+      },
+      "B_clamp_rel_z": {
+        "post_fork_dist_mm": 17.61,
+        "total_dist_mm": 53.13,
+        "speed_pre_0_to_fork_mm_s": 10.9,
+        "speed_mid_fork_to_5s_mm_s": 5.21,
+        "speed_late_5s_to_end_mm_s": 3.26,
+        "com_z_at_fork_mm": 125.2,
+        "com_z_end_mm": 123.81,
+        "com_z_drop_after_fork_mm": 1.38,
+        "mean_fz_post_n": 26.909,
+        "robot_weight_n": 26.865,
+        "min_belly_clearance_mm": 40.14,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 702485176,
+          "n_shear_return": 117710834,
+          "n_g2p_repelled": 0,
+          "n_g2p_impulse_applied": 931093,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 721.0,
+          "raw_force_l2": 16428.579524993896,
+          "applied_force_l2": 16428.579524993896,
+          "raw_impulse_l2": 32.85716054402292,
+          "applied_impulse_l2": 32.857161624357104
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 12.77,
+            "com_z_mm": 126.41
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 24.06,
+            "com_z_mm": 126.11
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 30.08,
+            "com_z_mm": 125.49
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 30.67,
+            "com_z_mm": 125.33
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 35.52,
+            "com_z_mm": 125.2
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 41.24,
+            "com_z_mm": 125.11
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 45.78,
+            "com_z_mm": 124.65
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 44.79,
+            "com_z_mm": 124.05
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 48.36,
+            "com_z_mm": 124.19
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 47.97,
+            "com_z_mm": 124.17
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 52.02,
+            "com_z_mm": 123.97
+          }
+        ],
+        "finite": true
+      },
+      "C_frozen_residual_cpg": {
+        "post_fork_dist_mm": 17.25,
+        "total_dist_mm": 52.77,
+        "speed_pre_0_to_fork_mm_s": 10.9,
+        "speed_mid_fork_to_5s_mm_s": 5.29,
+        "speed_late_5s_to_end_mm_s": 3.1,
+        "com_z_at_fork_mm": 125.2,
+        "com_z_end_mm": 123.74,
+        "com_z_drop_after_fork_mm": 1.46,
+        "mean_fz_post_n": 26.907,
+        "robot_weight_n": 26.865,
+        "min_belly_clearance_mm": 39.83,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 702362536,
+          "n_shear_return": 117519339,
+          "n_g2p_repelled": 1,
+          "n_g2p_impulse_applied": 938878,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 716.0,
+          "raw_force_l2": 16432.91028690338,
+          "applied_force_l2": 16432.91028690338,
+          "raw_impulse_l2": 32.86582208238542,
+          "applied_impulse_l2": 32.8658231087029
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 12.77,
+            "com_z_mm": 126.41
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 24.06,
+            "com_z_mm": 126.11
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 30.08,
+            "com_z_mm": 125.49
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 30.67,
+            "com_z_mm": 125.33
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 35.52,
+            "com_z_mm": 125.2
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 41.24,
+            "com_z_mm": 125.19
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 45.03,
+            "com_z_mm": 124.6
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 44.03,
+            "com_z_mm": 123.96
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 47.87,
+            "com_z_mm": 124.15
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 48.86,
+            "com_z_mm": 124.25
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 52.13,
+            "com_z_mm": 123.86
+          }
+        ],
+        "finite": true
+      },
+      "D_grid_z_half_dx_shift": {
+        "post_fork_dist_mm": 15.76,
+        "total_dist_mm": 51.28,
+        "speed_pre_0_to_fork_mm_s": 10.9,
+        "speed_mid_fork_to_5s_mm_s": 4.64,
+        "speed_late_5s_to_end_mm_s": 2.47,
+        "com_z_at_fork_mm": 125.2,
+        "com_z_end_mm": 123.35,
+        "com_z_drop_after_fork_mm": 1.85,
+        "mean_fz_post_n": 26.872,
+        "robot_weight_n": 26.865,
+        "min_belly_clearance_mm": 39.27,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 701509386,
+          "n_shear_return": 144611250,
+          "n_g2p_repelled": 0,
+          "n_g2p_impulse_applied": 966570,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 723.0,
+          "raw_force_l2": 16508.339794158936,
+          "applied_force_l2": 16508.339794158936,
+          "raw_impulse_l2": 33.01668112073094,
+          "applied_impulse_l2": 33.01668220292777
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 12.77,
+            "com_z_mm": 126.41
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 24.06,
+            "com_z_mm": 126.11
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 30.08,
+            "com_z_mm": 125.49
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 30.67,
+            "com_z_mm": 125.33
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 35.52,
+            "com_z_mm": 125.2
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 42.59,
+            "com_z_mm": 124.94
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 47.72,
+            "com_z_mm": 124.28
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 43.98,
+            "com_z_mm": 123.6
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 48.68,
+            "com_z_mm": 123.88
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 49.17,
+            "com_z_mm": 123.76
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 51.17,
+            "com_z_mm": 123.37
+          }
+        ],
+        "finite": true
+      }
+    }
+  },
+  "sand_opt_4branch": {
+    "morph": {
+      "alpha_t": 0.7552387714385986,
+      "alpha_b": 1.204887866973877,
+      "alpha_L": 1.016632318496704,
+      "alpha_W": 0.7606289982795715
+    },
+    "physical_dims_mm": {
+      "hardware_preset": "v9_needle_clutch_soft_soil",
+      "strip_width_mm": 16.0,
+      "strip_thickness_mm": 0.1662,
+      "bow_height_mm": 36.15,
+      "strip_chord_mm": 102.68,
+      "strip_arc_length_mm": 130.25,
+      "intra_plate_spacing_mm": 119.18,
+      "module_pitch_mm": 177.18,
+      "wheel_track_mm": 93.95,
+      "total_mass_kg": 2.71323,
+      "total_weight_n": 26.6168,
+      "peak_stress_36mm_mpa": 1125.2,
+      "yield_strength_mpa": 1150.0,
+      "spec_hash": "d7df3c62d2559a30"
+    },
+    "t_fork_s": 2.5,
+    "t_end_s": 6.0,
+    "dx_m": 0.0115,
+    "branches": {
+      "A_closed_loop": {
+        "post_fork_dist_mm": 170.51,
+        "total_dist_mm": 228.56,
+        "speed_pre_0_to_fork_mm_s": 21.97,
+        "speed_mid_fork_to_5s_mm_s": 48.8,
+        "speed_late_5s_to_end_mm_s": 53.99,
+        "com_z_at_fork_mm": 126.77,
+        "com_z_end_mm": 126.16,
+        "com_z_drop_after_fork_mm": 0.61,
+        "mean_fz_post_n": 26.61,
+        "robot_weight_n": 26.617,
+        "min_belly_clearance_mm": 42.12,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 698609737,
+          "n_shear_return": 114028895,
+          "n_g2p_repelled": 2,
+          "n_g2p_impulse_applied": 858868,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 293.0,
+          "raw_force_l2": 15880.890946388245,
+          "applied_force_l2": 15880.890946388245,
+          "raw_impulse_l2": 31.761783462017775,
+          "applied_impulse_l2": 31.761784628033638
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 13.23,
+            "com_z_mm": 126.53
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 35.67,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 48.95,
+            "com_z_mm": 126.34
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 53.9,
+            "com_z_mm": 126.7
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 58.05,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 72.66,
+            "com_z_mm": 127.02
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 89.02,
+            "com_z_mm": 126.6
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 116.21,
+            "com_z_mm": 126.87
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 144.06,
+            "com_z_mm": 126.37
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 174.64,
+            "com_z_mm": 126.54
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 200.4,
+            "com_z_mm": 126.47
+          }
+        ],
+        "finite": true
+      },
+      "B_clamp_rel_z": {
+        "post_fork_dist_mm": 171.02,
+        "total_dist_mm": 229.07,
+        "speed_pre_0_to_fork_mm_s": 21.97,
+        "speed_mid_fork_to_5s_mm_s": 48.97,
+        "speed_late_5s_to_end_mm_s": 55.12,
+        "com_z_at_fork_mm": 126.77,
+        "com_z_end_mm": 126.11,
+        "com_z_drop_after_fork_mm": 0.65,
+        "mean_fz_post_n": 26.624,
+        "robot_weight_n": 26.617,
+        "min_belly_clearance_mm": 42.53,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 698440846,
+          "n_shear_return": 113028044,
+          "n_g2p_repelled": 1,
+          "n_g2p_impulse_applied": 860070,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 295.0,
+          "raw_force_l2": 15887.969999313354,
+          "applied_force_l2": 15887.969999313354,
+          "raw_impulse_l2": 31.775941455736756,
+          "applied_impulse_l2": 31.7759426292032
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 13.23,
+            "com_z_mm": 126.53
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 35.67,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 48.95,
+            "com_z_mm": 126.34
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 53.9,
+            "com_z_mm": 126.7
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 58.05,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 72.66,
+            "com_z_mm": 127.05
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 89.21,
+            "com_z_mm": 126.61
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 115.76,
+            "com_z_mm": 126.89
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 144.91,
+            "com_z_mm": 126.39
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 175.5,
+            "com_z_mm": 126.42
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 201.64,
+            "com_z_mm": 126.51
+          }
+        ],
+        "finite": true
+      },
+      "C_frozen_residual_cpg": {
+        "post_fork_dist_mm": 170.81,
+        "total_dist_mm": 228.86,
+        "speed_pre_0_to_fork_mm_s": 21.97,
+        "speed_mid_fork_to_5s_mm_s": 48.5,
+        "speed_late_5s_to_end_mm_s": 55.73,
+        "com_z_at_fork_mm": 126.77,
+        "com_z_end_mm": 126.19,
+        "com_z_drop_after_fork_mm": 0.57,
+        "mean_fz_post_n": 26.61,
+        "robot_weight_n": 26.617,
+        "min_belly_clearance_mm": 42.19,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 698777732,
+          "n_shear_return": 113620747,
+          "n_g2p_repelled": 2,
+          "n_g2p_impulse_applied": 857279,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 294.0,
+          "raw_force_l2": 15877.612267494202,
+          "applied_force_l2": 15877.612267494202,
+          "raw_impulse_l2": 31.755226105451584,
+          "applied_impulse_l2": 31.75522719323635
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 13.23,
+            "com_z_mm": 126.53
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 35.67,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 48.95,
+            "com_z_mm": 126.34
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 53.9,
+            "com_z_mm": 126.7
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 58.05,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 72.74,
+            "com_z_mm": 127.02
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 89.05,
+            "com_z_mm": 126.58
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 116.4,
+            "com_z_mm": 126.89
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 143.77,
+            "com_z_mm": 126.39
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 174.1,
+            "com_z_mm": 126.52
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 200.92,
+            "com_z_mm": 126.46
+          }
+        ],
+        "finite": true
+      },
+      "D_grid_z_half_dx_shift": {
+        "post_fork_dist_mm": 155.3,
+        "total_dist_mm": 213.35,
+        "speed_pre_0_to_fork_mm_s": 21.97,
+        "speed_mid_fork_to_5s_mm_s": 40.45,
+        "speed_late_5s_to_end_mm_s": 57.01,
+        "com_z_at_fork_mm": 126.77,
+        "com_z_end_mm": 126.46,
+        "com_z_drop_after_fork_mm": 0.31,
+        "mean_fz_post_n": 26.606,
+        "robot_weight_n": 26.617,
+        "min_belly_clearance_mm": 42.42,
+        "n_strip_sand_penetrations": 0,
+        "mpm_diagnostics": {
+          "n_svd_clamped": 0,
+          "n_vc_clamped": 0,
+          "n_apex_return": 700452300,
+          "n_shear_return": 135843800,
+          "n_g2p_repelled": 2,
+          "n_g2p_impulse_applied": 887709,
+          "n_strip_contacts": 0
+        },
+        "clamp_stats": {
+          "n_force_clamped": 0.0,
+          "n_torque_clamped": 0.0,
+          "n_dv_clamped": 0.0,
+          "n_dw_clamped": 302.0,
+          "raw_force_l2": 15818.542858600616,
+          "applied_force_l2": 15818.542858600616,
+          "raw_impulse_l2": 31.63708718586713,
+          "applied_impulse_l2": 31.637088472023606
+        },
+        "trajectory_0p5s": [
+          {
+            "t_s": 0.0,
+            "dist_mm": 0.0,
+            "com_z_mm": 132.8
+          },
+          {
+            "t_s": 0.5,
+            "dist_mm": 13.23,
+            "com_z_mm": 126.53
+          },
+          {
+            "t_s": 1.0,
+            "dist_mm": 35.67,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 1.5,
+            "dist_mm": 48.95,
+            "com_z_mm": 126.34
+          },
+          {
+            "t_s": 2.0,
+            "dist_mm": 53.9,
+            "com_z_mm": 126.7
+          },
+          {
+            "t_s": 2.5,
+            "dist_mm": 58.05,
+            "com_z_mm": 126.77
+          },
+          {
+            "t_s": 3.0,
+            "dist_mm": 73.06,
+            "com_z_mm": 126.86
+          },
+          {
+            "t_s": 3.5,
+            "dist_mm": 84.18,
+            "com_z_mm": 126.43
+          },
+          {
+            "t_s": 4.0,
+            "dist_mm": 101.45,
+            "com_z_mm": 126.43
+          },
+          {
+            "t_s": 4.5,
+            "dist_mm": 131.06,
+            "com_z_mm": 126.3
+          },
+          {
+            "t_s": 5.0,
+            "dist_mm": 159.4,
+            "com_z_mm": 126.36
+          },
+          {
+            "t_s": 5.5,
+            "dist_mm": 184.37,
+            "com_z_mm": 126.29
+          }
+        ],
+        "finite": true
+      }
+    }
+  },
+  "grid_phase_sensitivity": {
+    "duration_s": 3.5,
+    "dx_m": 0.0115,
+    "used_closed_loop_policies": true,
+    "shifts": [
+      {
+        "shift_xy_dx": [
+          0.0,
+          0.0
+        ],
+        "v9_base": {
+          "dist_mm": 44.93,
+          "speed_mm_s": 13.29,
+          "fz_err_pct": 0.267,
+          "min_belly_clr_mm": 43.06,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 640657964,
+            "n_shear_return": 126703514,
+            "n_g2p_repelled": 9,
+            "n_g2p_impulse_applied": 889658,
+            "n_strip_contacts": 0
+          }
+        },
+        "sand_opt": {
+          "dist_mm": 89.01,
+          "speed_mm_s": 26.33,
+          "fz_err_pct": 0.29,
+          "min_belly_clr_mm": 40.51,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 637147397,
+            "n_shear_return": 121715958,
+            "n_g2p_repelled": 3,
+            "n_g2p_impulse_applied": 842229,
+            "n_strip_contacts": 0
+          }
+        },
+        "opt_leads": true
+      },
+      {
+        "shift_xy_dx": [
+          0.5,
+          0.0
+        ],
+        "v9_base": {
+          "dist_mm": 53.67,
+          "speed_mm_s": 15.88,
+          "fz_err_pct": 0.25,
+          "min_belly_clr_mm": 43.73,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 641888992,
+            "n_shear_return": 126242479,
+            "n_g2p_repelled": 6,
+            "n_g2p_impulse_applied": 875031,
+            "n_strip_contacts": 0
+          }
+        },
+        "sand_opt": {
+          "dist_mm": 140.49,
+          "speed_mm_s": 41.57,
+          "fz_err_pct": 0.274,
+          "min_belly_clr_mm": 43.86,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 637570693,
+            "n_shear_return": 122701263,
+            "n_g2p_repelled": 4,
+            "n_g2p_impulse_applied": 852268,
+            "n_strip_contacts": 0
+          }
+        },
+        "opt_leads": true
+      },
+      {
+        "shift_xy_dx": [
+          0.0,
+          0.5
+        ],
+        "v9_base": {
+          "dist_mm": 60.67,
+          "speed_mm_s": 17.95,
+          "fz_err_pct": 0.308,
+          "min_belly_clr_mm": 42.89,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 640849443,
+            "n_shear_return": 124629185,
+            "n_g2p_repelled": 3,
+            "n_g2p_impulse_applied": 885510,
+            "n_strip_contacts": 0
+          }
+        },
+        "sand_opt": {
+          "dist_mm": 139.4,
+          "speed_mm_s": 41.24,
+          "fz_err_pct": 0.29,
+          "min_belly_clr_mm": 43.72,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 635576869,
+            "n_shear_return": 120770353,
+            "n_g2p_repelled": 4,
+            "n_g2p_impulse_applied": 842555,
+            "n_strip_contacts": 0
+          }
+        },
+        "opt_leads": true
+      },
+      {
+        "shift_xy_dx": [
+          0.5,
+          0.5
+        ],
+        "v9_base": {
+          "dist_mm": 55.47,
+          "speed_mm_s": 16.41,
+          "fz_err_pct": 0.301,
+          "min_belly_clr_mm": 43.22,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 639109655,
+            "n_shear_return": 125947740,
+            "n_g2p_repelled": 4,
+            "n_g2p_impulse_applied": 898333,
+            "n_strip_contacts": 0
+          }
+        },
+        "sand_opt": {
+          "dist_mm": 172.98,
+          "speed_mm_s": 51.18,
+          "fz_err_pct": 0.318,
+          "min_belly_clr_mm": 40.11,
+          "mpm_diagnostics": {
+            "n_svd_clamped": 0,
+            "n_vc_clamped": 0,
+            "n_apex_return": 634740544,
+            "n_shear_return": 122430682,
+            "n_g2p_repelled": 3,
+            "n_g2p_impulse_applied": 863450,
+            "n_strip_contacts": 0
+          }
+        },
+        "opt_leads": true
+      }
+    ],
+    "opt_win_count": 4,
+    "total_shifts": 4
+  },
+  "wall_time_s": 1883.27
+}

@@ -34,9 +34,10 @@ pub mod spd;
 pub mod tight_inclusion;
 
 pub use arpc::{
-    arpc_normal_and_rut, arpc_tangential_contact, eval_arpc_site, eval_arpc_site_with_mass,
-    eval_sdf_surface_contact, implicit_wheel_contact, legacy_wheel_contact, ArpcNormalEval,
-    ArpcSiteEval, ArpcSiteState, ArpcTangentialEval, SdfSurfaceContactEval, WheelContactEval,
+    arpc_normal_and_rut, arpc_tangential_contact, arpc_tangential_contact_with_clutch,
+    eval_arpc_site, eval_arpc_site_with_mass, eval_sdf_surface_contact, implicit_wheel_contact,
+    legacy_wheel_contact, ArpcNormalEval, ArpcSiteEval, ArpcSiteState, ArpcTangentialEval,
+    SdfSurfaceContactEval, WheelContactEval,
 };
 pub use broadphase::SpatialHashGrid;
 pub use ccd::{
@@ -504,6 +505,7 @@ mod tests {
             mode: ContactMode::RatchetWheel {
                 wheel_mass: 0.0179,
                 rolling_resistance: 0.22,
+                clutch_drag_nm: 0.0,
                 backlash_rad: 0.05,
                 pivot_mu: 0.80,
                 mu_fwd: 0.70,
@@ -532,6 +534,73 @@ mod tests {
             eigs.iter().all(|&l| l >= -1e-12),
             "ARPC 6x6 tangent must be PSD/SPD: {:?}",
             eigs
+        );
+
+        // Option-1 metal drawn-cup needle-roller clutch (INA HF/EWC, T_0 = 1.8 mN*m):
+        // (a) Light-load breakaway threshold stalls wheel when rim drive torque < T_0;
+        // (b) Airborne wheel spin brakes rapidly to zero under constant clutch drag T_0!
+        let mut needle_site = site.clone();
+        needle_site.mode = ContactMode::RatchetWheel {
+            wheel_mass: 0.0179,
+            rolling_resistance: 0.030,
+            clutch_drag_nm: 0.0018,
+            backlash_rad: 1.5_f64.to_radians(),
+            pivot_mu: 0.65,
+            mu_fwd: 0.68,
+            mu_lat_ratio: 1.0,
+            static_mu_ratio: 1.15,
+            axle_axis_local: Vec3::EY,
+        };
+        let low_drive = arpc_tangential_contact_with_clutch(
+            [0.005, 0.0], // tiny forward speed -> rim torque < 0.0018 N*m
+            0.0,
+            [0.0, 0.0],
+            0.0,
+            0.10, // light normal force: rolling*N*r = 0.000054 << T_0 = 0.0018
+            0.0,
+            0.0,
+            0.0005,
+            0.018,
+            0.68,
+            0.68,
+            0.030,
+            1.5_f64.to_radians(),
+            0.0045,
+            0.65,
+            0.0,
+            1.15,
+            0.0179,
+            0.0018,
+        );
+        assert!(
+            low_drive.omega.abs() < 1e-12,
+            "needle clutch T_0=1.8 mN*m must stall lightly-loaded wheel, got omega={}",
+            low_drive.omega
+        );
+        // Airborne wheel braking from 10 rad/s -> stops in <= 20 ms!
+        let mut air_st = ArpcSiteState {
+            spin: 10.0,
+            ..Default::default()
+        };
+        let air_pose = Se3::new(Vec3::new(0.0, 0.0, 0.20), Quat::IDENTITY);
+        for _ in 0..40 {
+            let ev_air = eval_arpc_site(
+                &needle_site,
+                air_pose,
+                Vec6::ZERO,
+                &ground,
+                &mats,
+                &air_st,
+                0.0005,
+                true,
+            );
+            assert!(!ev_air.active);
+            air_st = ev_air.next_state;
+        }
+        assert!(
+            air_st.spin < 1e-12,
+            "airborne needle clutch must brake 10 rad/s wheel to rest, got spin={}",
+            air_st.spin
         );
 
         // AnisotropicScale forward vs backward friction asymmetry (Gidoni stasis-domain mechanics)

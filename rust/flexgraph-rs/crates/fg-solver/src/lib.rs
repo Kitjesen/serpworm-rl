@@ -31,8 +31,13 @@
 pub mod actuation;
 pub mod adjoint;
 pub mod continuum;
+pub mod featherstone;
 pub mod integrator;
+pub mod nvrtc_driver;
+pub mod rom;
+pub mod rom_adjoint;
 pub mod schur;
+pub mod unified_world;
 pub mod world;
 
 pub use actuation::{
@@ -47,9 +52,32 @@ pub use continuum::{
     project_spd_11x11, CorotationalBeamData, CorotationalBeamEval, DerAssembleOutput, DerBeamData,
     DerBeamFactor, DerBeamState, DER_HALF_BANDWIDTH,
 };
+pub use featherstone::{
+    build_box_stack_tree_rs, build_go2_tree_rs, compile_articulation_topology, ArticulationTreeRs,
+    BoxColliderRs, CapsuleColliderRs, FeatherstoneBatchPool, FeatherstoneBatchPoolF32,
+    FeatherstoneBatchPoolG, FeatherstoneConfig, FeatherstoneSolver, FeatherstoneSolverF32,
+    FeatherstoneSolverG, FeatherstoneStepDiag, FsScalar, GraphTopologyInput, TopoActuatorInput,
+    TopoBeamInput, TopoBodyInput, TopoJointInput, DEFAULT_MAT_MU_SCALES, JOINT_FIXED, JOINT_FREE,
+    JOINT_PRISMATIC, JOINT_REVOLUTE,
+};
 pub use integrator::{
-    BeamFactorKind, ContactBackend, EnergyMomentumReport, FactoredBipartiteSystem, IntegratorKind,
-    SolverConfig, SolverError, StepDiagnostics, WorldState,
+    generalized_alpha_params, BeamFactorKind, ContactBackend, EnergyMomentumReport,
+    FactoredBipartiteSystem, IntegratorKind, SolverConfig, SolverError, StepDiagnostics,
+    WorldState,
+};
+pub use nvrtc_driver::{
+    default_nvrtc_cache_dir, probe_nvrtc_cuda, sha256_bytes, sha256_hex, CompiledKernelArtifact,
+    CudaDeviceBuf, CudaFunction, CudaModule, NvrtcCudaRuntime, NvrtcDeviceInfo,
+    NvrtcSelfTestReport,
+};
+pub use rom::{
+    clamp_strip_u6, eval_1strip_nl_basis_grad, eval_1strip_nl_energy_grad_hess,
+    eval_1strip_nl_grad, RomBatchPool, RomFitStats, RomSerpWormConfig, RomSerpWormWorld,
+    RomStepDiag, SteelStripRom,
+};
+pub use rom_adjoint::{
+    compute_rom_trajectory_adjoint, get_rom_diff_param, rom_online_sysid, set_rom_diff_param,
+    RomAdjointResult, RomDiffParamKind, RomDiffParamSpec, RomSysIdConfig, RomSysIdResult,
 };
 #[cfg(feature = "faer-sparse")]
 pub use schur::{FaerSparseLdltFactor, FaerSparsePattern};
@@ -58,5 +86,9 @@ pub use schur::{
     CorotationalBeamFactor, CorotationalBeamInput, LinearSolveError, PairBlocksFactor,
     RigidSchurFactor, RigidSchurMatrix, SparseBackend, SparseBlockLdltFactor, SymmetricBandedLdlt,
     TreeBlockLdltFactor,
+};
+pub use unified_world::{
+    CompoundChildRs, CompoundShapeRs, DynamicRigidBodyRs, PrimitiveShapeRs, RigidShapeRs,
+    UnifiedCpuBatchWorldRs, UnifiedCpuWorldRs, UnifiedStepDiagRs, UnifiedWorldConfigRs,
 };
 pub use world::FlexGraphWorld;

@@ -268,9 +268,10 @@ class HIMDreamWaQActorCritic(nn.Module):
         self.contrast_dim = self.cfg.contrast_dim
         self.num_prototypes = self.cfg.num_prototypes
         self.mean_bound = self.cfg.mean_bound
-        # Predict pure proprioceptive sensor channels (excluding trailing 3D exogenous command [vx, wz, stop])
+        self.cmd_dim = 7 if self.frame_size in (55, 69) else (3 if self.frame_size > 3 else 0)
+        # Predict pure proprioceptive sensor channels (excluding trailing exogenous command / path features)
         self.sensor_dim = int(sensor_dim) if sensor_dim is not None else (
-            self.frame_size - 3 if self.frame_size > 3 else self.frame_size
+            self.frame_size - self.cmd_dim if self.frame_size > self.cmd_dim else self.frame_size
         )
         if not (1 <= self.sensor_dim <= self.frame_size):
             raise ValueError(f'sensor_dim ({self.sensor_dim}) must be within [1, {self.frame_size}]')
@@ -680,21 +681,28 @@ def build_obs_mirror_spec(
     frame_size: int,
     *,
     include_q_err: bool | None = None,
+    include_path_obs: bool | None = None,
     layout: str = 'auto',
     action_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build exact y -> -y reflection involution ``(perm_idx, sign_vec)`` for any SerpWorm obs layout.
 
-    Supported layouts (matching ``autonomous_env.py:91-149`` and ``unified_env.py:36-82`` identically):
+    Supported layouts (matching ``autonomous_env.py`` and ``unified_env.py`` identically):
       - ``autonomous_51`` (``frame_size=51``): ``q(14), dq(14), gyro(3), proj_g(3), prev_act(14), cmd(3)``
+      - ``autonomous_55`` (``frame_size=55``): ``autonomous_51 + path(4) [cte, herr, look_herr, active]``
       - ``autonomous_65`` (``frame_size=65``): ``q(14), dq(14), q_err(14), gyro(3), proj_g(3), prev_act(14), cmd(3)``
+      - ``autonomous_69`` (``frame_size=69``): ``autonomous_65 + path(4) [cte, herr, look_herr, active]``
       - ``unified_54`` (``frame_size=54``): ``q(14), dq(14), gyro(3), proj_g(3), prev_act(14), mode(3), cmd(3)``
       - ``unified_49`` (``frame_size=49``): ``q(14), dq(14), gyro(3), proj_g(3), prev_act(9), mode(3), cmd(3)``
     """
     f = int(frame_size)
     if layout == 'auto':
-        if f == 65 or (include_q_err is True and f == 65):
+        if f == 69 or (include_q_err is True and include_path_obs is True and f == 69):
+            resolved = 'autonomous_69'
+        elif f == 65 or (include_q_err is True and f == 65):
             resolved = 'autonomous_65'
+        elif f == 55 or (include_q_err is not True and include_path_obs is True and f == 55):
+            resolved = 'autonomous_55'
         elif f == 51:
             resolved = 'autonomous_51'
         elif f == 54:
@@ -703,7 +711,7 @@ def build_obs_mirror_spec(
             resolved = 'unified_49'
         else:
             raise ValueError(
-                f'Unsupported frame_size={f} for automatic Z2 mirror spec; expected one of (49, 51, 54, 65).'
+                f'Unsupported frame_size={f} for automatic Z2 mirror spec; expected one of (49, 51, 54, 55, 65, 69).'
             )
     else:
         resolved = layout
@@ -722,7 +730,7 @@ def build_obs_mirror_spec(
     _apply_14d_block(14)
 
     off = 28
-    if resolved == 'autonomous_65':
+    if resolved in ('autonomous_65', 'autonomous_69'):
         _apply_14d_block(off)
         off += 14
 
@@ -747,9 +755,20 @@ def build_obs_mirror_spec(
         off += 3
 
     # Trailing 3D command [vx, wz, stop] -> [+vx, -wz, +stop]
-    if off + 3 != f:
-        raise ValueError(f'Layout {resolved!r} offset mismatch: expected {f}, reached {off + 3}')
+    if off + 3 > f:
+        raise ValueError(f'Layout {resolved!r} offset mismatch: expected <= {f}, reached {off + 3}')
     sign[off + 1] = -1.0
+    off += 3
+
+    # Optional Plan B 4D path tracking features [cte, herr, look_herr, active] -> [-cte, -herr, -look_herr, +active]
+    if resolved in ('autonomous_55', 'autonomous_69') or off + 4 == f:
+        sign[off + 0] = -1.0
+        sign[off + 1] = -1.0
+        sign[off + 2] = -1.0
+        off += 4
+
+    if off != f:
+        raise ValueError(f'Layout {resolved!r} offset mismatch: expected {f}, reached {off}')
 
     return torch.tensor(perm, dtype=torch.long), torch.tensor(sign, dtype=torch.float32)
 
@@ -833,6 +852,8 @@ class GroupEquivariantPolicyWrapper(nn.Module):
         self.frame_size = f_sz
         self.action_size = a_sz
         self.est_size = e_sz
+        self.cmd_dim = int(getattr(policy, 'cmd_dim', 7 if f_sz in (55, 69) else 3))
+        self._context_est_tail_size = e_sz if (hasattr(policy, 'f_wm_dim') and e_sz > 0) else 0
         self.has_estimator = e_sz > 0 and hasattr(policy, 'action_with_estimate')
         self.has_context = hasattr(policy, 'action_with_context')
 
@@ -869,9 +890,10 @@ class GroupEquivariantPolicyWrapper(nn.Module):
         last = obs_seq[:, -1, :] if obs_seq.ndim == 3 else obs_seq
         if last.shape[-1] < 3:
             return None
-        cmd_vx = last[:, -3]
-        cmd_wz = last[:, -2]
-        cmd_stop = last[:, -1]
+        c_off = self.cmd_dim if last.shape[-1] >= self.cmd_dim else 3
+        cmd_vx = last[:, -c_off]
+        cmd_wz = last[:, -c_off + 1]
+        cmd_stop = last[:, -c_off + 2]
         straight_moving = (cmd_stop < 0.5) & (cmd_vx.abs() > 1e-3) & (cmd_wz.abs() < 1e-3)
         if not bool(straight_moving.any().item()):
             return None
@@ -965,7 +987,13 @@ class GroupEquivariantPolicyWrapper(nn.Module):
         eq_act = self._apply_saddle_gate(obs_seq, m_obs, a_o, eq_act)
         eq_est = 0.5 * (e_o + self.mirror_est(e_m))
         inv_z = 0.5 * (z_o + z_m)
-        inv_zg = 0.5 * (zg_o + zg_m)
+        if self._context_est_tail_size > 0 and zg_o.shape[-1] >= self._context_est_tail_size:
+            k_e = self._context_est_tail_size
+            inv_head = 0.5 * (zg_o[..., :-k_e] + zg_m[..., :-k_e])
+            eq_tail = 0.5 * (zg_o[..., -k_e:] + self.mirror_est(zg_m[..., -k_e:]))
+            inv_zg = torch.cat((inv_head, eq_tail), dim=-1)
+        else:
+            inv_zg = 0.5 * (zg_o + zg_m)
         return eq_act, eq_est, inv_z, inv_zg
 
     def forward(self, obs_seq: torch.Tensor) -> Any:

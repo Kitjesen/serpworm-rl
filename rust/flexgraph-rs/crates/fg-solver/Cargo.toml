@@ -17,4 +17,8 @@ fg-sdf = { path = "../fg-sdf", default-features = false }
 fg-contact = { path = "../fg-contact", default-features = false }
 rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 faer = { workspace = true, optional = true }
+
+[dev-dependencies]
+fg-robots.workspace = true

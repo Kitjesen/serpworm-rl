@@ -1,0 +1,24 @@
+[package]
+name = "serpworm-deploy-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["SerpWorm / FlexGraph Research Team"]
+description = "Zero-dependency pure-Rust onboard inference, safety watchdog, and bus runtime for SerpWorm policies (EstNet & FlexWM v9.1)"
+
+[lib]
+name = "serpworm_deploy_rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "serpworm-rt"
+path = "src/main.rs"
+
+[dependencies]
+# Strictly zero external dependencies (pure Rust std only: zero PyTorch, zero ONNX Runtime, zero libtorch).
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

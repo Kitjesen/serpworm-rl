@@ -87,13 +87,14 @@ def collect_trajectories(
     noise_frac: float = 0.0,
     obs_noise: bool = True,
 ) -> dict[str, torch.Tensor]:
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=n_envs,
         hardware=hw,
         task=task,
         dr=DomainRandConfig(enabled=False),
         device=device,
-        plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        plate_solver=eff_solver,
         seed=seed,
         noise=obs_noise,
     )
@@ -173,13 +174,14 @@ def collect_showcase_scenarios(
     td['command_switch_s'] = 1e6
     task = AutonomousTaskConfig(**td)
     n = 4
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=n,
         hardware=hw,
         task=task,
         dr=DomainRandConfig(enabled=False),
         device=device,
-        plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        plate_solver=eff_solver,
         seed=999,
         noise=False,
         forced_regime=0,
@@ -212,12 +214,14 @@ def collect_showcase_scenarios(
     env.regime_id[3] = 9
     env._apply_terrain_ids(m3, torch.full((n,), 2, device=device, dtype=torch.long))
     env.c.ground_geom[3] = torch.tensor([0.02, -0.02, 0.009, 20.0, 20.0], device=device, dtype=env.dtype)
+    if hasattr(env.c, 'sync_env_params'):
+        env.c.sync_env_params(torch.ones(n, device=device, dtype=torch.bool))
     env.c.align_pose_to_ground(m3)
     env.cmd[3] = torch.tensor([0.105, 0.0, 0.0], device=device, dtype=env.dtype)
 
     _, _, _, _, pkt = env._read_sensors(torch.ones(n, device=device, dtype=torch.bool))
     env.history.copy_(env._build_frame(pkt)[:, None, :])
-    obs = env.history.clone()
+    obs = env._pack_obs(env.history.clone())
     est_tgt = env._build_est_target()
 
     obs_buf = torch.empty((steps, n, env.history_len, env.frame_size), device=device, dtype=torch.float32)
@@ -233,15 +237,15 @@ def collect_showcase_scenarios(
         if abs(t_s - 3.5) < 1e-6:
             env.cmd[0] = torch.tensor([0.150, 0.0, 0.0], device=device, dtype=env.dtype)
             _set_cmd(env, env.cmd)
-            obs = env.history.clone()
+            obs = env._pack_obs(env.history.clone())
         elif abs(t_s - 7.5) < 1e-6:
             env.cmd[0] = torch.tensor([0.100, +0.20, 0.0], device=device, dtype=env.dtype)
             _set_cmd(env, env.cmd)
-            obs = env.history.clone()
+            obs = env._pack_obs(env.history.clone())
         elif abs(t_s - 11.5) < 1e-6:
             env.cmd[0] = torch.tensor([0.100, -0.20, 0.0], device=device, dtype=env.dtype)
             _set_cmd(env, env.cmd)
-            obs = env.history.clone()
+            obs = env._pack_obs(env.history.clone())
 
         act = policy.action(obs)
         obs_buf[t] = obs
@@ -298,7 +302,8 @@ def evaluate_horizons(
         s1 = min(m_batch, s0 + bs)
         o0 = obs_c[s0:s1, 0]
         acts = act_c[s0:s1]
-        fut_cmds = obs_c[s0:s1, :horizon, -1, -3:]
+        cmd_dim_e = int(getattr(wm, 'cmd_dim', 3))
+        fut_cmds = obs_c[s0:s1, :horizon, -1, -cmd_dim_e:]
 
         im_ol = wm.imagine(o0, acts)
         im_cl = wm.imagine_policy(o0, future_cmds=fut_cmds)
@@ -432,7 +437,7 @@ def main(argv=None) -> None:
     p.add_argument('--train-steps', type=int, default=1200)
     p.add_argument('--batch-size', type=int, default=512)
     p.add_argument('--lr', type=float, default=1.2e-3)
-    p.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu'), default='fused_cuda')
+    p.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu', 'rom_cuda', 'rom_torch', 'rom_rust'), default='fused_cuda')
     p.add_argument('--hardware-preset', choices=('ckpt', 'v5_realistic', 'v9_needle_clutch'), default='ckpt',
                    help='Hardware profile for data collection (default: use policy checkpoint hardware)')
     p.add_argument('--seed', type=int, default=101)
@@ -462,6 +467,7 @@ def main(argv=None) -> None:
     td = {k: v for k, v in ckpt['task'].items() if k in t_fields}
     td['episode_seconds'] = 24.0
     td['command_switch_s'] = 4.5  # Frequent speed/turn/terrain switches to test real dynamic prediction!
+    td['include_path_obs'] = bool(ckpt.get('include_path_obs', td.get('include_path_obs', int(ckpt['frame_size']) in (55, 69))))
     task = AutonomousTaskConfig(**td)
 
     # 1. Collect real physics train & held-out test trajectories
@@ -497,6 +503,7 @@ def main(argv=None) -> None:
         latent_act_coef=0.50,
         cl_rollout_coef=0.80,
         rec_coef=0.0,
+        cmd_dim=7 if bool(task.include_path_obs) else 3,
     )
     wm = ProprioWorldModelActorCritic(
         frame_size=int(ckpt['frame_size']),
@@ -538,7 +545,7 @@ def main(argv=None) -> None:
     for step in range(1, args.train_steps + 1):
         idx = torch.randint(0, n_pool, (half_b,), device=device)
         sub = {k: v[idx] for k, v in train_chunks.items()}
-        sub_m = mirror_world_model_chunks(sub, include_q_err=inc_q)
+        sub_m = mirror_world_model_chunks(sub, include_q_err=inc_q, include_path_obs=bool(task.include_path_obs))
         batch = {k: torch.cat((sub[k], sub_m[k]), dim=0) for k in sub}
 
         wm.train()
@@ -599,10 +606,12 @@ def main(argv=None) -> None:
     cl_fans_est = np.zeros((len(launch_steps), 4, args.horizon, 7), dtype=np.float32)
     cl_fans_risk = np.zeros((len(launch_steps), 4, args.horizon, 3), dtype=np.float32)
     with torch.no_grad():
+        cmd_dim_sc = int(getattr(wm, 'cmd_dim', 3))
+        cmd_end_sc = -cmd_dim_sc + 3 if cmd_dim_sc > 3 else None
         for li, t_idx in enumerate(launch_steps):
             o0 = sc_obs[t_idx]  # [4, H, F]
             fa = sc_act[t_idx : t_idx + args.horizon].transpose(0, 1)  # [4, K, 14]
-            fc = sc_obs[t_idx : t_idx + args.horizon, :, -1, -3:].transpose(0, 1)  # [4, K, 3]
+            fc = sc_obs[t_idx : t_idx + args.horizon, :, -1, -cmd_dim_sc:].transpose(0, 1)  # [4, K, cmd_dim]
             im_o = wm.imagine(o0, fa)
             im_c = wm.imagine_policy(o0, future_cmds=fc)
             ol_fans_est[li] = im_o.est_seq.float().cpu().numpy()
@@ -660,7 +669,7 @@ def main(argv=None) -> None:
         names=showcase['names'],
         gt_est=sc_est.cpu().numpy(),
         gt_risk=sc_risk.cpu().numpy(),
-        gt_cmd=sc_obs[:, :, -1, -3:].cpu().numpy(),
+        gt_cmd=sc_obs[:, :, -1, -cmd_dim_sc:cmd_end_sc].cpu().numpy(),
         gt_done=showcase['done'].cpu().numpy(),
         launch_steps=launch_steps,
         ol_fans_est=ol_fans_est,

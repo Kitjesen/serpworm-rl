@@ -8,9 +8,11 @@ pub mod v2_suite;
 
 pub use v2_suite::{
     bench_adjoint_vs_fd_and_sysid, bench_corrugated_pipe_trimesh_ticcd,
-    bench_elastica_and_euler_buckling, bench_rapier_rigid_contact, bench_sparse_faer_vs_custom,
+    bench_elastica_and_euler_buckling, bench_featherstone_vs_rapier_multibody,
+    bench_rapier_rigid_contact, bench_rom_throughput_and_sysid, bench_sparse_faer_vs_custom,
     run_v2_sota_benchmarks, AdjointSysIdResult, CorrugatedPipeBenchResult, ElasticaBucklingResult,
-    RapierComparisonResult, SparseBackendBenchRow, V2BenchSuiteReport,
+    MultiBodyRapierBenchResult, RapierComparisonResult, RomBenchAndSysIdResult,
+    SparseBackendBenchRow, V2BenchSuiteReport,
 };
 
 use fg_ir::SchurRoute;
@@ -348,5 +350,11 @@ mod tests {
         assert!(ad.speedup_vs_fd > 2.0, "IFT speedup={}", ad.speedup_vs_fd);
         assert!(ad.youngs_err_pct < 1.0, "SysID E err={}%", ad.youngs_err_pct);
         assert!(ad.mu_err_pct < 1.0, "SysID mu err={}%", ad.mu_err_pct);
+
+        let mb = bench_featherstone_vs_rapier_multibody();
+        assert!(mb.fg_go2_f64_single_sps > 0.0 && mb.rapier_go2_single_sps > 0.0);
+        assert!(mb.fg_go2_f64_z_final_m > 0.20 && mb.fg_go2_f64_z_final_m < 0.45);
+        assert!(mb.fg_stack_z_err_mm < 15.0, "fg_stack_z_err_mm={}", mb.fg_stack_z_err_mm);
+        assert!(mb.rapier_stack_z_err_mm < 15.0, "rapier_stack_z_err_mm={}", mb.rapier_stack_z_err_mm);
     }
 }

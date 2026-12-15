@@ -14,8 +14,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-viz = ["matplotlib>=3.8"]
-dev = ["pytest>=8.0"]
+viz = ["matplotlib>=3.8", "mujoco>=4.1.0"]
+sim2sim = ["mujoco>=4.1.0"]
+dev = ["pytest>=8.0", "mujoco>=4.1.0"]
 
 [project.scripts]
 serpworm-pipeline = "serpworm.pipeline:main"
@@ -32,12 +33,14 @@ serpworm-audit-wheels = "serpworm.probes.wheel_geometry:main"
 serpworm-audit-wave = "serpworm.probes.saved_wave:main"
 serpworm-probe-dist = "serpworm.probes.policy_distribution:main"
 serpworm-render = "serpworm.probes.render_topology:main"
+flexgraph = "flexgraph.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 "serpworm.physics" = ["csrc/*.cu"]
+"flexgraph" = ["csrc/*.cuh", "csrc/*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

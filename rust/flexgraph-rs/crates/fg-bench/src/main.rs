@@ -158,6 +158,71 @@ fn main() {
         cp.ipc_ticcd_steps_per_sec
     );
 
+    let rm = &v2.rom_and_sysid;
+    println!();
+    println!("### 2.6 Pure-Rust FP64 6-DOF Steel-Strip ROM & Differentiable Online SysID");
+    println!(
+        "- Calibration (n={}, {:.1} ms): F R^2 = **{:.5}** (RMSE {:.3} N), M R^2 = **{:.5}**, bow MAE = **{:.3} mm**, quarter-bow MAE = **{:.3} mm**",
+        rm.cal_samples, rm.cal_ms, rm.f_r2, rm.f_rmse_n, rm.m_r2, rm.bow_mae_mm, rm.bow_q_mae_mm
+    );
+    println!(
+        "- Throughput (`SerpWorm-5 v9_needle_clutch`): 1-Thread = **{:.0} steps/s** ({:.1} us/step, 0.4s travel = {:.1} mm) | Rayon B={} = **{:.0} env-steps/s** ({:.2} us/env-step)",
+        rm.single_steps_per_sec, rm.single_us_per_step, rm.crawl_0p4s_mm, rm.batch_size, rm.batch_env_steps_per_sec, rm.batch_us_per_env_step
+    );
+    println!(
+        "- Differentiable ROM Adjoint ({} vars, T={}): fwd = {:.2} ms, bwd = {:.2} ms (**{:.1}x** vs FD) | Online SysID ({} iters, {:.1} ms): loss ratio = {:.2e}, strip_k err = **{:.2}%**, rolling err = **{:.2}%**, clutch_drag err = **{:.2}%**",
+        rm.adjoint_total_vars, rm.adjoint_horizon, rm.adjoint_fwd_ms, rm.adjoint_bwd_ms, rm.adjoint_speedup_vs_fd,
+        rm.sysid_iters, rm.sysid_elapsed_ms, rm.sysid_loss_ratio, rm.sysid_strip_k_err_pct, rm.sysid_rolling_err_pct, rm.sysid_clutch_drag_err_pct
+    );
+
+    let mb = &v2.multibody_rapier_comparison;
+    println!();
+    println!(
+        "### 2.7 Head-to-Head Multi-Body Featherstone & 5-Box Stack vs `rapier3d-f64 0.36` (Rayon B={})",
+        mb.batch_size
+    );
+    println!("| Scene & Engine | 1-Thread (steps/s) | us/step | Rayon B={} (env-steps/s) | Speedup vs Rapier | Final Height (m) |", mb.batch_size);
+    println!("| :--- | ---: | ---: | ---: | ---: | ---: |");
+    println!(
+        "| Go2 12-DoF: FlexGraph-RS Featherstone (FP64) | {:>10.1} | {:>6.2} | {:>12.1} | {:>6.2}x | {:.4} |",
+        mb.fg_go2_f64_single_sps,
+        mb.fg_go2_f64_single_us,
+        mb.fg_go2_f64_batch_env_sps,
+        mb.go2_f64_speedup_vs_rapier,
+        mb.fg_go2_f64_z_final_m
+    );
+    println!(
+        "| Go2 12-DoF: FlexGraph-RS Featherstone (FP32) | {:>10.1} | {:>6.2} | {:>12.1} | {:>6.2}x | - |",
+        mb.fg_go2_f32_single_sps,
+        mb.fg_go2_f32_single_us,
+        mb.fg_go2_f32_batch_env_sps,
+        mb.go2_f32_speedup_vs_rapier
+    );
+    println!(
+        "| Go2 12-DoF: Rapier3D-f64 0.36 (Multibody)    | {:>10.1} | {:>6.2} | {:>12.1} |   1.00x | {:.4} |",
+        mb.rapier_go2_single_sps,
+        mb.rapier_go2_single_us,
+        mb.rapier_go2_batch_env_sps,
+        mb.rapier_go2_z_final_m
+    );
+    println!(
+        "| 5-Box Stack: FlexGraph-RS OBB+WarmStart      | {:>10.1} | {:>6.2} | {:>12.1} | {:>6.2}x | {:.4} (err {:.2} mm) |",
+        mb.fg_stack_single_sps,
+        mb.fg_stack_single_us,
+        mb.fg_stack_batch_env_sps,
+        mb.stack_speedup_vs_rapier,
+        mb.fg_stack_z_top_m,
+        mb.fg_stack_z_err_mm
+    );
+    println!(
+        "| 5-Box Stack: Rapier3D-f64 0.36               | {:>10.1} | {:>6.2} | {:>12.1} |   1.00x | {:.4} (err {:.2} mm) |",
+        mb.rapier_stack_single_sps,
+        mb.rapier_stack_single_us,
+        mb.rapier_stack_batch_env_sps,
+        mb.rapier_stack_z_top_m,
+        mb.rapier_stack_z_err_mm
+    );
+
     println!();
     println!("Total wall-clock time: {total_s:.3} s");
     println!();

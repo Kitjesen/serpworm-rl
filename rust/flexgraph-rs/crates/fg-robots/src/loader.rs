@@ -2,9 +2,10 @@
 
 use crate::{
     build_bristle_worm, build_endoscope_spline_tube_sdf, build_flexspine_centipede,
-    build_rigid_flex_grid, build_serpworm, build_soft_octopus_arm, build_tendon_endoscope,
-    build_tensegrity_6bar, load_graph_from_mjcf_file, BristleWormConfig, CentipedeConfig,
-    EndoscopeConfig, FlexGridConfig, OctopusArmConfig, SerpWormConfig, SerpWormPreset,
+    build_quadruped_flex_spine, build_rigid_flex_grid, build_serpworm, build_soft_octopus_arm,
+    build_tendon_endoscope, build_tendon_soft_gripper, build_tensegrity_6bar,
+    load_graph_from_mjcf_file, BristleWormConfig, CentipedeConfig, EndoscopeConfig, FlexGridConfig,
+    GripperConfig, OctopusArmConfig, QuadrupedConfig, SerpWormConfig, SerpWormPreset,
     TensegrityConfig,
 };
 use fg_ir::{
@@ -14,7 +15,8 @@ use fg_ir::{
 };
 use fg_math::{BeamMaterial, BeamSection, Mat3, Quat, Se3, Vec3};
 use fg_sdf::{
-    HeightFieldSdf, MaterialLibrary, PlaneSdf, WorldSdf, MAT_BEKKER_SOFT_SOIL, MAT_HARD_FLOOR,
+    HeightFieldSdf, MaterialLibrary, PlaneSdf, WorldSdf, MAT_BEKKER_SOFT_SOIL, MAT_CARPET,
+    MAT_GRAVEL, MAT_HARD_FLOOR,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -75,6 +77,14 @@ enum ArchetypeEnvelope {
         #[serde(default)]
         config: FlexGridConfig,
     },
+    TendonSoftGripper {
+        #[serde(default)]
+        config: GripperConfig,
+    },
+    QuadrupedFlexSpine {
+        #[serde(default)]
+        config: QuadrupedConfig,
+    },
 }
 
 /// Build one of the 7 calibrated archetypes by canonical name.
@@ -93,6 +103,22 @@ pub fn build_archetype_by_name(name: &str) -> Result<RigidFlexGraph, RobotLoadEr
         "serpworm_7" | "serpworm-7" => {
             build_serpworm(&SerpWormConfig::from_preset(SerpWormPreset::GpuCoreDefault, 7, 16), None)
         }
+        "serpworm_v9_needle" | "serpworm5_v9_needle" | "serpworm_v9_hard" => build_serpworm(
+            &SerpWormConfig::from_preset(SerpWormPreset::V9NeedleClutchHard, 5, 16),
+            None,
+        ),
+        "serpworm_v9_carpet" => build_serpworm(
+            &SerpWormConfig::from_preset(SerpWormPreset::V9NeedleClutchCarpet, 5, 16),
+            None,
+        ),
+        "serpworm_v9_soft_soil" => build_serpworm(
+            &SerpWormConfig::from_preset(SerpWormPreset::V9NeedleClutchSoftSoil, 5, 16),
+            None,
+        ),
+        "serpworm_v9_gravel" => build_serpworm(
+            &SerpWormConfig::from_preset(SerpWormPreset::V9NeedleClutchGravel, 5, 16),
+            None,
+        ),
         "bristle_worm" | "bristleworm" => build_bristle_worm(&BristleWormConfig::default(), None),
         "tendon_endoscope" | "tendon_endoscope_3d" | "endoscope" => {
             build_tendon_endoscope(&EndoscopeConfig::default())
@@ -114,6 +140,18 @@ pub fn build_archetype_by_name(name: &str) -> Result<RigidFlexGraph, RobotLoadEr
             cols: 6,
             ..Default::default()
         }),
+        "tendon_soft_gripper" | "soft_gripper" => {
+            build_tendon_soft_gripper(&GripperConfig::default())
+        }
+        "tendon_soft_gripper_dynamic" | "soft_gripper_dynamic" => {
+            build_tendon_soft_gripper(&GripperConfig {
+                dynamic_object: true,
+                ..Default::default()
+            })
+        }
+        "quadruped_flex_spine" | "quadruped" => {
+            build_quadruped_flex_spine(&QuadrupedConfig::default())
+        }
         _ => return Err(RobotLoadError::Unsupported(name.to_string())),
     };
     g.validate()?;
@@ -128,12 +166,32 @@ pub fn build_archetype_default_world(name: &str) -> Result<WorldSdf, RobotLoadEr
     let key = name.trim().to_ascii_lowercase();
     match key.as_str() {
         "serpworm" | "serpworm_1" | "serpworm-1" | "serpworm_3" | "serpworm-3" | "serpworm_5"
-        | "serpworm-5" | "serpworm_7" | "serpworm-7" | "bristle_worm" | "bristleworm"
+        | "serpworm-5" | "serpworm_7" | "serpworm-7" | "serpworm_v9_needle"
+        | "serpworm5_v9_needle" | "serpworm_v9_hard" | "bristle_worm" | "bristleworm"
         | "tensegrity_6bar" | "tensegrity" | "tensegrity-6bar" | "soft_octopus_arm"
         | "soft_octopus_arm_der" | "octopus_arm" | "rigid_flex_grid_4x4" | "rigid_flex_grid"
-        | "flex_grid_4x4" | "rigid_flex_grid_6x6" | "flex_grid_6x6" => {
+        | "flex_grid_4x4" | "rigid_flex_grid_6x6" | "flex_grid_6x6" | "tendon_soft_gripper"
+        | "soft_gripper" | "tendon_soft_gripper_dynamic" | "soft_gripper_dynamic"
+        | "quadruped_flex_spine" | "quadruped" => {
             let mut world = WorldSdf::new(MaterialLibrary::standard());
             world.add_unbounded(Arc::new(PlaneSdf::flat_ground(0.0, MAT_HARD_FLOOR)));
+            Ok(world)
+        }
+        "serpworm_v9_carpet" => {
+            let mut world = WorldSdf::new(MaterialLibrary::standard());
+            world.add_unbounded(Arc::new(PlaneSdf::flat_ground(0.0, MAT_CARPET)));
+            Ok(world)
+        }
+        "serpworm_v9_soft_soil" => {
+            let mut world = WorldSdf::new(MaterialLibrary::standard());
+            let soil = HeightFieldSdf::analytic(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, MAT_BEKKER_SOFT_SOIL);
+            world.add_unbounded(Arc::new(soil));
+            Ok(world)
+        }
+        "serpworm_v9_gravel" => {
+            let mut world = WorldSdf::new(MaterialLibrary::standard());
+            let gravel = HeightFieldSdf::analytic(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, MAT_GRAVEL);
+            world.add_unbounded(Arc::new(gravel));
             Ok(world)
         }
         "tendon_endoscope" | "tendon_endoscope_3d" | "endoscope" => {
@@ -163,6 +221,8 @@ pub fn load_graph_from_json_str(s: &str) -> Result<RigidFlexGraph, RobotLoadErro
             ArchetypeEnvelope::Tensegrity6bar { config } => build_tensegrity_6bar(&config),
             ArchetypeEnvelope::SoftOctopusArm { config } => build_soft_octopus_arm(&config),
             ArchetypeEnvelope::RigidFlexGrid { config } => build_rigid_flex_grid(&config),
+            ArchetypeEnvelope::TendonSoftGripper { config } => build_tendon_soft_gripper(&config),
+            ArchetypeEnvelope::QuadrupedFlexSpine { config } => build_quadruped_flex_spine(&config),
         };
         g.validate()?;
         return Ok(g);
@@ -189,6 +249,8 @@ pub fn load_graph_from_yaml_str(s: &str) -> Result<RigidFlexGraph, RobotLoadErro
             ArchetypeEnvelope::Tensegrity6bar { config } => build_tensegrity_6bar(&config),
             ArchetypeEnvelope::SoftOctopusArm { config } => build_soft_octopus_arm(&config),
             ArchetypeEnvelope::RigidFlexGrid { config } => build_rigid_flex_grid(&config),
+            ArchetypeEnvelope::TendonSoftGripper { config } => build_tendon_soft_gripper(&config),
+            ArchetypeEnvelope::QuadrupedFlexSpine { config } => build_quadruped_flex_spine(&config),
         };
         g.validate()?;
         return Ok(g);
@@ -1130,6 +1192,10 @@ pub fn load_graph_from_urdf_flex_str(xml: &str) -> Result<RigidFlexGraph, RobotL
             "ratchet_wheel" => ContactMode::RatchetWheel {
                 wheel_mass: 0.009,
                 rolling_resistance: 0.06,
+                clutch_drag_nm: parse_f64(
+                    cnode.attr("clutch_drag_nm").unwrap_or("0.0"),
+                    "clutch_drag_nm",
+                )?,
                 backlash_rad: 0.0,
                 pivot_mu: 0.65,
                 mu_fwd: parse_f64(cnode.attr("mu_fwd").unwrap_or("0.8"), "mu_fwd")?,
