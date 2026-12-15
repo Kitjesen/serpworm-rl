@@ -523,7 +523,7 @@ def run_traversal_evaluation(
     *,
     ckpt_path: Path,
     out_dir: Path,
-    duration_s: float = 22.0,
+    duration_s: float = 24.0,
     fps: int = 30,
     device_str: str = 'cuda',
 ) -> dict[str, Any]:
@@ -538,8 +538,8 @@ def run_traversal_evaluation(
 
     print(f'[2/4] Running {duration_s:.1f}s Continuous 4-Terrain Traversal (Wide Soil & Gravel > 1.05 m)...', flush=True)
     xb1 = -1.18
-    w_soil = 1.28
-    w_gravel = 1.18
+    w_soil = 1.16
+    w_gravel = 1.08
     xb2 = xb1 - w_soil
     xb3 = xb2 - w_gravel
     zone_bounds = (xb1, xb2, xb3)
@@ -651,7 +651,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--ckpt', type=str, default='runs/v2_rl_multiterrain/best.pt')
     ap.add_argument('--out-dir', type=str, default='runs/demos/rl_multiterrain')
-    ap.add_argument('--duration', type=float, default=22.0)
+    ap.add_argument('--duration', type=float, default=24.0)
     ap.add_argument('--fps', type=int, default=30)
     ap.add_argument('--device', type=str, default='cuda')
     args = ap.parse_args()
