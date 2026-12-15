@@ -523,7 +523,7 @@ def run_traversal_evaluation(
     *,
     ckpt_path: Path,
     out_dir: Path,
-    duration_s: float = 15.0,
+    duration_s: float = 22.0,
     fps: int = 30,
     device_str: str = 'cuda',
 ) -> dict[str, Any]:
@@ -536,20 +536,34 @@ def run_traversal_evaluation(
     rl_bench = evaluate_v2_4terrains(model, device=dev, eval_seconds=10.0)
     fixed_bench = evaluate_fixed_gait_4terrains(device=dev, eval_seconds=10.0)
 
-    print('[2/4] Probing 15s RL range & placing balanced 4-terrain zone boundaries...', flush=True)
-    probe_rl = _run_spatial_traversal(mode='rl', model=model, zone_bounds=None, duration_s=duration_s, device=dev)
-    x_com0 = float(probe_rl['x_com'][0])
-    x_head0 = float(probe_rl['x_head'][0])
-    x_com_end = float(probe_rl['x_com'][-1])
-    travel = max(0.8, x_com0 - x_com_end)
-    xb1 = min(x_head0 - 0.14, x_com0 - 0.24 * travel)
-    xb2 = xb1 - max(0.45, 0.28 * travel)
-    xb3 = xb2 - max(0.45, 0.28 * travel)
+    print(f'[2/4] Running {duration_s:.1f}s Continuous 4-Terrain Traversal (Wide Soil & Gravel > 1.05 m)...', flush=True)
+    xb1 = -1.18
+    w_soil = 1.28
+    w_gravel = 1.18
+    xb2 = xb1 - w_soil
+    xb3 = xb2 - w_gravel
     zone_bounds = (xb1, xb2, xb3)
-    print(f'      Zone bounds X (Sand > Soil > Gravel > Grass): {[round(v, 3) for v in zone_bounds]} (travel={travel:.2f} m)', flush=True)
-
-    print('[3/4] Running 15.0s Continuous 4-Terrain Traversal (RL vs Fixed)...', flush=True)
     raw_rl = _run_spatial_traversal(mode='rl', model=model, zone_bounds=zone_bounds, duration_s=duration_s, device=dev)
+    t_total_rl = max(1, len(raw_rl['terrain_id']))
+    counts = [int((raw_rl['terrain_id'] == z).sum()) for z in range(4)]
+    if counts[3] < int(0.18 * t_total_rl):
+        # Proportionally trim middle widths toward >= 1.10 m Soil / >= 1.05 m Gravel so Grass has >= 18% dwell
+        need_frac = max(0.0, 0.22 - float(counts[3]) / float(t_total_rl))
+        trim = min(0.24, need_frac * 2.2)
+        w_soil = max(1.10, w_soil - 0.55 * trim)
+        w_gravel = max(1.05, w_gravel - 0.45 * trim)
+        xb2 = xb1 - w_soil
+        xb3 = xb2 - w_gravel
+        zone_bounds = (xb1, xb2, xb3)
+        raw_rl = _run_spatial_traversal(mode='rl', model=model, zone_bounds=zone_bounds, duration_s=duration_s, device=dev)
+        counts = [int((raw_rl['terrain_id'] == z).sum()) for z in range(4)]
+    print(
+        f'      Zone bounds X (Sand > Soil > Gravel > Grass): {[round(v, 3) for v in zone_bounds]} '
+        f'(w_soil={w_soil:.2f} m, w_gravel={w_gravel:.2f} m, 50Hz counts={counts})',
+        flush=True,
+    )
+
+    print('[3/4] Running Fixed Open-Loop Baseline on identical wide 4-terrain bounds...', flush=True)
     raw_fx = _run_spatial_traversal(mode='fixed', model=None, zone_bounds=zone_bounds, duration_s=duration_s, device=dev)
     rl_30 = _resample_50hz_to_30fps(raw_rl, duration_s=duration_s, fps=fps)
     fx_30 = _resample_50hz_to_30fps(raw_fx, duration_s=duration_s, fps=fps)
@@ -581,7 +595,7 @@ def run_traversal_evaluation(
             'rl_amp_deg': round(a_rl, 2),
         }
 
-    print('[4/4] Simulating 3D GPU DEM Gravel + Living Cosserat Grass + Sand/Soil Ruts (450 frames)...', flush=True)
+    print(f'[4/4] Simulating 3D GPU DEM Gravel + Living Cosserat Grass + Sand/Soil Ruts ({rl_30["t"].shape[0]} frames)...', flush=True)
     rig_pack = _init_v2_rig(
         dev, 1, 0.001, 0.02,
         (0.0220, 0.0160, 0.0360), (0.010, 0.96, 0.92), 0.004,
@@ -637,7 +651,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('--ckpt', type=str, default='runs/v2_rl_multiterrain/best.pt')
     ap.add_argument('--out-dir', type=str, default='runs/demos/rl_multiterrain')
-    ap.add_argument('--duration', type=float, default=15.0)
+    ap.add_argument('--duration', type=float, default=22.0)
     ap.add_argument('--fps', type=int, default=30)
     ap.add_argument('--device', type=str, default='cuda')
     args = ap.parse_args()

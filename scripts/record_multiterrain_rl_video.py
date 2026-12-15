@@ -659,17 +659,13 @@ def render_multiterrain_rl_video(
         cols.append(nodes[:, M_gr, :])
         return torch.stack(cols, dim=1).reshape(-1, 3)
 
-    # Instantaneous gait frequency/amp/snake-yaw per frame for HUD
-    hud_freq = np.zeros(T, dtype=np.float32)
-    hud_amp = np.zeros(T, dtype=np.float32)
+    # Instantaneous smooth Hann-windowed gait frequency/amp/snake-yaw per frame for HUD
+    from plot_rl_terrain_adaptation import _sliding_gait_curves
+    hud_freq, hud_amp = _sliding_gait_curves(qten_arr, t_arr, win_s=3.2)
     hud_yaw_rms = np.zeros(T, dtype=np.float32)
-    from flexgraph.engine.v2_rl_terrain_env import compute_gait_metrics
-    hw_win = max(6, fps)
+    hw_win = max(12, int(round(1.5 * fps)))
     for fi in range(T):
         i_a, i_b = max(0, fi - hw_win), min(T, fi + hw_win)
-        f_i, a_i = compute_gait_metrics(qten_arr[i_a:i_b], 1.0 / float(fps))
-        hud_freq[fi] = f_i
-        hud_amp[fi] = a_i
         hud_yaw_rms[fi] = float(np.sqrt(np.mean(np.square(qyaw_arr[i_a:i_b]))))
 
     font_title = _load_font([REPO_ROOT / 'assets' / 'fonts' / 'msyhbd.ttc', Path(r'C:\Windows\Fonts\msyhbd.ttc')], 17)
@@ -679,10 +675,14 @@ def render_multiterrain_rl_video(
     deform_t = torch.zeros((1, V_tot, 3), device=dev, dtype=torch.float32)
     body_t = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
 
-    # 1. Hero 1280x720 Closeup (~40%..65% peak active intermediate snake-yaw bend)
+    # 1. Hero 1280x720 Closeup near the wide Soil -> Gravel boundary at peak snake-yaw bend
     hero_p = out_dir / 'multiterrain_rl_hero.png'
-    i0_h, i1_h = max(0, int(round(0.40 * (T - 1)))), min(T, int(round(0.65 * (T - 1))) + 1)
-    fi_h = i0_h + int(np.argmax(np.abs(qyaw_arr[i0_h:i1_h]).mean(axis=1)))
+    cands = np.flatnonzero(np.abs(xcom_arr - xb2) <= 0.25)
+    if len(cands) > 0:
+        fi_h = int(cands[int(np.argmax(np.abs(qyaw_arr[cands]).mean(axis=1)))])
+    else:
+        i0_h, i1_h = max(0, int(round(0.40 * (T - 1)))), min(T, int(round(0.65 * (T - 1))) + 1)
+        fi_h = i0_h + int(np.argmax(np.abs(qyaw_arr[i0_h:i1_h]).mean(axis=1)))
     cfg_h = PbrCameraCfg(
         width=1280, height=720, fov_y_deg=37.0, supersample=2,
         shadow_samples=4, ao_samples=6, ao_radius=0.14, sun_angular_deg=2.2,
@@ -717,7 +717,8 @@ def render_multiterrain_rl_video(
     del cam_h
     torch.cuda.empty_cache()
 
-    mp4_p = out_dir / 'multiterrain_rl_traversal_15s.mp4'
+    dur_tag = int(round(float(t_arr[-1])))
+    mp4_p = out_dir / f'multiterrain_rl_traversal_{dur_tag}s.mp4'
     kf_p = out_dir / 'multiterrain_rl_keyframes.png'
 
     if not hero_only:

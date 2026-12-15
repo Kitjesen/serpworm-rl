@@ -73,19 +73,27 @@ def _configure_cjk_matplotlib() -> None:
     plt.rcParams['savefig.dpi'] = 300
 
 
-def _sliding_gait_curves(q_ten_deg: np.ndarray, t: np.ndarray, win_s: float = 2.0) -> tuple[np.ndarray, np.ndarray]:
-    """Compute instantaneous sliding-window gait frequency (Hz) and stroke amplitude (deg)."""
+def _sliding_gait_curves(q_ten_deg: np.ndarray, t: np.ndarray, win_s: float = 3.2) -> tuple[np.ndarray, np.ndarray]:
+    """Compute smooth Hann-windowed zero-padded spectral frequency (Hz) & stroke amplitude (deg)."""
     dt = float(np.median(np.diff(t)))
-    half_w = max(4, int(round(0.5 * win_s / max(dt, 1e-4))))
+    half_w = max(8, int(round(0.5 * win_s / max(dt, 1e-4))))
     T = len(t)
     freqs = np.zeros(T, dtype=np.float32)
     amps = np.zeros(T, dtype=np.float32)
+    n_fft = 2048
+    fft_freqs = np.fft.rfftfreq(n_fft, d=float(dt))
+    valid = (fft_freqs >= 0.25) & (fft_freqs <= 2.50)
     for i in range(T):
         i0 = max(0, i - half_w)
         i1 = min(T, i + half_w + 1)
-        f_i, a_i = compute_gait_metrics(q_ten_deg[i0:i1], dt)
-        freqs[i] = f_i
-        amps[i] = a_i
+        seg = q_ten_deg[i0:i1]
+        if seg.shape[0] < 8:
+            continue
+        sig = seg - seg.mean(axis=0, keepdims=True)
+        amps[i] = float(np.sqrt(2.0 * np.mean(sig * sig)))
+        win = np.hanning(sig.shape[0])[:, None]
+        spec = np.abs(np.fft.rfft(sig * win, n=n_fft, axis=0)).mean(axis=1)
+        freqs[i] = float(fft_freqs[valid][int(np.argmax(spec[valid]))])
     return freqs, amps
 
 
@@ -211,19 +219,21 @@ def plot_joint_heatmaps(
     _shade_zones(ax_c, t, tid_rl, label_top=False)
     vx_rl_cm = rl_traj['vx_fwd'] * 100.0
     vx_fx_cm = fx_traj['vx_fwd'] * 100.0
-    freq_rl, amp_rl = _sliding_gait_curves(rl_traj['q_tendon'], t, win_s=2.0)
+    freq_rl, amp_rl = _sliding_gait_curves(rl_traj['q_tendon'], t, win_s=3.2)
 
     l1, = ax_c.plot(t, vx_rl_cm, color='#2563EB', lw=2.3, label='RL 前向速度 (cm/s)')
     l2, = ax_c.plot(t, vx_fx_cm, color='#64748B', lw=1.8, ls='--', label='固定步态速度 (cm/s)')
     ax_c.set_ylabel('前向速度 (cm/s)', fontsize=10.5, color='#1E3A8A', fontweight='bold')
     ax_c.set_xlabel('连续穿越时间 (s)', fontsize=11, fontweight='bold')
     ax_c.set_xlim(float(t[0]), float(t[-1]))
+    ax_c.set_ylim(min(-4.0, float(np.min(vx_rl_cm)) - 3.0), float(np.max(vx_rl_cm)) * 1.24)
     ax_c.grid(True, ls=':', alpha=0.45)
 
     ax_c2 = ax_c.twinx()
     l3, = ax_c2.plot(t, freq_rl, color='#DC2626', lw=2.0, label='RL 主步态频率 (Hz)')
     l4, = ax_c2.plot(t, amp_rl / 30.0, color='#D97706', lw=1.8, ls='-.', label='RL 绳驱摆幅 / 30°')
     ax_c2.set_ylabel('频率 (Hz) / 归一化摆幅', fontsize=10.2, color='#991B1B', fontweight='bold')
+    ax_c2.set_ylim(0.15, max(2.8, float(np.max(amp_rl / 30.0)) * 1.30))
 
     lines = [l1, l2, l3, l4]
     labels = [ln.get_label() for ln in lines]

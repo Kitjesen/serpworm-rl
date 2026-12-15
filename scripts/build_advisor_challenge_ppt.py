@@ -19,7 +19,7 @@ from typing import Any
 from PIL import Image
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.shapes import MSO_SHAPE, MSO_SHAPE_TYPE
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 
@@ -31,8 +31,9 @@ SRC_PPTX = Path(
 OUT_PPTX = ROOT / 'runs' / 'reports' / '挑战一：仿生机器人本体设计_庞泓森最新版.pptx'
 DATA_DIR = ROOT / 'runs' / 'advisor_ppt_2026'
 CARD_DIR = DATA_DIR / 'visual_cards_v3'
+V2_TERRAIN_DIR = ROOT / 'runs' / 'demos' / 'four_terrains_v2'
 PREVIEW_DIR = DATA_DIR / 'ppt_slides_preview'
-ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\af2331aa-fed3-417b-91eb-a819ea61cc1e')
+ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201')
 
 C_NAVY = RGBColor(0x00, 0x20, 0x60)
 C_BANNER = RGBColor(0x00, 0x33, 0x99)
@@ -141,10 +142,10 @@ def _add_visual_card(
     img_path: Path,
     metric_badge: str,
     caption_runs: list[tuple[str, bool]],
-    header_h: float = 0.40,
-    badge_h: float = 0.29,
-    caption_h: float = 0.68,
-    pad: float = 0.06,
+    header_h: float = 0.38,
+    badge_h: float = 0.28,
+    caption_h: float = 0.64,
+    pad: float = 0.04,
 ) -> None:
     # Card body rectangle
     body = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(x), Inches(y), Inches(w), Inches(h))
@@ -217,7 +218,7 @@ def _add_visual_card(
     brun = bp.add_run()
     brun.text = metric_badge
     brun.font.name = FONT_CN
-    brun.font.size = Pt(10.0)
+    brun.font.size = Pt(10.5)
     brun.font.bold = True
     brun.font.color.rgb = C_NAVY
 
@@ -237,7 +238,7 @@ def _add_visual_card(
         r = cp.add_run()
         r.text = seg_txt
         r.font.name = FONT_CN
-        r.font.size = Pt(11.4)
+        r.font.size = Pt(11.5)
         r.font.bold = is_hi
         r.font.color.rgb = C_CRIMSON if is_hi else C_SLATE
 
@@ -312,7 +313,7 @@ def _qa_check_ppt(prs: Presentation) -> None:
                     raise AssertionError(f'Slide {idx} stray bottom box not cleaned!')
                 for f in forbidden:
                     assert f not in t, f'Slide {idx} still contains placeholder {f!r} in {t!r}'
-        if idx >= 4:
+        if 4 <= idx <= 6:
             # Verify 3 equal-width cards non-overlapping horizontally & clear of bottom banner
             cards = [
                 sh for sh in slide.shapes
@@ -323,6 +324,16 @@ def _qa_check_ppt(prs: Presentation) -> None:
             assert c0.left.inches + c0.width.inches < c1.left.inches, f'Slide {idx} cards 1-2 overlap!'
             assert c1.left.inches + c1.width.inches < c2.left.inches, f'Slide {idx} cards 2-3 overlap!'
             assert all(c.top.inches + c.height.inches < 6.42 for c in (c0, c1, c2)), f'Slide {idx} card overlaps bottom banner!'
+        elif idx == 7:
+            cards = [
+                sh for sh in slide.shapes
+                if sh.shape_type == MSO_SHAPE.RECTANGLE and sh.width.inches > 5.5 and sh.height.inches > 2.0
+            ]
+            assert len(cards) == 4, f'Slide 7 expected 4 video cards, found {len(cards)}'
+            for c in cards:
+                assert c.top.inches + c.height.inches < 6.42, 'Slide 7 video card overlaps bottom banner!'
+            media_cnt = sum(1 for sh in slide.shapes if sh.shape_type == MSO_SHAPE_TYPE.MEDIA)
+            assert media_cnt == 4, f'Slide 7 expected 4 embedded MP4 media shapes, found {media_cnt}'
 
 
 def _export_slides_via_powerpoint(pptx_path: Path, out_dir: Path) -> list[Path]:
@@ -342,14 +353,14 @@ try {{
     $pp = New-Object -ComObject PowerPoint.Application
     $pres = $pp.Presentations.Open("{str(tmp_pptx.resolve())}", -1, 0, -1)
     $pres.Export("{str(out_dir.resolve())}", "PNG", 1920, 1080)
-    $pres.Close()
+    try {{ $pres.Close() }} catch {{}}
     $pres = $null
     $presDirect = $pp.Presentations.Open("{str(pptx_path.resolve())}", -1, 0, -1)
     Write-Host ("Direct COM Open OK: slides=" + $presDirect.Slides.Count)
 }} finally {{
-    if ($pres -ne $null) {{ $pres.Close() }}
-    if ($presDirect -ne $null) {{ $presDirect.Close() }}
-    if ($pp -ne $null) {{ $pp.Quit() }}
+    if ($pres -ne $null) {{ try {{ $pres.Close() }} catch {{}} }}
+    if ($presDirect -ne $null) {{ try {{ $presDirect.Close() }} catch {{}} }}
+    if ($pp -ne $null) {{ try {{ $pp.Quit() }} catch {{}} }}
     Remove-Item -Force -ErrorAction SilentlyContinue "{str(tmp_pptx.resolve())}"
 }}
 """
@@ -376,6 +387,7 @@ def main() -> None:
     arena = json.loads((DATA_DIR / 'route_a_arena_results.json').read_text(encoding='utf-8'))
     p5 = json.loads((DATA_DIR / 'p5_online_adaptation_results.json').read_text(encoding='utf-8'))
     p6 = json.loads((DATA_DIR / 'p6_online_dynamics_results.json').read_text(encoding='utf-8'))
+    v2_summ = json.loads((V2_TERRAIN_DIR / 'serpworm_4terrain_summaries.json').read_text(encoding='utf-8'))
 
     prs = Presentation(str(SRC_PPTX))
 
@@ -411,53 +423,77 @@ def main() -> None:
     xs = (0.37, 4.625, 8.88)
     card_w = 4.08
 
-    # 2. Slide 4: 可迁移的动力学建模 — 从松软沙地/多地形起步的全尺度刚柔可微引擎
+    # 2. Slide 4: 可迁移的动力学建模 — PA12 一体头架四地形耦合与全尺度刚柔可微引擎
     s4 = prs.slides[3]
-    _update_subtitle_textbox(s4, '柔性变形与接触仿真：松软沙地/多地形与全尺度刚柔可微引擎')
+    _update_subtitle_textbox(s4, '柔性变形与接触仿真：PA12 实机四类开阔地形与全尺度刚柔可微引擎')
+    s4_w_n = float(v2_summ['sand']['robot_weight_n'])
+    s4_n_part = int(v2_summ['sand']['n_particles'])
+    s4_n_stones = int(v2_summ['gravel']['n_stones'])
+    s4_n_blades = int(v2_summ['grass']['n_blades'])
+    s4_max_fz_err = max(float(v2_summ[k]['fz_rel_err']) * 100.0 for k in ('sand', 'soil', 'gravel', 'grass'))
+    s4_min_clr = min(float(v2_summ[k]['min_head_clearance_mm']) for k in ('sand', 'soil', 'gravel', 'grass'))
+    s4_servo_span = float(v2_summ['sand']['servo_span_deg'])
+    s4_max_yaw = max(float(v2_summ[k]['max_actual_yaw_deg']) for k in ('sand', 'soil', 'gravel', 'grass'))
+
+    _add_flow_strip(
+        s4,
+        [
+            ('PA12 一体头架 + 48 簧片实机', 1.02),
+            ('舵臂拉绳收缩 + 蛇形摆动耦合', 1.08),
+            (f'四类开阔地形与 {s4_w_n:.2f} N 力学标定', 1.00),
+            ('可微伴随本体协同进化', 0.90),
+        ],
+        y=1.44,
+        h=0.44,
+    )
     _add_visual_card(
-        s4, x=xs[0], y=1.48, w=card_w, h=4.86,
-        header_text='松软沙地与多地形：全承重颗粒耦合',
+        s4, x=xs[0], y=1.98, w=card_w, h=4.36,
+        header_text='实机四类开阔地形全承重耦合',
         img_path=CARD_DIR / 's4_c1_sand_and_terrains.png',
-        metric_badge='32万颗粒 MPM 误差 0.74% | 漂移降 348×',
+        metric_badge=f'{s4_n_part/1e4:.1f}万颗粒/{s4_n_stones:,}石子/{s4_n_blades:,}草 · |ΔFz|≤{s4_max_fz_err:.2f}%',
         caption_runs=[
-            ('从松软颗粒沙槽 (Bekker R²=0.981) 到坡道碎石，', False),
-            ('ARPC 接触使静置漂移降 348×', True),
-            ('。', False),
+            ('搭载 PA12 一体头架与双牛眼轮，舵臂 ', False),
+            (f'{s4_servo_span:.1f}° 拉绳+蛇形摆动 {s4_max_yaw:.1f}°', True),
+            (' 实现全支撑前行。', False),
         ],
     )
     _add_visual_card(
-        s4, x=xs[1], y=1.48, w=card_w, h=4.86,
-        header_text='大变形刚柔耦合：真机非线性对齐',
+        s4, x=xs[1], y=1.98, w=card_w, h=4.36,
+        header_text='大变形刚柔耦合与真机力学对齐',
         img_path=CARD_DIR / 's4_c2_real_utm_and_soft.png',
-        metric_badge=f'UTM 45mm 42.7 N 吻合 | ν=0.49 抗锁定 {anp_pct:.1f}%',
+        metric_badge=f'UTM 42.7 N 吻合 | ν=0.49 {anp_pct:.1f}% | 头部离地 ≥{s4_min_clr:.1f} mm',
         caption_runs=[
             ('精确复现软化刚度 ', False),
             ('(7×纠偏)', True),
-            (' 与双拉绳大变形，耦合挤压弹性体/织物帘防穿透。', False),
+            (f' 与双拉绳大变形，四地形无托底总反力稳态平衡 {s4_w_n:.2f} N。', False),
         ],
     )
     _add_visual_card(
-        s4, x=xs[2], y=1.48, w=card_w, h=4.86,
+        s4, x=xs[2], y=1.98, w=card_w, h=4.36,
         header_text='可微动力学反哺本体协同进化',
         img_path=CARD_DIR / 's4_c3_codesign_and_speed.png',
         metric_badge=f"沙地提速 +332.9% / 能耗 -92.0% | {cg1024['env_steps_per_s']:,.0f} 步/s",
         caption_runs=[
             ('伴随梯度令刚柔参数直接进化，沙地提速 ', False),
             ('+332.9%、降耗 92%', True),
-            (f'；吞吐达 MuJoCo {spd_x:.1f}×。', False),
+            (f'；吞吐达对比基线 {spd_x:.1f}×。', False),
         ],
     )
     _add_bottom_banner(
         s4,
-        '动力学核心价值：打通「松软沙地/多地形耦合(32万颗粒) → 真机大变形对齐(7×纠偏) → 可微协同进化(+333%提速/-92%能耗)」闭环',
+        f'动力学核心价值：打通「PA12实机四地形({s4_w_n:.2f} N/|ΔFz|≤{s4_max_fz_err:.2f}%) → UTM对齐(7×纠偏) → 可微进化(+333%提速/-92%能耗)」闭环',
     )
     s4.notes_slide.notes_text_frame.text = (
-        '【汇报要点 — 第4页：柔性变形与接触仿真（从松软沙地与多地形起步的刚柔耦合可微引擎）】\n'
-        '1. 左栏（一切从松软沙地与多地形真实接触开始）：基于 32 万颗粒 Drucker-Prager MLS-MPM 沙槽实现整机无伪托底承重（沉陷 Bekker R²=0.981、承载误差仅 0.74%），'
-        '并在统一 GPU 内核扩展到硬地、高阻地毯、6° 混凝土坡道及碎石过渡地形，ARPC 半隐式接触将静置滑移较显式 Kelvin 降低 348×。\n'
-        '2. 中栏（大变形刚柔耦合与真机精准对齐）：以几何刚度 Cosserat 柔性梁+精确夹持对齐万能试验机 45.0 mm 压载（实测 42.7 vs 仿真 42.7 N，消除旧线性默认 6.1 N 的 7× 偏差，'
-        f"精准复现 1.92→0.77 N/mm 非线性软化刚度）与光学平台双拉绳（36.8 vs 37.2 mm）；同步耦合挤压弹性体壁/织物帘，ANP 克服 ν=0.49 锁定（{anp_pct:.1f}%）、VF+EE 稳托 10.88 N 锐刃、10× 质量比误差 <{max_ang_mom:.2e}。\n"
-        f"3. 右栏（可微动力学反哺本体协同进化）：沿解析物理梯度自动演化钢片厚度、预弯弓高与轮距，393k 纯 MPM 沙槽交叉验证提速 +332.9%、CoT 降低 92.0%；RTX 5060 CUDAGraph 达 {cg1024['env_steps_per_s']:,.2f} 步/s（{cg1024['peak_vram_mb']:.2f} MB，{spd_x:.1f}× MuJoCo 8T）。"
+        '【汇报要点 — 第4页：柔性变形与接触仿真（PA12 一体头架六节实机四地形耦合与刚柔可微引擎）】\n'
+        f'1. 左栏（实机四类开阔地形全承重真实接触）：基于最新版 PA12 一体打印头架（含双 CY-15A 牛眼轮与 48 簧片结构），'
+        f'以 5.066 s 全时程在干沙（{s4_n_part:,} 颗粒，+{v2_summ["sand"]["forward_distance_m"]*100:.1f} cm）、'
+        f'湿黏土（+{v2_summ["soil"]["forward_distance_m"]*100:.1f} cm）、'
+        f'3D 碎石滩（{s4_n_stones:,} 颗砾石，+{v2_summ["gravel"]["forward_distance_m"]*100:.1f} cm）'
+        f'及活体草地（{s4_n_blades:,} 株草叶，+{v2_summ["grass"]["forward_distance_m"]*100:.1f} cm）实现无托底真实全承重行走；'
+        f'舵臂拉绳转角 {s4_servo_span:.1f}° 驱动腔体收缩并耦合中间 5 个蛇形摆动关节（最大实测转角 {s4_max_yaw:.1f}°），全程 |ΔFz| ≤ {s4_max_fz_err:.2f}%。\n'
+        '2. 中栏（大变形刚柔耦合与真机力学对齐）：以几何刚度柔性梁对齐万能试验机 45.0 mm 压载（42.7 vs 42.7 N，消除旧线性默认 7× 偏差，'
+        f'精准复现 1.92→0.77 N/mm 非线性软化刚度）与光学平台双拉绳（36.8 vs 37.2 mm），四地形总支撑力稳态围绕 {s4_w_n:.2f} N，头部最低离地 ≥ {s4_min_clr:.1f} mm。\n'
+        f"3. 右栏（可微动力学反哺本体协同进化）：沿解析物理梯度自动演化钢片厚度、预弯弓高与轮距，沙槽提速 +332.9%、能耗降低 92.0%；吞吐达 {cg1024['env_steps_per_s']:,.2f} 步/s。"
     )
 
     # 3. Slide 5: 跨场景自主协同控制 — 刚柔机器人在线适应
@@ -585,6 +621,153 @@ def main() -> None:
     )
 
     OUT_PPTX.parent.mkdir(parents=True, exist_ok=True)
+    # 5. Slide 7: 实机四类开阔地形可播放视频展示
+    s7 = prs.slides.add_slide(prs.slides[3].slide_layout)
+    t_box = s7.shapes.add_textbox(Inches(1.84), Inches(0.17), Inches(9.80), Inches(0.59))
+    ttf = t_box.text_frame
+    ttf.word_wrap = False
+    ttf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    tp = ttf.paragraphs[0]
+    tp.alignment = PP_ALIGN.CENTER
+    tr = tp.add_run()
+    tr.text = '可迁移的动力学建模 · 实机仿真演示'
+    tr.font.name = FONT_CN
+    tr.font.size = Pt(34)
+    tr.font.bold = True
+    tr.font.color.rgb = RGBColor(0x00, 0x00, 0x00)
+
+    nb = s7.shapes.add_textbox(Inches(10.27), Inches(0.48), Inches(2.95), Inches(0.40))
+    ntf = nb.text_frame
+    ntf.vertical_anchor = MSO_ANCHOR.MIDDLE
+    np0 = ntf.paragraphs[0]
+    np0.alignment = PP_ALIGN.RIGHT
+    nrun = np0.add_run()
+    nrun.text = '7'
+    nrun.font.name = FONT_CN
+    nrun.font.size = Pt(14)
+    nrun.font.bold = True
+    nrun.font.color.rgb = RGBColor(0x00, 0x00, 0x00)
+
+    _update_subtitle_textbox(s7, 'PA12 一体头架六节刚柔机器人：舵臂拉绳收缩与蛇形摆动实机演示')
+
+    video_specs = [
+        (
+            'sand', 0.37, 1.48,
+            f"① 干燥松散沙地 ({v2_summ['sand']['n_particles']:,} 颗粒)",
+            V2_TERRAIN_DIR / 'terrain_sand_demo.mp4',
+            V2_TERRAIN_DIR / 'terrain_sand_closeup.png',
+            f"轮辙深 {v2_summ['sand']['rut_depth_mm']:.1f} mm · 无托底",
+        ),
+        (
+            'soil', 6.77, 1.48,
+            f"② 湿润黏性土地 ({v2_summ['soil']['n_particles']:,} 颗粒)",
+            V2_TERRAIN_DIR / 'terrain_soil_demo.mp4',
+            V2_TERRAIN_DIR / 'terrain_soil_closeup.png',
+            f"沉陷 {v2_summ['soil']['rut_depth_mm']:.1f} mm · 零滑移",
+        ),
+        (
+            'gravel', 0.37, 3.96,
+            f"③ 全域 3D 碎石滩 ({v2_summ['gravel']['n_stones']:,} 颗砾石)",
+            V2_TERRAIN_DIR / 'terrain_gravel_demo.mp4',
+            V2_TERRAIN_DIR / 'terrain_gravel_closeup.png',
+            f"{v2_summ['gravel']['n_stones_moved_gt_5mm']:,} 石滚 >5mm ({v2_summ['gravel']['mean_stone_rot_deg']:.1f}°)",
+        ),
+        (
+            'grass', 6.77, 3.96,
+            f"④ 弹性草地与根系层 ({v2_summ['grass']['n_blades']:,} 株草叶)",
+            V2_TERRAIN_DIR / 'terrain_grass_demo.mp4',
+            V2_TERRAIN_DIR / 'terrain_grass_closeup.png',
+            f"草叶回弹 {v2_summ['grass']['wake_elastic_recovery_pct']:.1f}% · 稳推进",
+        ),
+    ]
+    vc_w, vc_h, vhdr_h = 6.19, 2.40, 0.34
+    for vkey, vx, vy, vtitle, mp4_p, poster_p, v_inter in video_specs:
+        vs = v2_summ[vkey]
+        card = s7.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(vx), Inches(vy), Inches(vc_w), Inches(vc_h))
+        card.fill.solid()
+        card.fill.fore_color.rgb = C_WHITE
+        card.line.color.rgb = C_BORDER
+        card.line.width = Pt(1.25)
+
+        vhdr = s7.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(vx), Inches(vy), Inches(vc_w), Inches(vhdr_h))
+        vhdr.fill.solid()
+        vhdr.fill.fore_color.rgb = C_NAVY
+        vhdr.line.color.rgb = C_TEAL
+        vhdr.line.width = Pt(1.25)
+        htf = vhdr.text_frame
+        htf.word_wrap = False
+        htf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        hp = htf.paragraphs[0]
+        hp.alignment = PP_ALIGN.CENTER
+        hrun = hp.add_run()
+        hrun.text = f"{vtitle}  ·  前移 +{vs['forward_distance_m']*100:.1f} cm"
+        hrun.font.name = FONT_CN
+        hrun.font.size = Pt(12.5)
+        hrun.font.bold = True
+        hrun.font.color.rgb = C_WHITE
+
+        body_y = vy + vhdr_h + 0.05
+        s7.shapes.add_movie(
+            str(mp4_p),
+            Inches(vx + 0.06),
+            Inches(body_y),
+            width=Inches(3.48),
+            height=Inches(1.96),
+            poster_frame_image=str(poster_p),
+            mime_type='video/mp4',
+        )
+
+        mbox = s7.shapes.add_shape(
+            MSO_SHAPE.RECTANGLE, Inches(vx + 3.60), Inches(body_y), Inches(2.52), Inches(1.96)
+        )
+        mbox.fill.solid()
+        mbox.fill.fore_color.rgb = C_PILL_BG
+        mbox.line.color.rgb = C_PILL_BORDER
+        mbox.line.width = Pt(0.75)
+        mtf = mbox.text_frame
+        mtf.word_wrap = True
+        mtf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        mtf.margin_left = Inches(0.08)
+        mtf.margin_right = Inches(0.06)
+        mtf.margin_top = Inches(0.04)
+        mtf.margin_bottom = Inches(0.04)
+        lines = [
+            ('5.0 s 前移：', f"+{vs['forward_distance_m']*100:.1f} cm", True),
+            ('垂向反力：', f"{vs['mean_total_fz_n']:.2f} / {vs['robot_weight_n']:.2f} N (|{vs['fz_rel_err']*100:.2f}%|)", False),
+            ('拉绳 / 摆动：', f"舵臂 {vs['servo_span_deg']:.0f}° · 关节 ±{vs['max_actual_yaw_deg']:.1f}°", False),
+            ('头部离地：', f"≥ {vs['min_head_clearance_mm']:.1f} mm", True),
+            ('地面响应：', v_inter, False),
+        ]
+        for l_i, (k_txt, v_txt, hi) in enumerate(lines):
+            p_l = mtf.paragraphs[0] if l_i == 0 else mtf.add_paragraph()
+            p_l.alignment = PP_ALIGN.LEFT
+            p_l.line_spacing = 1.18
+            rk = p_l.add_run()
+            rk.text = k_txt
+            rk.font.name = FONT_CN
+            rk.font.size = Pt(9.8)
+            rk.font.bold = True
+            rk.font.color.rgb = C_SLATE
+            rv = p_l.add_run()
+            rv.text = v_txt
+            rv.font.name = FONT_CN
+            rv.font.size = Pt(9.8)
+            rv.font.bold = hi
+            rv.font.color.rgb = C_CRIMSON if hi else C_NAVY
+
+    _add_bottom_banner(
+        s7,
+        f'全承重实机仿真验证：整机 {s4_w_n:.2f} N 在四类地形稳定运行（|ΔFz|≤{s4_max_fz_err:.2f}%），舵臂拉绳+蛇形摆动防倾覆，头部离地 ≥{s4_min_clr:.1f} mm',
+    )
+    s7.notes_slide.notes_text_frame.text = (
+        '【汇报要点 — 第7页：PA12 一体头架六节实机四类开阔地形可播放演示】\n'
+        '本页内置四路高分辨率全时程追踪视频（点击封面即可播放）：\n'
+        f"1. 干沙：{v2_summ['sand']['n_particles']:,} 颗粒，前移 +{v2_summ['sand']['forward_distance_m']*100:.1f} cm，|ΔFz| {v2_summ['sand']['fz_rel_err']*100:.2f}%。\n"
+        f"2. 湿黏土：{v2_summ['soil']['n_particles']:,} 颗粒，前移 +{v2_summ['soil']['forward_distance_m']*100:.1f} cm，|ΔFz| {v2_summ['soil']['fz_rel_err']*100:.2f}%。\n"
+        f"3. 3D 碎石：{v2_summ['gravel']['n_stones']:,} 颗离散卵石，{v2_summ['gravel']['n_stones_moved_gt_5mm']:,} 颗产生 >5 mm 滚动迁移，前移 +{v2_summ['gravel']['forward_distance_m']*100:.1f} cm，|ΔFz| {v2_summ['gravel']['fz_rel_err']*100:.2f}%。\n"
+        f"4. 活体草地：{v2_summ['grass']['n_blades']:,} 株柔草，前移 +{v2_summ['grass']['forward_distance_m']*100:.1f} cm，尾迹回弹 {v2_summ['grass']['wake_elastic_recovery_pct']:.1f}%。"
+    )
+
     prs.save(str(OUT_PPTX))
     print(f'[PPTX Saved] {OUT_PPTX}', flush=True)
 
