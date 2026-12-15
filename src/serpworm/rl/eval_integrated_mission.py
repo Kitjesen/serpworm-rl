@@ -140,9 +140,10 @@ def evaluate_integrated_mission(
     p2_ex_x, p2_ex_y = geom['p2_exit']
     mpath: PresetPath = geom['mission_path']
 
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=1, hardware=hw, task=task, dr=DomainRandConfig(enabled=False),
-        device=device, plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        device=device, plate_solver=eff_solver,
         noise=True, forced_regime=0, rom_tangent_interval=rom_tangent_interval,
     )
     model = build_autonomous_model_from_ckpt(ckpt, device=device)
@@ -155,6 +156,8 @@ def evaluate_integrated_mission(
     # Start with Pipe #1 active
     env.c.pipe_cfg[0] = torch.tensor(pipe1, device=device, dtype=env.dtype)
     env.regime_id[0] = 3
+    if hasattr(env.c, 'sync_env_params'):
+        env.c.sync_env_params(torch.ones(1, device=device, dtype=torch.bool))
     if env.include_path_obs:
         env.path_active.fill_(False)
         env.path_history.zero_()
@@ -238,6 +241,8 @@ def evaluate_integrated_mission(
                 env.c.pipe_cfg[0] = torch.tensor(pipe2, device=device, dtype=env.dtype)
                 env.regime_id[0] = 7
                 active_pipe_id = 2
+                if hasattr(env.c, 'sync_env_params'):
+                    env.c.sync_env_params(torch.ones(1, device=device, dtype=torch.bool))
 
             # Determine active mission stage & physical terrain / oil slick / vision blackout
             if hx > -2.38:
@@ -268,6 +273,8 @@ def evaluate_integrated_mission(
                 elif want_terr == 'gravel':
                     env._apply_terrain_ids(m_all, torch.tensor([3], device=device, dtype=torch.long))
                     env.c.ground_geom[0] = torch.tensor([0.012, -0.010, 0.009, 20.0, 20.0], device=device, dtype=env.dtype)
+                if hasattr(env.c, 'sync_env_params'):
+                    env.c.sync_env_params(m_all)
                 terrain_state = want_terr
 
             # Oil-slick friction drop inside Pipe #1 mid-section
@@ -276,9 +283,13 @@ def evaluate_integrated_mission(
                 s1, _ = pipe_arc_progress_np(p_head, pipe1)
                 cur_mu = float(oil_mu) if (0.65 <= s1 <= 1.35) else nom_mu
                 env.c.wheel_mu[0].fill_(cur_mu)
+                if hasattr(env.c, 'sync_env_params'):
+                    env.c.sync_env_params(m_all)
             elif terrain_state == 'hard':
                 env.c.wheel_mu[0].fill_(nom_mu)
                 cur_mu = nom_mu
+                if hasattr(env.c, 'sync_env_params'):
+                    env.c.sync_env_params(m_all)
             mu_hist[k] = cur_mu
 
             # Pose measurement & localization mode per stage
@@ -428,7 +439,7 @@ def main(argv=None) -> None:
     p.add_argument('checkpoint', type=Path)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--seconds', type=float, default=115.0)
-    p.add_argument('--plate-solver', choices=('rom_cuda', 'fused_cuda', 'segment_lu'), default='rom_cuda')
+    p.add_argument('--plate-solver', choices=('rom_cuda', 'rom_torch', 'rom_rust', 'fused_cuda', 'segment_lu'), default='rom_cuda')
     p.add_argument('--save-traj', action=argparse.BooleanOptionalAction, default=True)
     args = p.parse_args(argv)
     res = evaluate_integrated_mission(

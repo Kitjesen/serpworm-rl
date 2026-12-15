@@ -3,6 +3,7 @@ batched environment resets, finite-group equivariant PPO, and Rust FFI backend f
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -15,14 +16,17 @@ import torch
 from flexgraph import (
     ALL_V2_C_ABI_SYMBOLS,
     BUILTIN_ARCHETYPES,
+    CORE_ARCHETYPES,
     ComposableSDFWorld,
     FiniteGroupEquivariantWrapper,
     FlexGraphEnv,
     FlexGraphPPOTrainer,
     FlexGraphTrainConfig,
+    FlexWMConfig,
     HeightFieldSDF,
     RustGraphSolverBackend,
     TokenRunningNorm,
+    TokenizedFlexWMActorCritic,
     TokenizedHIMDreamWaQ,
     TokenizedPolicyConfig,
     V2_C_ABI_SYMBOLS,
@@ -30,6 +34,7 @@ from flexgraph import (
     build_archetype,
     build_bristle_worm_graph,
     build_flexspine_crawler_graph,
+    build_quadruped_flex_spine_graph,
     build_serpworm_graph,
     build_tendon_endoscope_graph,
     compute_gae,
@@ -41,7 +46,10 @@ from flexgraph import (
     graph_to_rust_ir_dict,
     graph_to_rust_ir_json,
     load_flexgraph_ffi,
+    make_c3_radial_symmetry,
     make_z2_bilateral_symmetry,
+    make_z2xz2_bidirectional_symmetry,
+    parse_morphologies,
     world_to_ffi_config_dict,
 )
 from flexgraph.policy import apply_signed_perm
@@ -458,13 +466,24 @@ def test_equivariant_wrapper_multi_morphology_rollout(tmp_path: Path):
 
 
 def test_all_builtin_archetypes_construct_cleanly():
-    assert set(BUILTIN_ARCHETYPES) == {
+    expected_core = {
         'serpworm_N3',
         'serpworm_N5',
         'bristle_worm',
         'tendon_endoscope',
         'flexspine_crawler',
     }
+    expected_gen = {
+        'tensegrity_6bar',
+        'soft_octopus_arm',
+        'rigid_flex_grid',
+        'tendon_soft_gripper',
+        'quadruped_flex_spine',
+    }
+    assert set(CORE_ARCHETYPES) == expected_core
+    assert set(BUILTIN_ARCHETYPES) == expected_core | expected_gen
+    assert parse_morphologies('core') == CORE_ARCHETYPES
+    assert parse_morphologies('all') == BUILTIN_ARCHETYPES
     for name in BUILTIN_ARCHETYPES:
         g, w = build_archetype(name, elements_per_beam=4)
         assert len(g.bodies) >= 2 and len(g.actuators) >= 4
@@ -821,3 +840,235 @@ def test_unified_v2_36_symbols_and_v2_ffi_config():
     sim_v2.step(torch.tensor([[0.4, -0.4, 0.4, -0.4]] * 2, dtype=torch.float64), steps=10)
     assert not bool(sim_v2.failed.item()) and torch.isfinite(sim_v2.x).all()
     sim_v2.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Symmetry Breaking Fix, Shared Eval+Aux Pass, and Monotonic Resume
+# ---------------------------------------------------------------------------
+def test_z2_symmetry_preserves_yaw_steering_and_equivariance(tmp_path: Path):
+    torch.manual_seed(41)
+    g = build_quadruped_flex_spine_graph(elements_per_spine=3)
+    assert g.symmetry is not None
+    env = FlexGraphEnv(g, batch=1, substeps_per_policy=2, history_len=4, backend='python')
+    tok_f, glob_f, mask = env.reset()
+    tok = tok_f.double()
+    glob = glob_f.double()
+
+    cfg = TokenizedPolicyConfig(d_tok=8, d_glob=9, d_model=16, n_heads=4, n_attn_layers=1)
+    base = TokenizedHIMDreamWaQ(cfg).double().eval()
+    eq = FiniteGroupEquivariantWrapper(base, g.symmetry, auto_glob_transforms=True).double().eval()
+
+    glob_pos = glob.clone()
+    glob_pos[..., 6:9] = torch.tensor([0.5, +1.0, 0.0], dtype=torch.float64)
+    glob_neg = glob.clone()
+    glob_neg[..., 6:9] = torch.tensor([0.5, -1.0, 0.0], dtype=torch.float64)
+
+    with torch.no_grad():
+        # (a) Exact <1e-11 Z2 equivariance on real quadruped_flex_spine tokens (rest and asymmetric)
+        out_pos = eq(tok, glob_pos, mask)
+        tg, gg, mg = eq.transform_inputs(tok, glob_pos, 1, mask)
+        out_g = eq(tg, gg, mg)
+        expected = apply_signed_perm(out_pos.action_mean, eq.act_perms[1], eq.act_signs[1].double(), dim=-1)
+        assert float((out_g.action_mean - expected).abs().max().item()) < 1e-11
+        assert torch.equal(tg[..., :4], tok[..., :4])
+
+        tok_asym = tok.clone()
+        tok_asym[..., 4:8] = torch.randn_like(tok_asym[..., 4:8])
+        out_a0 = eq(tok_asym, glob_pos, mask)
+        ta1, ga1, ma1 = eq.transform_inputs(tok_asym, glob_pos, 1, mask)
+        out_a1 = eq(ta1, ga1, ma1)
+        expected_a1 = apply_signed_perm(out_a0.action_mean, eq.act_perms[1], eq.act_signs[1].double(), dim=-1)
+        assert float((out_a1.action_mean - expected_a1).abs().max().item()) < 1e-11
+
+        # (b) Toggling cmd[:, 1] (+1.0 vs -1.0 yaw rate) yields non-zero opposite steering changes
+        out_neg = eq(tok, glob_neg, mask)
+        diff = out_pos.action_mean - out_neg.action_mean
+        assert float(diff.abs().max().item()) > 1e-4
+        hip_knee = [1, 2, 4, 5, 7, 8, 10, 11]
+        assert float(diff[:, hip_knee].abs().max().item()) > 1e-4
+        assert float((out_neg.action_mean - expected).abs().max().item()) < 1e-11
+
+    # Verify Z2xZ2 180-deg rotation keeps cmd_wz invariant, C3 keeps cmd invariant, PathTracking [9:12] flips on det<0
+    g_z22 = make_z2xz2_bidirectional_symmetry(2)
+    eq_z22 = FiniteGroupEquivariantWrapper(
+        TokenizedHIMDreamWaQ(TokenizedPolicyConfig(d_glob=13, d_model=8, n_heads=2, n_attn_layers=1)),
+        g_z22,
+        auto_glob_transforms=True,
+    )
+    tok_z = torch.randn(1, 4, len(g_z22.act_perms[0]), 8)
+    glob_z = torch.randn(1, 4, 13)
+    _, gg_r180, _ = eq_z22.transform_inputs(tok_z, glob_z, 2)  # 180-deg rot (det=+1)
+    assert torch.allclose(gg_r180[..., 6], -glob_z[..., 6])
+    assert torch.allclose(gg_r180[..., 7], glob_z[..., 7])
+    assert torch.allclose(gg_r180[..., 9:13], glob_z[..., 9:13])
+    _, gg_lr, _ = eq_z22.transform_inputs(tok_z, glob_z, 1)    # L-R mirror (det=-1)
+    assert torch.allclose(gg_lr[..., 9:12], -glob_z[..., 9:12])
+    assert torch.allclose(gg_lr[..., 12], glob_z[..., 12])
+
+    g_c3 = make_c3_radial_symmetry(3, leading_invariant=1)
+    eq_c3 = FiniteGroupEquivariantWrapper(
+        TokenizedHIMDreamWaQ(TokenizedPolicyConfig(d_model=8, n_heads=2, n_attn_layers=1)),
+        g_c3,
+        auto_glob_transforms=True,
+    )
+    _, gg_c3, _ = eq_c3.transform_inputs(torch.randn(1, 4, 4, 8), glob_f, 1)
+    assert torch.allclose(gg_c3[..., 6:9], glob_f[..., 6:9])
+
+    # Verify transform_priv and trainer._compute_symmetry_reg use fixed [0:4] anchor and device buffers cleanly
+    priv = torch.arange(16, dtype=torch.float32)[None]
+    priv_g = eq.transform_priv(priv.double(), 1)
+    expected_priv_signs = torch.tensor(
+        [1.0, -1.0, 1.0, -1.0, 1.0, -1.0] + [1.0] * 10, dtype=torch.float64
+    )
+    assert torch.allclose(priv_g, priv.double() * expected_priv_signs[None])
+
+    t_cfg = FlexGraphTrainConfig(
+        morphologies=('quadruped_flex_spine',),
+        envs_per_morph=2,
+        horizon=2,
+        rollouts=1,
+        epochs=1,
+        minibatches=1,
+        history_len=4,
+        substeps_per_policy=2,
+        elements_per_beam=3,
+        symmetry_reg_coef=0.15,
+        device='cpu',
+        backend='python',
+        policy=TokenizedPolicyConfig(d_model=16, n_heads=4, n_attn_layers=1),
+    )
+    trainer = FlexGraphPPOTrainer(t_cfg, out_dir=tmp_path / 'sym_reg')
+    try:
+        tok_r, glob_r, mask_r, priv_r = trainer.obs_cache['quadruped_flex_spine']
+        raw_loc, _, val, fwd = trainer.policy.raw_actor_critic(tok_r, glob_r, active_mask=mask_r, priv=priv_r)
+        s_loss = trainer._compute_symmetry_reg(
+            'quadruped_flex_spine', tok_r, glob_r, mask_r, priv_r, raw_loc, val, fwd.est_pred
+        )
+        assert torch.isfinite(s_loss) and float(s_loss.item()) >= 0.0
+    finally:
+        trainer.close()
+
+
+def test_evaluate_actions_and_aux_matches_separate_calls():
+    torch.manual_seed(53)
+    B, H, N = 6, 8, 6
+    tok = torch.randn(B, H, N, 8)
+    glob = torch.randn(B, H, 9)
+    mask = torch.ones((B, N), dtype=torch.bool)
+    mask[0, 1] = False
+    mask[3, 4] = False
+    priv = torch.randn(B, 16)
+    lat = torch.randn(B, N).clamp(-3.0, 3.0)
+    nglob = torch.randn(B, 6)
+    est = torch.randn(B, 7)
+    risk_t = torch.rand(B)
+    rew_t = torch.randn(B)
+
+    # 1. TokenRunningNorm sync-free flags, masking, and checkpoint load_state_dict flag restoration
+    norm = TokenRunningNorm(d_tok=8, d_glob=9, d_priv=16, tok_norm_start=4)
+    assert not norm._has_tok_stats and not norm._has_glob_stats and not norm._has_priv_stats
+    assert torch.equal(norm.normalize_tokens(tok), tok)
+    norm.train()
+    dirty_tok = tok.clone()
+    dirty_tok[0, :, 1, 4:] = float('nan')
+    norm.update(dirty_tok, glob, active_mask=mask, priv=priv)
+    assert norm._has_tok_stats and norm._has_glob_stats and norm._has_priv_stats
+    assert float(norm.tok_count.item()) == float(B * N - 2)
+    out_tok = norm.normalize_tokens(tok)
+    assert torch.equal(out_tok[..., :4], tok[..., :4])
+    assert torch.isfinite(out_tok).all()
+
+    norm_restored = TokenRunningNorm(d_tok=8, d_glob=9, d_priv=16, tok_norm_start=4)
+    norm_restored.load_state_dict(norm.state_dict())
+    assert norm_restored._has_tok_stats and norm_restored._has_glob_stats and norm_restored._has_priv_stats
+    assert torch.equal(norm_restored.normalize_tokens(tok), out_tok)
+    assert torch.equal(norm_restored.normalize_glob(glob), norm.normalize_glob(glob))
+    assert torch.equal(norm_restored.normalize_priv(priv), norm.normalize_priv(priv))
+
+    # 2. TokenizedHIMDreamWaQ and TokenizedFlexWMActorCritic (+ equivariant wrappers)
+    him_cfg = TokenizedPolicyConfig(d_model=16, n_heads=4, n_attn_layers=1)
+    wm_cfg = FlexWMConfig(d_model=16, n_heads=4, n_attn_layers=1, deter_dim=32, stoch_dim=8)
+    grp = make_z2_bilateral_symmetry(2)  # N_act = 5 (2*2 + 1)
+    tok5 = tok[:, :, :5, :]
+    mask5 = mask[:, :5]
+    lat5 = lat[:, :5]
+
+    models_and_inputs = [
+        (TokenizedHIMDreamWaQ(him_cfg).eval(), tok, mask, lat),
+        (TokenizedFlexWMActorCritic(wm_cfg).eval(), tok, mask, lat),
+        (FiniteGroupEquivariantWrapper(TokenizedHIMDreamWaQ(him_cfg), grp, auto_glob_transforms=True).eval(), tok5, mask5, lat5),
+        (FiniteGroupEquivariantWrapper(TokenizedFlexWMActorCritic(wm_cfg), grp, auto_glob_transforms=True).eval(), tok5, mask5, lat5),
+    ]
+    for model, t_in, m_in, l_in in models_and_inputs:
+        with torch.no_grad():
+            ev_sep = model.evaluate_actions(t_in, glob, l_in, active_mask=m_in, priv=priv)
+            aux_sep = model.compute_aux_losses(
+                t_in, glob, next_glob_sens=nglob, est_target=est, active_mask=m_in,
+                risk_target=risk_t, reward_target=rew_t,
+            )
+            ev_comb, aux_comb = model.evaluate_actions_and_aux(
+                t_in, glob, l_in, nglob, est, active_mask=m_in, priv=priv,
+                risk_target=risk_t, reward_target=rew_t,
+            )
+        assert float((ev_comb.log_prob - ev_sep.log_prob).abs().max().item()) < 1e-5
+        assert float((ev_comb.entropy - ev_sep.entropy).abs().max().item()) < 1e-5
+        assert float((ev_comb.value - ev_sep.value).abs().max().item()) < 1e-5
+        assert float((ev_comb.raw_loc - ev_sep.raw_loc).abs().max().item()) < 1e-5
+        assert float((ev_comb.std - ev_sep.std).abs().max().item()) < 1e-5
+        assert float((ev_comb.forward_out.action_mean - ev_sep.forward_out.action_mean).abs().max().item()) < 1e-5
+        assert float((ev_comb.forward_out.est_pred - ev_sep.forward_out.est_pred).abs().max().item()) < 1e-5
+        for k, v in aux_sep.items():
+            assert float((aux_comb[k] - v).abs().max().item()) < 1e-5
+
+
+def test_resume_preserves_progress_history_and_monotonic_fault_prob(tmp_path: Path):
+    run_dir = tmp_path / 'resume_run'
+    cfg = FlexGraphTrainConfig(
+        morphologies=('serpworm_N3',),
+        envs_per_morph=2,
+        horizon=4,
+        rollouts=2,
+        epochs=1,
+        minibatches=2,
+        substeps_per_policy=2,
+        history_len=4,
+        elements_per_beam=4,
+        fault_prob_start=0.0,
+        fault_prob_end=0.6,
+        fault_warmup_frac=0.0,
+        eval_every=2,
+        eval_steps=2,
+        save_every=1,
+        device='cpu',
+        backend='python',
+        seed=23,
+        policy=TokenizedPolicyConfig(d_model=16, n_heads=4, n_attn_layers=1),
+    )
+    t1 = FlexGraphPPOTrainer(cfg, out_dir=run_dir)
+    s1 = t1.train()
+    assert s1['rollouts_completed'] == 2
+    assert len(t1.progress_history) == 2
+    t1.close()
+
+    t2 = FlexGraphPPOTrainer(replace(cfg, rollouts=2), out_dir=run_dir, resume=run_dir / 'latest.pt')
+    try:
+        s2 = t2.train()
+        assert s2['rollouts_completed'] == 2
+        assert len(t2.progress_history) == 4
+        assert [r['rollout'] for r in t2.progress_history] == [1, 2, 3, 4]
+        fprobs = [r['fault_prob'] for r in t2.progress_history]
+        assert all(fprobs[i] <= fprobs[i + 1] for i in range(len(fprobs) - 1)), f'Non-monotonic fault_prob: {fprobs}'
+        assert fprobs[1] == pytest.approx(0.6, abs=1e-4)
+        assert fprobs[2] >= 0.6 - 1e-4 and fprobs[3] >= 0.6 - 1e-4
+        prog = json.loads((run_dir / 'progress.json').read_text(encoding='utf-8'))
+        assert len(prog['history']) == 4
+    finally:
+        t2.close()
+
+    # Rollouts=0 should not raise IndexError on empty progress_history
+    t0 = FlexGraphPPOTrainer(replace(cfg, rollouts=0), out_dir=tmp_path / 'zero_rollouts')
+    try:
+        s0 = t0.train()
+        assert s0['rollouts_completed'] == 0 and s0['latest'] is None
+    finally:
+        t0.close()

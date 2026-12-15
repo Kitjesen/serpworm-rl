@@ -21,8 +21,9 @@ pub mod spatial;
 pub mod vec;
 
 pub use beam::{
-    beam_frame_transform, beam_local_strain, beam_strain_jacobian, cubic_hermite_midpoint,
-    local_beam_matrices, BeamMaterial, BeamSection, CorotationalFrame,
+    beam_frame_transform, beam_local_strain, beam_strain_jacobian, beam_tangent_stiffness_exact,
+    cubic_hermite_midpoint, local_beam_matrices, local_beam_matrices_with_span, BeamMaterial,
+    BeamSection, CorotationalFrame, CorotationalTangentEval,
 };
 pub use cosserat::{
     compute_bishop_frames, curvature_binormal, der_bending_energy_grad_hess,

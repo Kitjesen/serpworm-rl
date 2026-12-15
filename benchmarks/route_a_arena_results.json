@@ -1,0 +1,340 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-14T11:17:05.920462+00:00",
+    "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "mujoco_version": "4.1.0",
+    "scipy_version": "1.17.0",
+    "pybullet_available": true
+  },
+  "panel1_mass_ratio": {
+    "mass_ratios": [
+      0.5,
+      1.0,
+      2.0,
+      5.0,
+      10.0
+    ],
+    "flexgraph_strong": [
+      {
+        "mass_ratio": 0.5,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.98719,
+        "attach_err_mm": 0.1529,
+        "lin_mom_rel": 1.314992328546062e-15,
+        "ang_mom_rel": 1.6454645847993482e-15
+      },
+      {
+        "mass_ratio": 1.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.98421,
+        "attach_err_mm": 0.1567,
+        "lin_mom_rel": 2.4126557292198864e-15,
+        "ang_mom_rel": 6.951492699463074e-16
+      },
+      {
+        "mass_ratio": 2.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.98246,
+        "attach_err_mm": 0.1707,
+        "lin_mom_rel": 4.979232358617575e-16,
+        "ang_mom_rel": 1.1826669547146596e-15
+      },
+      {
+        "mass_ratio": 5.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.97902,
+        "attach_err_mm": 0.1477,
+        "lin_mom_rel": 1.682677767868745e-15,
+        "ang_mom_rel": 5.460068052060577e-15
+      },
+      {
+        "mass_ratio": 10.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.97996,
+        "attach_err_mm": 0.1299,
+        "lin_mom_rel": 1.6837451182887097e-15,
+        "ang_mom_rel": 5.7010272210737375e-15
+      }
+    ],
+    "flexgraph_weak": [
+      {
+        "mass_ratio": 0.5,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.98719,
+        "attach_err_mm": 0.1529,
+        "lin_mom_rel": 1.3376808793195391e-15,
+        "ang_mom_rel": 1.026395613524452e-15
+      },
+      {
+        "mass_ratio": 1.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.98421,
+        "attach_err_mm": 0.1567,
+        "lin_mom_rel": 1.0575295902766434e-15,
+        "ang_mom_rel": 1.880331400641585e-15
+      },
+      {
+        "mass_ratio": 2.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.98246,
+        "attach_err_mm": 0.1707,
+        "lin_mom_rel": 1.1841570469895128e-15,
+        "ang_mom_rel": 4.903749421666927e-15
+      },
+      {
+        "mass_ratio": 5.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.97902,
+        "attach_err_mm": 0.1477,
+        "lin_mom_rel": 1.51289073809066e-15,
+        "ang_mom_rel": 4.823439754074166e-15
+      },
+      {
+        "mass_ratio": 10.0,
+        "stable": true,
+        "crash_step": null,
+        "min_det_f": 0.97996,
+        "attach_err_mm": 0.1299,
+        "lin_mom_rel": 1.4695185884067616e-15,
+        "ang_mom_rel": 2.6508360430625464e-15
+      }
+    ],
+    "mujoco_euler": [
+      {
+        "mass_ratio": 0.5,
+        "integrator": "Euler",
+        "stable": false,
+        "crash_step": 5,
+        "attach_err_mm": 40.274,
+        "lin_mom_rel": null
+      },
+      {
+        "mass_ratio": 1.0,
+        "integrator": "Euler",
+        "stable": false,
+        "crash_step": 5,
+        "attach_err_mm": 31.442,
+        "lin_mom_rel": null
+      },
+      {
+        "mass_ratio": 2.0,
+        "integrator": "Euler",
+        "stable": false,
+        "crash_step": 6,
+        "attach_err_mm": 26.642,
+        "lin_mom_rel": null
+      },
+      {
+        "mass_ratio": 5.0,
+        "integrator": "Euler",
+        "stable": false,
+        "crash_step": 7,
+        "attach_err_mm": 38.561,
+        "lin_mom_rel": null
+      },
+      {
+        "mass_ratio": 10.0,
+        "integrator": "Euler",
+        "stable": false,
+        "crash_step": 9,
+        "attach_err_mm": 39.702,
+        "lin_mom_rel": null
+      }
+    ],
+    "pybullet_deformable": [
+      {
+        "mass_ratio": 0.5,
+        "stable": false,
+        "crash_step": null,
+        "attach_err_mm": 0.0,
+        "lin_mom_rel": 66.33998081222612
+      },
+      {
+        "mass_ratio": 1.0,
+        "stable": false,
+        "crash_step": null,
+        "attach_err_mm": 0.0,
+        "lin_mom_rel": 112.9184695977799
+      },
+      {
+        "mass_ratio": 2.0,
+        "stable": false,
+        "crash_step": null,
+        "attach_err_mm": 0.0,
+        "lin_mom_rel": 36.52810005069622
+      },
+      {
+        "mass_ratio": 5.0,
+        "stable": false,
+        "crash_step": null,
+        "attach_err_mm": 0.0,
+        "lin_mom_rel": 27.959849199719326
+      },
+      {
+        "mass_ratio": 10.0,
+        "stable": false,
+        "crash_step": null,
+        "attach_err_mm": 0.0,
+        "lin_mom_rel": 38.041525024481174
+      }
+    ]
+  },
+  "panel2_incompressible_nu049": {
+    "cantilever_12x4x4": {
+      "p2_fem_mm": 27.423,
+      "flexgraph_anp": {
+        "w_mm": 23.104,
+        "err_pct": 15.75,
+        "mean_det_f": 1.0
+      },
+      "flexgraph_locked_p1": {
+        "w_mm": 15.368,
+        "err_pct": 43.96,
+        "mean_det_f": 0.99972
+      },
+      "mujoco_euler": {
+        "w_mm": null,
+        "err_pct": null,
+        "crash_step": 6
+      },
+      "mujoco_discrete": {
+        "w_mm": 10.057,
+        "err_pct": 63.33,
+        "crash_step": null
+      },
+      "pybullet_neohookean": {
+        "w_mm": -13.741,
+        "err_pct": 150.11,
+        "crash_step": null
+      }
+    },
+    "cooks_membrane_10x10x2": {
+      "p2_fem_mm": 1.65,
+      "flexgraph_anp": {
+        "dy_mm": 1.331,
+        "err_pct": 19.3
+      },
+      "flexgraph_locked_p1": {
+        "dy_mm": 0.921,
+        "err_pct": 44.16
+      }
+    }
+  },
+  "panel3_blade_coarse_face": {
+    "flexgraph_vf_ee": {
+      "blade_bottom_mm": 52.22,
+      "top_face_mm": 49.68,
+      "max_fz_n": 10.879,
+      "tunneled": false
+    },
+    "flexgraph_vertex_only": {
+      "blade_bottom_mm": -0.0,
+      "top_face_mm": 49.79,
+      "max_fz_n": 0.0,
+      "tunneled": true
+    },
+    "mujoco_euler": {
+      "blade_bottom_mm": 50.9,
+      "top_face_mm": 49.61,
+      "tunneled": false,
+      "crash_step": null
+    },
+    "pybullet_deformable": {
+      "blade_bottom_mm": 65.15,
+      "top_face_mm": 54.39,
+      "tunneled": false,
+      "crash_step": null
+    }
+  },
+  "panel4_scaling": {
+    "flexgraph_cudagraph": [
+      {
+        "batch": 1,
+        "tets": 120,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 177.17,
+        "peak_vram_mb": 8.25
+      },
+      {
+        "batch": 16,
+        "tets": 120,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 3190.49,
+        "peak_vram_mb": 8.76
+      },
+      {
+        "batch": 64,
+        "tets": 120,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 2893.33,
+        "peak_vram_mb": 10.45
+      },
+      {
+        "batch": 256,
+        "tets": 120,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 11358.37,
+        "peak_vram_mb": 17.27
+      },
+      {
+        "batch": 1024,
+        "tets": 120,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 41270.57,
+        "peak_vram_mb": 45.72
+      },
+      {
+        "batch": 64,
+        "tets": 1920,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 1929.31,
+        "peak_vram_mb": 18.84
+      },
+      {
+        "batch": 256,
+        "tets": 1920,
+        "use_cuda_graph": true,
+        "env_steps_per_s": 2276.64,
+        "peak_vram_mb": 50.54
+      }
+    ],
+    "flexgraph_eager": [
+      {
+        "batch": 1,
+        "tets": 120,
+        "use_cuda_graph": false,
+        "env_steps_per_s": 79.62,
+        "peak_vram_mb": 8.24
+      },
+      {
+        "batch": 64,
+        "tets": 120,
+        "use_cuda_graph": false,
+        "env_steps_per_s": 2842.27,
+        "peak_vram_mb": 10.17
+      },
+      {
+        "batch": 256,
+        "tets": 120,
+        "use_cuda_graph": false,
+        "env_steps_per_s": 10961.52,
+        "peak_vram_mb": 16.15
+      }
+    ],
+    "cpu_baselines": {
+      "mujoco_1t_env_steps_per_s": 2685.0,
+      "mujoco_8t_b64_env_steps_per_s": 3512.47,
+      "pybullet_1t_env_steps_per_s": 115.8
+    }
+  }
+}

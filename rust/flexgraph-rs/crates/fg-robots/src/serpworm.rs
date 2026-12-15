@@ -138,6 +138,14 @@ pub enum SerpWormPreset {
     BenchExp128Calibrated,
     /// Exact match to `HardwareConfig.v5_realistic(terrain='hard')`.
     V5RealisticHard,
+    /// Exact match to `HardwareConfig.v9_needle_clutch(terrain='hard')` (INA HF/EWC drawn-cup needle clutch).
+    V9NeedleClutchHard,
+    /// Exact match to `HardwareConfig.v9_needle_clutch(terrain='carpet')`.
+    V9NeedleClutchCarpet,
+    /// Exact match to `HardwareConfig.v9_needle_clutch(terrain='soft_soil')`.
+    V9NeedleClutchSoftSoil,
+    /// Option-1 needle-clutch hardware preset on loose granular gravel (`MAT_GRAVEL`).
+    V9NeedleClutchGravel,
 }
 
 /// Complete configuration for building `SerpWorm-N`.
@@ -177,6 +185,8 @@ pub struct SerpWormConfig {
     pub wheel_mu: f64,
     pub wheel_mu_lat_ratio: f64,
     pub wheel_rolling: f64,
+    #[serde(default)]
+    pub wheel_clutch_drag_nm: f64,
     pub wheel_mass_kg: f64,
     pub wheel_patch_radius_m: f64,
     pub wheel_pivot_mu: f64,
@@ -224,6 +234,7 @@ impl SerpWormConfig {
                 wheel_mu: 0.80,
                 wheel_mu_lat_ratio: 1.0,
                 wheel_rolling: 0.06,
+                wheel_clutch_drag_nm: 0.0,
                 wheel_mass_kg: 0.009,
                 wheel_patch_radius_m: 0.0,
                 wheel_pivot_mu: 0.65,
@@ -284,6 +295,59 @@ impl SerpWormConfig {
                     )
                 }
             }
+            SerpWormPreset::V9NeedleClutchHard => Self {
+                wheel_rolling: 0.030,
+                wheel_clutch_drag_nm: 0.0018,
+                wheel_mu: 0.68,
+                wheel_mu_lat_ratio: 1.00,
+                wheel_static_mu_ratio: 1.15,
+                wheel_patch_radius_m: 0.0045,
+                ratchet_backlash_rad: 1.5_f64.to_radians(),
+                yaw_speed_limit_rad_s: 6.5,
+                servo_speed_limit_rad_s: 6.5,
+                material_profile_id: 0,
+                ..Self::from_preset(
+                    SerpWormPreset::V5RealisticHard,
+                    n_segments,
+                    elements_per_strip,
+                )
+            },
+            SerpWormPreset::V9NeedleClutchCarpet => Self {
+                wheel_rolling: 0.110,
+                wheel_mu: 0.85,
+                wheel_mu_lat_ratio: 1.15,
+                wheel_patch_radius_m: 0.0080,
+                material_profile_id: 3,
+                ..Self::from_preset(
+                    SerpWormPreset::V9NeedleClutchHard,
+                    n_segments,
+                    elements_per_strip,
+                )
+            },
+            SerpWormPreset::V9NeedleClutchSoftSoil => Self {
+                wheel_rolling: 0.190,
+                wheel_mu: 0.65,
+                wheel_mu_lat_ratio: 1.30,
+                wheel_patch_radius_m: 0.0100,
+                material_profile_id: 2,
+                ..Self::from_preset(
+                    SerpWormPreset::V9NeedleClutchHard,
+                    n_segments,
+                    elements_per_strip,
+                )
+            },
+            SerpWormPreset::V9NeedleClutchGravel => Self {
+                wheel_rolling: 0.150,
+                wheel_mu: 0.72,
+                wheel_mu_lat_ratio: 1.25,
+                wheel_patch_radius_m: 0.0095,
+                material_profile_id: 4,
+                ..Self::from_preset(
+                    SerpWormPreset::V9NeedleClutchHard,
+                    n_segments,
+                    elements_per_strip,
+                )
+            },
         }
     }
 }
@@ -633,6 +697,7 @@ pub fn build_serpworm(cfg: &SerpWormConfig, params_opt: Option<&ParametersJson>)
                     mode: ContactMode::RatchetWheel {
                         wheel_mass: cfg.wheel_mass_kg,
                         rolling_resistance: cfg.wheel_rolling,
+                        clutch_drag_nm: cfg.wheel_clutch_drag_nm,
                         backlash_rad: cfg.ratchet_backlash_rad,
                         pivot_mu: cfg.wheel_pivot_mu,
                         mu_fwd: cfg.wheel_mu,

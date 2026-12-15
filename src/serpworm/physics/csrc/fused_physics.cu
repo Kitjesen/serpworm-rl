@@ -379,7 +379,7 @@ __device__ __forceinline__ void compute_element_frame_and_rhs(
     const double* __restrict__ rest_loc,
     const double* __restrict__ K_pack,
     const double* __restrict__ M_pack,
-    double L, double h, double m_c, double k_c,
+    double L, double h, double m_c, double k_c, double gravity_z,
     double R[9], double off0[3], double off1[3], double rhs_e[12], double A_loc[16]
 ) {
     double q0[4], q1[4], p0[3], p1[3];
@@ -417,8 +417,8 @@ __device__ __forceinline__ void compute_element_frame_and_rhs(
     #pragma unroll
     for (int k = 0; k < 12; ++k) du[k] = u[k] - __ldg(rest_loc + k);
 
-    double vg0[6] = {v0[0], v0[1], v0[2] - 9.81 * h, v0[3], v0[4], v0[5]};
-    double vg1[6] = {v1[0], v1[1], v1[2] - 9.81 * h, v1[3], v1[4], v1[5]};
+    double vg0[6] = {v0[0], v0[1], v0[2] + gravity_z * h, v0[3], v0[4], v0[5]};
+    double vg1[6] = {v1[0], v1[1], v1[2] + gravity_z * h, v1[3], v1[4], v1[5]};
     double lv0[3] = {vg0[0], vg0[1], vg0[2]};
     double lv1[3] = {vg1[0], vg1[1], vg1[2]};
     if constexpr (HAS_OFF0) {
@@ -1847,7 +1847,8 @@ void segment_solve_kernel_v3(
     const double* __restrict__ ground_geom,      // (B, 5)
     const double* __restrict__ pipe_cfg,         // (B, 12)
     double* __restrict__ last_strip_wall_force,  // (B, S)
-    double* __restrict__ last_strip_min_z        // (B, S)
+    double* __restrict__ last_strip_min_z,       // (B, S)
+    double gravity_z
 ) {
     const int E = (E_FIXED > 0) ? E_FIXED : E_rt;
     const int N_int = E - 1;
@@ -1905,7 +1906,7 @@ void segment_solve_kernel_v3(
             rest_local + (s * E + 0) * 12,
             K_pack + (s * E + 0) * 16,
             M_pack + (s * E + 0) * 16,
-            __ldg(lengths + s * E + 0), h, m_c, k_c,
+            __ldg(lengths + s * E + 0), h, m_c, k_c, gravity_z,
             R, off0, off1_unused, rhs0, A0
         );
 
@@ -2004,7 +2005,7 @@ void segment_solve_kernel_v3(
             rest_local + (s * E + e_next) * 12,
             K_pack + (s * E + e_next) * 16,
             M_pack + (s * E + e_next) * 16,
-            __ldg(lengths + s * E + e_next), h, m_c, k_c,
+            __ldg(lengths + s * E + e_next), h, m_c, k_c, gravity_z,
             R, off0_unused, off1_unused, rhs_n, Ae
         );
 
@@ -2125,7 +2126,7 @@ void segment_solve_kernel_v3(
             rest_local + (s * E + e_last) * 12,
             K_pack + (s * E + e_last) * 16,
             M_pack + (s * E + e_last) * 16,
-            __ldg(lengths + s * E + e_last), h, m_c, k_c,
+            __ldg(lengths + s * E + e_last), h, m_c, k_c, gravity_z,
             R, off0_unused, off1, rhs_n, Al
         );
 
@@ -2296,7 +2297,7 @@ void segment_solve_kernel_v3(
 
         #pragma unroll
         for (int c = 0; c < 6; ++c) {
-            double gc = (c == 2) ? -9.81 * h : 0.0;
+            double gc = (c == 2) ? gravity_z * h : 0.0;
             int d0_idx = ((c * (c + 1)) >> 1) + c;
             int c1 = 6 + c;
             int d1_idx = ((c1 * (c1 + 1)) >> 1) + c1;
@@ -2473,7 +2474,8 @@ void fused_advance_steps_cuda(
     bool strip_node_contact,
     torch::Tensor last_strip_wall_force,
     torch::Tensor last_strip_min_z,
-    double wheel_mass_kg
+    double wheel_mass_kg,
+    double gravity_z = -9.81
 ) {
     const int B = (int)x.size(0);
     const int D = (int)x.size(1);
@@ -2552,7 +2554,8 @@ void fused_advance_steps_cuda(
                 failed.data_ptr<bool>(),
                 rayleigh_alpha, plate_masses.data_ptr<double>(), rayleigh_beta.data_ptr<double>(),
                 gc_i, snc_i, ground_geom.data_ptr<double>(), pipe_cfg.data_ptr<double>(),
-                last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>()
+                last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>(),
+                gravity_z
             );
         } else if (E == 8) {
             segment_solve_kernel_v3<8><<<seg_blocks, SEG_THREADS, 0, stream>>>(
@@ -2567,7 +2570,8 @@ void fused_advance_steps_cuda(
                 failed.data_ptr<bool>(),
                 rayleigh_alpha, plate_masses.data_ptr<double>(), rayleigh_beta.data_ptr<double>(),
                 gc_i, snc_i, ground_geom.data_ptr<double>(), pipe_cfg.data_ptr<double>(),
-                last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>()
+                last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>(),
+                gravity_z
             );
         } else {
             segment_solve_kernel_v3<0><<<seg_blocks, SEG_THREADS, 0, stream>>>(
@@ -2582,7 +2586,8 @@ void fused_advance_steps_cuda(
                 failed.data_ptr<bool>(),
                 rayleigh_alpha, plate_masses.data_ptr<double>(), rayleigh_beta.data_ptr<double>(),
                 gc_i, snc_i, ground_geom.data_ptr<double>(), pipe_cfg.data_ptr<double>(),
-                last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>()
+                last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>(),
+                gravity_z
             );
         }
     }

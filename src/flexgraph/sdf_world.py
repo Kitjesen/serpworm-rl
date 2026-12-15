@@ -13,12 +13,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import NamedTuple
+from typing import NamedTuple, Sequence
 
 import torch
 from torch.nn import functional as F
 
 from flexgraph.math3d import norm, unit
+
+MAT_HARD_FLOOR = 0
+MAT_ACRYLIC_WALL = 1
+MAT_SOFT_SOIL = 2
+MAT_CARPET = 3
+MAT_GRAVEL = 4
 
 
 class SDFQuery(NamedTuple):
@@ -45,12 +51,57 @@ class MaterialProfile:
 
 
 def default_material_library() -> list[MaterialProfile]:
+    """Return the standard 5-terrain material library aligned with ``fg-sdf`` & SerpWorm v9."""
     return [
-        MaterialProfile('hard_floor', hc_k=1.6e5, hc_alpha=3.5, soil_exp=1.5, unload_ratio=1.0),
-        MaterialProfile('acrylic_wall', hc_k=8.0e4, hc_alpha=2.5, soil_exp=1.2, unload_ratio=1.0, mu_scale=0.225, linear_kn=3200.0, linear_cn=18.0),
-        MaterialProfile('soft_soil', hc_k=3.2e4, hc_alpha=4.5, soil_exp=1.4, unload_ratio=3.5, rut_relax_m=0.025, rut_lat_k=450.0, mu_scale=0.85, rolling_override=0.11),
-        MaterialProfile('carpet', hc_k=6.5e4, hc_alpha=4.0, soil_exp=1.5, unload_ratio=1.2, mu_scale=1.10, rolling_override=0.095),
+        MaterialProfile(
+            'hard_floor',
+            hc_k=1.6e5, hc_alpha=3.5, soil_exp=1.5, unload_ratio=1.0,
+            rut_lat_k=0.0, mu_scale=1.0, linear_kn=5000.0, linear_cn=8.0,
+        ),
+        MaterialProfile(
+            'acrylic_wall',
+            hc_k=8.0e4, hc_alpha=2.5, soil_exp=1.2, unload_ratio=1.0,
+            rut_lat_k=0.0, mu_scale=0.225, linear_kn=3200.0, linear_cn=18.0,
+        ),
+        MaterialProfile(
+            'soft_soil',
+            hc_k=1.2e4, hc_alpha=3.5, soil_exp=1.4, unload_ratio=3.5,
+            rut_relax_m=0.025, rut_lat_k=650.0, mu_scale=0.70, rolling_override=0.19,
+        ),
+        MaterialProfile(
+            'carpet',
+            hc_k=1.8e4, hc_alpha=5.0, soil_exp=1.4, unload_ratio=1.0,
+            rut_lat_k=0.0, mu_scale=1.125, rolling_override=0.14, linear_kn=2200.0, linear_cn=12.0,
+        ),
+        MaterialProfile(
+            'gravel',
+            hc_k=2.8e4, hc_alpha=5.5, soil_exp=1.45, unload_ratio=2.4,
+            rut_relax_m=0.028, rut_lat_k=480.0, mu_scale=0.95, rolling_override=0.18,
+            linear_kn=2600.0, linear_cn=15.0,
+        ),
     ]
+
+
+def _default_tangent_and_mat(pos: torch.Tensor, mat_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+    tangent = torch.zeros_like(pos)
+    tangent[..., 0] = -1.0
+    mat = torch.full(pos.shape[:-1], mat_id, device=pos.device, dtype=torch.long)
+    return tangent, mat
+
+
+def _union_queries(queries: Sequence[SDFQuery]) -> SDFQuery:
+    best = queries[0]
+    if len(queries) == 1:
+        return best
+    phi, normal, arc_s, tangent, mat_id = best
+    for q in queries[1:]:
+        take = q.phi < phi
+        phi = torch.where(take, q.phi, phi)
+        normal = torch.where(take[..., None], q.normal, normal)
+        arc_s = torch.where(take, q.arc_s, arc_s)
+        tangent = torch.where(take[..., None], q.tangent, tangent)
+        mat_id = torch.where(take, q.mat_id, mat_id)
+    return SDFQuery(phi=phi, normal=normal, arc_s=arc_s, tangent=tangent, mat_id=mat_id)
 
 
 class SDFPrimitive:
@@ -173,15 +224,28 @@ class SplineTubeSDF(SDFPrimitive):
         self.funnel_flare_m = float(funnel_flare_m)
         self.mat_id = int(mat_id)
         self.active_window_only = bool(active_window_only)
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, ...]] = {}
+
+    def _get_device_tensors(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (device, dtype)
+        cached = self._dev_cache.get(key)
+        if cached is None:
+            cached = (
+                self._seg_a.to(device=device, dtype=dtype),
+                self._seg_ab.to(device=device, dtype=dtype),
+                self._seg_len2.to(device=device, dtype=dtype),
+                self._seg_tan.to(device=device, dtype=dtype),
+                self._arc.to(device=device, dtype=dtype),
+                self._r.to(device=device, dtype=dtype),
+            )
+            self._dev_cache[key] = cached
+        return cached
 
     def query(self, pos: torch.Tensor) -> SDFQuery:
         device, dtype = pos.device, pos.dtype
-        seg_a = self._seg_a.to(device=device, dtype=dtype)
-        seg_ab = self._seg_ab.to(device=device, dtype=dtype)
-        seg_len2 = self._seg_len2.to(device=device, dtype=dtype)
-        seg_tan = self._seg_tan.to(device=device, dtype=dtype)
-        arc = self._arc.to(device=device, dtype=dtype)
-        r_nodes = self._r.to(device=device, dtype=dtype)
+        seg_a, seg_ab, seg_len2, seg_tan, arc, r_nodes = self._get_device_tensors(device, dtype)
 
         # pos: (B, M, 3) -> closest point over all K segments
         ap = pos[..., None, :] - seg_a[None, None, :, :]                    # (B, M, K, 3)
@@ -239,10 +303,18 @@ class BoxObstacleSDF(SDFPrimitive):
         self.center = torch.tensor(center, dtype=torch.float64)
         self.half_extents = torch.tensor(half_extents, dtype=torch.float64)
         self.mat_id = int(mat_id)
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def query(self, pos: torch.Tensor) -> SDFQuery:
-        c = self.center.to(device=pos.device, dtype=pos.dtype)
-        b = self.half_extents.to(device=pos.device, dtype=pos.dtype)
+        key = (pos.device, pos.dtype)
+        cached = self._dev_cache.get(key)
+        if cached is None:
+            cached = (
+                self.center.to(device=pos.device, dtype=pos.dtype),
+                self.half_extents.to(device=pos.device, dtype=pos.dtype),
+            )
+            self._dev_cache[key] = cached
+        c, b = cached
         rel = pos - c
         q = rel.abs() - b
         outside_vec = q.clamp_min(0.0)
@@ -279,13 +351,29 @@ class VoxelGridSDF(SDFPrimitive):
         self._bmin = torch.tensor(bounds_min, dtype=torch.float64)
         self._bmax = torch.tensor(bounds_max, dtype=torch.float64)
         self.mat_id = int(mat_id)
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, ...]] = {}
+
+    def _get_device_tensors(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        key = (device, dtype)
+        cached = self._dev_cache.get(key)
+        if cached is None:
+            eps = 1e-4
+            cached = (
+                self._grid.to(device=device, dtype=dtype).permute(2, 1, 0)[None, None].contiguous(),
+                self._bmin.to(device=device, dtype=dtype),
+                self._bmax.to(device=device, dtype=dtype),
+                torch.tensor([eps, 0.0, 0.0], device=device, dtype=dtype),
+                torch.tensor([0.0, eps, 0.0], device=device, dtype=dtype),
+                torch.tensor([0.0, 0.0, eps], device=device, dtype=dtype),
+            )
+            self._dev_cache[key] = cached
+        return cached
 
     def _sample(self, pos: torch.Tensor) -> torch.Tensor:
-        device, dtype = pos.device, pos.dtype
         # grid_sample expects (N, C, D, H, W) and coords in [-1, 1] ordered (x, y, z) -> (W, H, D)
-        grid = self._grid.to(device=device, dtype=dtype).permute(2, 1, 0)[None, None]  # (1, 1, Nz, Ny, Nx)
-        bmin = self._bmin.to(device=device, dtype=dtype)
-        bmax = self._bmax.to(device=device, dtype=dtype)
+        grid, bmin, bmax, _, _, _ = self._get_device_tensors(pos.device, pos.dtype)
         norm_xyz = (2.0 * (pos - bmin) / (bmax - bmin).clamp_min(1e-12) - 1.0).clamp(-1.0, 1.0)
         B, M, _ = norm_xyz.shape
         g_in = norm_xyz.reshape(1, 1, B, M, 3)
@@ -295,9 +383,7 @@ class VoxelGridSDF(SDFPrimitive):
     def query(self, pos: torch.Tensor) -> SDFQuery:
         phi = self._sample(pos)
         eps = 1e-4
-        ex = torch.tensor([eps, 0.0, 0.0], device=pos.device, dtype=pos.dtype)
-        ey = torch.tensor([0.0, eps, 0.0], device=pos.device, dtype=pos.dtype)
-        ez = torch.tensor([0.0, 0.0, eps], device=pos.device, dtype=pos.dtype)
+        _, _, _, ex, ey, ez = self._get_device_tensors(pos.device, pos.dtype)
         gx = (self._sample(pos + ex) - self._sample(pos - ex)) / (2.0 * eps)
         gy = (self._sample(pos + ey) - self._sample(pos - ey)) / (2.0 * eps)
         gz = (self._sample(pos + ez) - self._sample(pos - ez)) / (2.0 * eps)
@@ -307,6 +393,237 @@ class VoxelGridSDF(SDFPrimitive):
         arc_s = -pos[..., 0]
         mat = torch.full(pos.shape[:-1], self.mat_id, device=pos.device, dtype=torch.long)
         return SDFQuery(phi=phi, normal=normal, arc_s=arc_s, tangent=tangent, mat_id=mat)
+
+
+class SphereSDF(SDFPrimitive):
+    """Exact sphere SDF (outside is free phi > 0 by default, or interior cavity when ``interior=True``)."""
+
+    def __init__(
+        self,
+        center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        radius_m: float = 0.05,
+        mat_id: int = 1,
+        interior: bool = False,
+    ):
+        self.center = torch.tensor(center, dtype=torch.float64)
+        self.radius_m = float(radius_m)
+        self.mat_id = int(mat_id)
+        self.interior = bool(interior)
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        key = (pos.device, pos.dtype)
+        c = self._dev_cache.get(key)
+        if c is None:
+            c = self.center.to(device=pos.device, dtype=pos.dtype)
+            self._dev_cache[key] = c
+        rel = pos - c
+        r = norm(rel)[..., 0]
+        fallback = torch.zeros_like(pos)
+        fallback[..., 2] = 1.0
+        dir_out = torch.where((r > 1e-12)[..., None], rel / r.clamp_min(1e-12)[..., None], fallback)
+        if self.interior:
+            phi = self.radius_m - r
+            normal = -dir_out
+        else:
+            phi = r - self.radius_m
+            normal = dir_out
+        tangent, mat = _default_tangent_and_mat(pos, self.mat_id)
+        return SDFQuery(phi=phi, normal=normal, arc_s=-pos[..., 0], tangent=tangent, mat_id=mat)
+
+
+class CapsuleSDF(SDFPrimitive):
+    """Finite line-segment capsule SDF with curvilinear arc progress along ``point_a -> point_b``."""
+
+    def __init__(
+        self,
+        point_a: tuple[float, float, float],
+        point_b: tuple[float, float, float],
+        radius_m: float = 0.02,
+        mat_id: int = 1,
+    ):
+        a = torch.tensor(point_a, dtype=torch.float64)
+        b = torch.tensor(point_b, dtype=torch.float64)
+        ab = b - a
+        seg_len = float(torch.linalg.vector_norm(ab).item())
+        self.a = a
+        self.ab = ab
+        self.ab_len2 = max(seg_len * seg_len, 1e-24)
+        self.seg_len = seg_len
+        self.tan_dir = ab / max(seg_len, 1e-12)
+        self.radius_m = float(radius_m)
+        self.mat_id = int(mat_id)
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        key = (pos.device, pos.dtype)
+        cached = self._dev_cache.get(key)
+        if cached is None:
+            cached = (
+                self.a.to(device=pos.device, dtype=pos.dtype),
+                self.ab.to(device=pos.device, dtype=pos.dtype),
+                self.tan_dir.to(device=pos.device, dtype=pos.dtype),
+            )
+            self._dev_cache[key] = cached
+        a, ab, tan = cached
+        ap = pos - a
+        u = ((ap * ab).sum(-1) / self.ab_len2).clamp(0.0, 1.0)
+        rel = pos - (a + u[..., None] * ab)
+        d = norm(rel)[..., 0]
+        fallback = torch.zeros_like(pos)
+        fallback[..., 2] = 1.0
+        normal = torch.where((d > 1e-12)[..., None], rel / d.clamp_min(1e-12)[..., None], fallback)
+        phi = d - self.radius_m
+        arc_s = u * self.seg_len
+        tangent = tan.expand_as(pos)
+        mat = torch.full(pos.shape[:-1], self.mat_id, device=pos.device, dtype=torch.long)
+        return SDFQuery(phi=phi, normal=normal, arc_s=arc_s, tangent=tangent, mat_id=mat)
+
+
+class CylinderSDF(SDFPrimitive):
+    """Exact oriented finite capped cylinder SDF."""
+
+    def __init__(
+        self,
+        center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        axis: tuple[float, float, float] = (0.0, 0.0, 1.0),
+        radius_m: float = 0.05,
+        half_height_m: float = 0.10,
+        mat_id: int = 1,
+    ):
+        self.center = torch.tensor(center, dtype=torch.float64)
+        ax = torch.tensor(axis, dtype=torch.float64)
+        ax_n = float(torch.linalg.vector_norm(ax).item())
+        self.axis = ax / ax_n if ax_n > 1e-12 else torch.tensor([0.0, 0.0, 1.0], dtype=torch.float64)
+        self.radius_m = float(radius_m)
+        self.half_height_m = float(half_height_m)
+        self.mat_id = int(mat_id)
+        self._fb_ref = torch.tensor(
+            [0.0, 1.0, 0.0] if abs(float(self.axis[0].item())) > 0.9 else [1.0, 0.0, 0.0],
+            dtype=torch.float64,
+        )
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        key = (pos.device, pos.dtype)
+        cached = self._dev_cache.get(key)
+        if cached is None:
+            ax_d = self.axis.to(device=pos.device, dtype=pos.dtype)
+            fb_d = self._fb_ref.to(device=pos.device, dtype=pos.dtype)
+            rad_fb = unit(fb_d - (fb_d * ax_d).sum(-1, keepdim=True) * ax_d)
+            cached = (
+                self.center.to(device=pos.device, dtype=pos.dtype),
+                ax_d,
+                rad_fb,
+            )
+            self._dev_cache[key] = cached
+        c, ax, rad_fb = cached
+        rel = pos - c
+        z_loc = (rel * ax).sum(-1)
+        radial = rel - z_loc[..., None] * ax
+        r_dist = norm(radial)[..., 0]
+
+        rad_fallback = rad_fb.expand_as(pos)
+        rad_dir = torch.where(
+            (r_dist > 1e-12)[..., None],
+            radial / r_dist.clamp_min(1e-12)[..., None],
+            rad_fallback,
+        )
+
+        dx = r_dist - self.radius_m
+        dy = z_loc.abs() - self.half_height_m
+        out_r = dx.clamp_min(0.0)
+        out_z = dy.clamp_min(0.0)
+        out_dist = torch.hypot(out_r, out_z)
+        in_dist = torch.maximum(dx, dy).clamp_max(0.0)
+        phi = out_dist + in_dist
+
+        z_sgn = torch.where(z_loc >= 0.0, 1.0, -1.0)
+        outside_n = unit(out_r[..., None] * rad_dir + (out_z * z_sgn)[..., None] * ax)
+        cap_wins = dy > dx
+        inside_n = torch.where(cap_wins[..., None], z_sgn[..., None] * ax, rad_dir)
+        normal = torch.where((out_dist > 1e-12)[..., None], outside_n, inside_n)
+        mat = torch.full(pos.shape[:-1], self.mat_id, device=pos.device, dtype=torch.long)
+        return SDFQuery(phi=phi, normal=normal, arc_s=z_loc + self.half_height_m, tangent=ax.expand_as(pos), mat_id=mat)
+
+
+class UnionSDF(SDFPrimitive):
+    """Exact boolean union of multiple SDF primitives."""
+
+    def __init__(self, primitives: Sequence[SDFPrimitive]):
+        if not primitives:
+            raise ValueError('UnionSDF requires at least one primitive')
+        self.primitives = list(primitives)
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        return _union_queries([p.query(pos) for p in self.primitives])
+
+
+class SmoothUnionSDF(SDFPrimitive):
+    """C1 polynomial smooth union of two SDF primitives with blend radius ``smoothness_k``."""
+
+    def __init__(self, prim_a: SDFPrimitive, prim_b: SDFPrimitive, smoothness_k: float = 0.02):
+        self.prim_a = prim_a
+        self.prim_b = prim_b
+        self.k = float(smoothness_k)
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        qa = self.prim_a.query(pos)
+        qb = self.prim_b.query(pos)
+        if self.k <= 1e-9:
+            return _union_queries((qa, qb))
+        h = (0.5 + 0.5 * (qb.phi - qa.phi) / self.k).clamp(0.0, 1.0)
+        phi = qb.phi * (1.0 - h) + qa.phi * h - self.k * h * (1.0 - h)
+        normal = unit((1.0 - h)[..., None] * qb.normal + h[..., None] * qa.normal)
+        take_a = qa.phi < qb.phi
+        return SDFQuery(
+            phi=phi,
+            normal=normal,
+            arc_s=torch.where(take_a, qa.arc_s, qb.arc_s),
+            tangent=torch.where(take_a[..., None], qa.tangent, qb.tangent),
+            mat_id=torch.where(take_a, qa.mat_id, qb.mat_id),
+        )
+
+
+class DifferenceSDF(SDFPrimitive):
+    """CSG subtraction ``base \\ cut`` (carves ``cut`` solid out of ``base`` solid)."""
+
+    def __init__(self, base: SDFPrimitive, cut: SDFPrimitive):
+        self.base = base
+        self.cut = cut
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        qa = self.base.query(pos)
+        qb = self.cut.query(pos)
+        neg_b = -qb.phi
+        use_cut = neg_b > qa.phi
+        return SDFQuery(
+            phi=torch.where(use_cut, neg_b, qa.phi),
+            normal=torch.where(use_cut[..., None], -qb.normal, qa.normal),
+            arc_s=torch.where(use_cut, qb.arc_s, qa.arc_s),
+            tangent=torch.where(use_cut[..., None], qb.tangent, qa.tangent),
+            mat_id=torch.where(use_cut, qb.mat_id, qa.mat_id),
+        )
+
+
+class IntersectionSDF(SDFPrimitive):
+    """CSG intersection ``prim_a ∩ prim_b``."""
+
+    def __init__(self, prim_a: SDFPrimitive, prim_b: SDFPrimitive):
+        self.prim_a = prim_a
+        self.prim_b = prim_b
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        qa = self.prim_a.query(pos)
+        qb = self.prim_b.query(pos)
+        use_b = qb.phi > qa.phi
+        return SDFQuery(
+            phi=torch.where(use_b, qb.phi, qa.phi),
+            normal=torch.where(use_b[..., None], qb.normal, qa.normal),
+            arc_s=torch.where(use_b, qb.arc_s, qa.arc_s),
+            tangent=torch.where(use_b[..., None], qb.tangent, qa.tangent),
+            mat_id=torch.where(use_b, qb.mat_id, qa.mat_id),
+        )
 
 
 @dataclass
@@ -327,26 +644,13 @@ class ComposableSDFWorld:
             phi = torch.full((B, M), 1e3, device=pos.device, dtype=pos.dtype)
             normal = torch.zeros_like(pos)
             normal[..., 2] = 1.0
-            tangent = torch.zeros_like(pos)
-            tangent[..., 0] = -1.0
+            tangent, mat_id = _default_tangent_and_mat(pos, 0)
             return SDFQuery(
                 phi=phi,
                 normal=normal,
                 arc_s=-pos[..., 0],
                 tangent=tangent,
-                mat_id=torch.zeros((B, M), device=pos.device, dtype=torch.long),
+                mat_id=mat_id,
             )
 
-        best = self.primitives[0].query(pos)
-        if len(self.primitives) == 1:
-            return best
-        phi, normal, arc_s, tangent, mat_id = best
-        for prim in self.primitives[1:]:
-            q = prim.query(pos)
-            take = q.phi < phi
-            phi = torch.where(take, q.phi, phi)
-            normal = torch.where(take[..., None], q.normal, normal)
-            arc_s = torch.where(take, q.arc_s, arc_s)
-            tangent = torch.where(take[..., None], q.tangent, tangent)
-            mat_id = torch.where(take, q.mat_id, mat_id)
-        return SDFQuery(phi=phi, normal=normal, arc_s=arc_s, tangent=tangent, mat_id=mat_id)
+        return _union_queries([prim.query(pos) for prim in self.primitives])

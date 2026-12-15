@@ -23,6 +23,7 @@
 
 namespace {
 
+// === ROM_HYPER_SPLICE_MATH_START ===
 constexpr int WARPS_PER_BLOCK = 4;
 constexpr int BLOCK_THREADS = WARPS_PER_BLOCK * 32;  // 128 threads = 4 envs/block
 constexpr int NUM_SEGS = 5;
@@ -205,7 +206,8 @@ __device__ __forceinline__ void accumulate_surface_contact_3d_f(
     int implicit_c,
     float f_acc[3],
     float k_tri6[6],
-    float& fn_acc
+    float& fn_acc,
+    float* f_mode_extra = nullptr
 ) {
     if (pen <= 0.0f || k_w <= 0.0f) return;
     const float vn = vel[0] * n[0] + vel[1] * n[1] + vel[2] * n[2];
@@ -226,7 +228,28 @@ __device__ __forceinline__ void accumulate_surface_contact_3d_f(
     f_acc[1] += raw_fn * n[1] + fscale * vt1;
     f_acc[2] += raw_fn * n[2] + fscale * vt2;
 
-    if (implicit_c) {
+    if (f_mode_extra != nullptr) {
+        if (implicit_c) {
+            const float ct = (mu_w * raw_fn / v_reg) * fmaxf(1.0f - th * th, 0.0f);
+            f_mode_extra[0] += c_w * vn * n[0] + ct * vt0;
+            f_mode_extra[1] += c_w * vn * n[1] + ct * vt1;
+            f_mode_extra[2] += c_w * vn * n[2] + ct * vt2;
+            const float hk = h * k_w * vn;
+            f_mode_extra[3] -= hk * n[0];
+            f_mode_extra[4] -= hk * n[1];
+            f_mode_extra[5] -= hk * n[2];
+
+            const float wn = h * c_w + (h * h) * k_w;
+            const float wt = h * ct;
+            const float dw = wn - wt;
+            k_tri6[0] += dw * n[0] * n[0] + wt;
+            k_tri6[1] += dw * n[1] * n[0];
+            k_tri6[2] += dw * n[1] * n[1] + wt;
+            k_tri6[3] += dw * n[2] * n[0];
+            k_tri6[4] += dw * n[2] * n[1];
+            k_tri6[5] += dw * n[2] * n[2] + wt;
+        }
+    } else if (implicit_c == 1) {
         const float ct = (mu_w * raw_fn / v_reg) * fmaxf(1.0f - th * th, 0.0f);
         f_acc[0] += c_w * vn * n[0] + ct * vt0;
         f_acc[1] += c_w * vn * n[1] + ct * vt1;
@@ -241,6 +264,11 @@ __device__ __forceinline__ void accumulate_surface_contact_3d_f(
         k_tri6[3] += dw * n[2] * n[0];
         k_tri6[4] += dw * n[2] * n[1];
         k_tri6[5] += dw * n[2] * n[2] + wt;
+    } else if (implicit_c == 2) {
+        const float hk = h * k_w * vn;
+        f_acc[0] -= hk * n[0];
+        f_acc[1] -= hk * n[1];
+        f_acc[2] -= hk * n[2];
     }
 }
 
@@ -256,7 +284,8 @@ __device__ __forceinline__ void eval_pipe_contact_f(
     float f_acc[3],
     float k_tri6[6],
     float& fn_acc,
-    float& lat_signed_out
+    float& lat_signed_out,
+    float* f_mode_extra = nullptr
 ) {
     lat_signed_out = 0.0f;
     const float ptype = pc[0];
@@ -391,7 +420,7 @@ __device__ __forceinline__ void eval_pipe_contact_f(
             if (pen > 0.0f) {
                 const float inv_dr = 1.0f / fmaxf(dr, 1e-8f);
                 const float n_cyl[3] = {-dx * inv_dr, -dy * inv_dr, -dz * inv_dr};
-                accumulate_surface_contact_3d_f(vel, pen, n_cyl, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                accumulate_surface_contact_3d_f(vel, pen, n_cyl, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
             }
         }
     } else if (ptype < 4.5f) {
@@ -403,22 +432,22 @@ __device__ __forceinline__ void eval_pipe_contact_f(
         if (lx <= lx_en + funnel && ly <= L_ex && lx >= -hw_core - 0.15f && ly >= -hw_core - 0.15f) {
             if (-hw_core - lx > 0.0f) {
                 const float n_end[3] = {1.0f, 0.0f, 0.0f};
-                accumulate_surface_contact_3d_f(vel, -hw_core - lx, n_end, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                accumulate_surface_contact_3d_f(vel, -hw_core - lx, n_end, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
             }
             if (-hw - ly > 0.0f) {
                 const float n_out[3] = {0.0f, sgn, 0.0f};
-                accumulate_surface_contact_3d_f(vel, -hw - ly, n_out, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                accumulate_surface_contact_3d_f(vel, -hw - ly, n_out, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
             }
             const float cx_f = r_in + r_fil, cy_f = r_in + r_fil, R_cf = r_fil + node_radius;
             if (lx > cx_f) {
                 if (ly - hw > 0.0f) {
                     const float n_ew[3] = {0.0f, -sgn, 0.0f};
-                    accumulate_surface_contact_3d_f(vel, ly - hw, n_ew, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                    accumulate_surface_contact_3d_f(vel, ly - hw, n_ew, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
                 }
             } else if (ly > cy_f) {
                 if (lx - hw_core > 0.0f) {
                     const float n_xw[3] = {-1.0f, 0.0f, 0.0f};
-                    accumulate_surface_contact_3d_f(vel, lx - hw_core, n_xw, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                    accumulate_surface_contact_3d_f(vel, lx - hw_core, n_xw, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
                 }
             } else if (lx > r_in - node_radius - r_fil && ly > r_in - node_radius - r_fil) {
                 const float dfx = lx - cx_f, dfy = ly - cy_f;
@@ -426,13 +455,13 @@ __device__ __forceinline__ void eval_pipe_contact_f(
                 if (R_cf - d_f > 0.0f) {
                     const float inv_df = 1.0f / fmaxf(d_f, 1e-8f);
                     const float n_cf[3] = {dfx * inv_df, sgn * dfy * inv_df, 0.0f};
-                    accumulate_surface_contact_3d_f(vel, R_cf - d_f, n_cf, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                    accumulate_surface_contact_3d_f(vel, R_cf - d_f, n_cf, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
                 }
             }
             const float pen_top = pz - (z_c - node_radius);
             if (pen_top > 0.0f) {
                 const float n_top[3] = {0.0f, 0.0f, -1.0f};
-                accumulate_surface_contact_3d_f(vel, pen_top, n_top, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                accumulate_surface_contact_3d_f(vel, pen_top, n_top, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
             }
         }
     } else if (ptype < 6.5f) {
@@ -459,7 +488,7 @@ __device__ __forceinline__ void eval_pipe_contact_f(
             if (pen6 > 0.0f) {
                 const float inv_rho6 = 1.0f / fmaxf(rho6, 1e-8f);
                 const float n6[3] = {dr_dx * inv_sl, -(dy6 * inv_rho6) * inv_sl, -(dz6 * inv_rho6) * inv_sl};
-                accumulate_surface_contact_3d_f(vel, pen6, n6, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc);
+                accumulate_surface_contact_3d_f(vel, pen6, n6, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra);
             }
         }
     } else if (ptype < 7.5f) {
@@ -475,38 +504,38 @@ __device__ __forceinline__ void eval_pipe_contact_f(
         if (ly <= ly_half) {
             if (lx <= lx_en + funnel && lx >= -hw_core - 0.15f && ly >= -hw_core - 0.15f) {
                 in_z = true;
-                if (-hw_core - lx > 0.0f) { const float n[3] = {1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw_core - lx, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
-                if (-hw - ly > 0.0f) { const float n[3] = {0.0f, sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw - ly, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                if (-hw_core - lx > 0.0f) { const float n[3] = {1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw_core - lx, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
+                if (-hw - ly > 0.0f) { const float n[3] = {0.0f, sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw - ly, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 if (lx > cx_f) {
-                    if (ly - hw > 0.0f) { const float n[3] = {0.0f, -sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, ly - hw, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                    if (ly - hw > 0.0f) { const float n[3] = {0.0f, -sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, ly - hw, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 } else if (ly > cy_f) {
-                    if (lx - hw_core > 0.0f) { const float n[3] = {-1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, lx - hw_core, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                    if (lx - hw_core > 0.0f) { const float n[3] = {-1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, lx - hw_core, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 } else if (lx > r_in - node_radius - r_fil && ly > r_in - node_radius - r_fil) {
                     const float dfx = lx - cx_f, dfy = ly - cy_f;
                     const float d_f = sqrtf(dfx * dfx + dfy * dfy + 1e-18f);
-                    if (R_cf - d_f > 0.0f) { const float id = 1.0f / fmaxf(d_f, 1e-8f); const float n[3] = {dfx * id, sgn * dfy * id, 0.0f}; accumulate_surface_contact_3d_f(vel, R_cf - d_f, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                    if (R_cf - d_f > 0.0f) { const float id = 1.0f / fmaxf(d_f, 1e-8f); const float n[3] = {dfx * id, sgn * dfy * id, 0.0f}; accumulate_surface_contact_3d_f(vel, R_cf - d_f, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 }
             }
         } else {
             const float ux = -lx, uy = L_mid - ly;
             if (ux <= L_ex && ux >= -hw_core - 0.15f && uy >= -hw_core - 0.15f) {
                 in_z = true;
-                if (-hw_core - uy > 0.0f) { const float n[3] = {0.0f, -sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw_core - uy, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
-                if (-hw_core - ux > 0.0f) { const float n[3] = {-1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw_core - ux, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                if (-hw_core - uy > 0.0f) { const float n[3] = {0.0f, -sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw_core - uy, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
+                if (-hw_core - ux > 0.0f) { const float n[3] = {-1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, -hw_core - ux, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 if (uy > cy_f) {
-                    if (ux - hw_core > 0.0f) { const float n[3] = {1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, ux - hw_core, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                    if (ux - hw_core > 0.0f) { const float n[3] = {1.0f, 0.0f, 0.0f}; accumulate_surface_contact_3d_f(vel, ux - hw_core, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 } else if (ux > cx_f) {
-                    if (uy - hw_core > 0.0f) { const float n[3] = {0.0f, sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, uy - hw_core, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                    if (uy - hw_core > 0.0f) { const float n[3] = {0.0f, sgn, 0.0f}; accumulate_surface_contact_3d_f(vel, uy - hw_core, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 } else if (ux > r_in - node_radius - r_fil && uy > r_in - node_radius - r_fil) {
                     const float dfu = ux - cx_f, dfv = uy - cy_f;
                     const float d_f = sqrtf(dfu * dfu + dfv * dfv + 1e-18f);
-                    if (R_cf - d_f > 0.0f) { const float id = 1.0f / fmaxf(d_f, 1e-8f); const float n[3] = {-dfu * id, -sgn * dfv * id, 0.0f}; accumulate_surface_contact_3d_f(vel, R_cf - d_f, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+                    if (R_cf - d_f > 0.0f) { const float id = 1.0f / fmaxf(d_f, 1e-8f); const float n[3] = {-dfu * id, -sgn * dfv * id, 0.0f}; accumulate_surface_contact_3d_f(vel, R_cf - d_f, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
                 }
             }
         }
         if (in_z) {
             const float pen_top = pz - (z_c - node_radius);
-            if (pen_top > 0.0f) { const float n[3] = {0.0f, 0.0f, -1.0f}; accumulate_surface_contact_3d_f(vel, pen_top, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc); }
+            if (pen_top > 0.0f) { const float n[3] = {0.0f, 0.0f, -1.0f}; accumulate_surface_contact_3d_f(vel, pen_top, n, k_w, c_wall, 0.18f, h, implicit_c, f_acc, k_tri6, fn_acc, f_mode_extra); }
         }
     }
 }
@@ -530,6 +559,7 @@ struct RomConsts {
     float conn_arm[3];
     float plate_inertia[3];
 };
+// === ROM_HYPER_SPLICE_MATH_END ===
 
 struct EnvSmem {
     float x[NUM_PLATES][7];
@@ -583,6 +613,9 @@ struct EnvSmem {
     uint32_t last_wlock;
     uint32_t last_wslide;
     uint32_t last_pwall;
+    uint32_t last_bow03;
+    uint32_t last_bow4;
+    uint32_t bow_dirty;
     float pol_acc[8];
 };
 
@@ -642,6 +675,7 @@ __device__ __forceinline__ void load_rom_consts(
 // Universal 1-Strip Nonlinear Energy Gradient (exact mirror of steel_rom.py)
 // ---------------------------------------------------------------------------
 
+// === ROM_HYPER_SPLICE_NLGRAD_START ===
 __device__ __forceinline__ void eval_1strip_nl_grad_f(
     float xa, float yr, float zl, float tx, float by, float bz,
     const float coef[31],
@@ -703,6 +737,7 @@ __device__ __forceinline__ void eval_1strip_nl_grad_f(
     out_g[0] = g0; out_g[1] = g1; out_g[2] = g2;
     out_g[3] = g3; out_g[4] = g4; out_g[5] = g5;
 }
+// === ROM_HYPER_SPLICE_NLGRAD_END ===
 
 // ---------------------------------------------------------------------------
 // Sub-warp 8-Strip ROM + Analytic Bow Contact Assembly for Segment `s`
@@ -719,8 +754,10 @@ __device__ __forceinline__ void assemble_segment_strips_subwarp(
     float h,
     float L_rest,
     int ground_contact,
-    int strip_node_contact
+    int strip_node_contact,
+    bool& out_bow_mid_hit
 ) {
+    out_bow_mid_hit = false;
     const int p0_i = 2 * s;
     const int p1_i = 2 * s + 1;
     const float* x0 = env.x[p0_i];
@@ -868,20 +905,23 @@ __device__ __forceinline__ void assemble_segment_strips_subwarp(
                 };
                 float f_bp[3] = {0.0f, 0.0f, 0.0f};
                 float k_dummy[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                const int imp_bp = (bp == 1) ? rebuild_tangent : 0;
+                const int imp_bp = (bp == 1) ? (rebuild_tangent ? 1 : 2) : 0;
                 float* k_dst = (bp == 1) ? bow_k_c : k_dummy;
+                float fn_g = 0.0f;
                 if (need_g) {
-                    float fn_g = 0.0f;
                     const float kg = (bp == 1) ? 1600.0f : 1000.0f;
                     const float cg = (bp == 1) ? 6.0f : 3.5f;
                     accumulate_surface_contact_3d_f(v_bp, 0.002f - clr_bp, up_g, kg, cg, 0.35f, h, imp_bp, f_bp, k_dst, fn_g);
                 }
+                float fn_pipe_bp = 0.0f;
                 if (has_pipe) {
                     float lat_unused = 0.0f;
                     const float k_sc = (bp == 1) ? 0.34f : 0.22f;
                     const float c_w = (bp == 1) ? 6.8f : 4.4f;
-                    eval_pipe_contact_f(p_bp, v_bp, env.pipe_cfg, 0.002f, h, imp_bp, k_sc, c_w, f_bp, k_dst, bow_fn_pipe, lat_unused);
+                    eval_pipe_contact_f(p_bp, v_bp, env.pipe_cfg, 0.002f, h, imp_bp, k_sc, c_w, f_bp, k_dst, fn_pipe_bp, lat_unused);
+                    bow_fn_pipe += fn_pipe_bp;
                 }
+                if (bp == 1 && (fn_g > 0.0f || fn_pipe_bp > 0.0f)) out_bow_mid_hit = true;
                 if (f_bp[0] != 0.0f || f_bp[1] != 0.0f || f_bp[2] != 0.0f) {
                     float t0p[3], t1p[3];
                     cross3f(r0p, f_bp, t0p);
@@ -1240,7 +1280,7 @@ __device__ __forceinline__ void rom_substep_warp(
             lever = fminf(horn_r * guide_d * fabsf(sinf(sv)) / chord, horn_r);
         } else {
             float alpha = acosf(fminf(horn_r / fmaxf(guide_d, 1e-7f), 1.0f));
-            lever = (sv <= alpha) ? (horn_r * guide_d * sinf(sv) / chord) : horn_r;
+            lever = (sv <= alpha) ? (horn_r * guide_d * fabsf(sinf(sv)) / chord) : horn_r;
         }
         int seg = p >> 1;
         int pair = p & 1;
@@ -1395,7 +1435,7 @@ __device__ __forceinline__ void rom_substep_warp(
         float w_fp[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         float kc_j0[6], kc_j1[6], kc_j2[6];
         float kc_w0 = 0.0f, kc_w1 = 0.0f, kc_w2 = 0.0f, kc_piv = 0.0f;
-        float w_s0 = 0.0f, w_s1 = 0.0f, w_s2 = 0.0f, w_spiv = 0.0f;
+        float w_s0 = 0.0f, w_s1 = 0.0f, w_s2 = 0.0f, w_spiv = 0.0f, w_k2 = 0.0f;
         bool w_active = false, w_free_r = false, w_sliding = false;
         if (lane < NUM_WHEELS) {
             const int wid = lane;
@@ -1605,23 +1645,74 @@ __device__ __forceinline__ void rom_substep_warp(
                     kc_j0[0] = fwd[0]; kc_j0[1] = fwd[1]; kc_j0[2] = fwd[2]; kc_j0[3] = cj0[0]; kc_j0[4] = cj0[1]; kc_j0[5] = cj0[2];
                     kc_j1[0] = lat[0]; kc_j1[1] = lat[1]; kc_j1[2] = lat[2]; kc_j1[3] = cj1[0]; kc_j1[4] = cj1[1]; kc_j1[5] = cj1[2];
                     kc_j2[0] = up_g[0]; kc_j2[1] = up_g[1]; kc_j2[2] = up_g[2]; kc_j2[3] = cj2[0]; kc_j2[4] = cj2[1]; kc_j2[5] = cj2[2];
-                    w_s0 = ct_fwd * tv0; w_s1 = ct_lat * tv1; w_s2 = cn_tan * vn; w_spiv = c_piv * vp[5];
+                    w_s0 = ct_fwd * tv0; w_s1 = ct_lat * tv1; w_s2 = cn_tan * vn; w_spiv = c_piv * vp[5]; w_k2 = h * kn_tan * vn;
                     kc_w0 = h * ct_fwd; kc_w1 = h * ct_lat; kc_w2 = h * cn_tan + h * h * kn_tan;
                     kc_piv = h * c_piv;
                 }
             }
         }
-        // Warp-wide 3-cycle ballot: trigger immediate tangent rebuild if ANY wheel changed contact/ratchet/slip mode!
+        // Pre-evaluate plate pipe/wall contact so same-step mode ballots catch transitions with zero lag.
+        float f_pw[3] = {0.0f, 0.0f, 0.0f};
+        float f_pw_extra[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float k_pw[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        bool p_wall_hit = false;
+        if (lane < NUM_WHEELS && ((lane & 1) == 0)) {
+            const int p = lane >> 1;
+            const float* xp = env.x[p];
+            const float* vp = env.v[p];
+            float fn_w = 0.0f, lat_s = 0.0f;
+            if (env.pipe_cfg[0] > 0.5f) {
+                eval_pipe_contact_f(xp, vp, env.pipe_cfg, 0.074f, h, implicit_contact ? 1 : 0, 1.0f, 18.0f, f_pw, k_pw, fn_w, lat_s, f_pw_extra);
+            } else {
+                const float* wc = env.wall_cfg;
+                const float y_c = wc[0], y_al = wc[1], x_en = wc[2], x_ex = wc[3], k_w = wc[4];
+                lat_s = xp[1] - y_c;
+                if (k_w > 0.0f && y_al < 10.0f) {
+                    const float px_w = xp[0];
+                    const bool in_fun = (px_w <= x_en + 0.08f) && (px_w > x_en);
+                    const bool in_cor = (px_w <= x_en) && (px_w >= x_ex);
+                    if (in_fun || in_cor) {
+                        float u_fun = fminf(fmaxf((x_en + 0.08f - px_w) / 0.08f, 0.0f), 1.0f);
+                        float y_lim = in_fun ? (y_al + 0.055f * (1.0f - u_fun)) : y_al;
+                        float pen_w = fabsf(lat_s) - y_lim;
+                        if (pen_w > 0.0f) {
+                            float sgn_w = (lat_s >= 0.0f) ? 1.0f : -1.0f;
+                            fn_w = fmaxf(k_w * pen_w + 18.0f * (vp[1] * sgn_w), 0.0f);
+                            if (fn_w > 0.0f) {
+                                float th_vx = tanhf(vp[0] / 0.015f);
+                                f_pw[1] += -sgn_w * fn_w;
+                                f_pw[0] += -0.35f * fn_w * th_vx;
+                                if (implicit_contact) {
+                                    f_pw_extra[1] += 18.0f * vp[1];
+                                    float ct_wx = (0.35f * fn_w / 0.015f) * fmaxf(1.0f - th_vx * th_vx, 0.0f);
+                                    f_pw_extra[0] += ct_wx * vp[0];
+                                    f_pw_extra[4] -= (h * k_w) * vp[1];
+                                    k_pw[0] += h * ct_wx;
+                                    k_pw[2] += h * 18.0f + h * h * k_w;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p_wall_hit = (fn_w > 0.0f);
+            env.last_wall[p] = fn_w;
+            env.last_lat[p] = lat_s;
+        }
+        // Warp-wide 3-cycle ballot: trigger immediate tangent rebuild if ANY wheel/wall/bow changed mode!
         const uint32_t m_act = __ballot_sync(0xFFFFFFFFu, (lane < NUM_WHEELS) && w_active);
         const uint32_t m_lock = __ballot_sync(0xFFFFFFFFu, (lane < NUM_WHEELS) && w_active && (!w_free_r));
         const uint32_t m_slide = __ballot_sync(0xFFFFFFFFu, (lane < NUM_WHEELS) && w_active && w_sliding);
-        if (m_act != env.last_wact || m_lock != env.last_wlock || m_slide != env.last_wslide || env.last_pwall == 0xFFFFFFFFu) {
+        const uint32_t m_pwall = __ballot_sync(0xFFFFFFFFu, p_wall_hit);
+        if (m_act != env.last_wact || m_lock != env.last_wlock || m_slide != env.last_wslide || m_pwall != env.last_pwall || env.bow_dirty) {
             do_rebuild = 1;
         }
         if (lane == 0 && do_rebuild) {
             env.last_wact = m_act;
             env.last_wlock = m_lock;
             env.last_wslide = m_slide;
+            env.last_pwall = m_pwall;
+            env.bow_dirty = 0u;
         }
         const int imp_c = (implicit_contact && do_rebuild) ? 1 : 0;
         if (imp_c && lane < NUM_PLATES) {
@@ -1658,74 +1749,49 @@ __device__ __forceinline__ void rom_substep_warp(
                 pkc[20] += kc_piv;
             }
             __syncwarp();
+        } else if (implicit_contact && w_active && lane < NUM_WHEELS) {
+            // Subtract -h^2 K_n v0 compensation on cached-Cholesky steps so RHS matches S_cached * v0.
+            #pragma unroll
+            for (int r = 0; r < 6; ++r) w_fp[r] -= w_k2 * kc_j2[r];
         }
         // 1-cycle register shuffle reduces wheel 2*p + wheel 2*p+1 forces onto even lane 2*p!
         #pragma unroll
         for (int r = 0; r < 6; ++r) w_fp[r] += __shfl_down_sync(0xFFFFFFFFu, w_fp[r], 1, 2);
-        bool p_wall_hit = false;
         if (lane < NUM_WHEELS && ((lane & 1) == 0)) {
             const int p = lane >> 1;
-            const float* xp = env.x[p];
-            const float* vp = env.v[p];
-            float fn_w = 0.0f, lat_s = 0.0f;
-            if (env.pipe_cfg[0] > 0.5f) {
-                float f_gp[3] = {0.0f}, k_gp[6] = {0.0f};
-                eval_pipe_contact_f(xp, vp, env.pipe_cfg, 0.074f, h, imp_c, 1.0f, 18.0f, f_gp, k_gp, fn_w, lat_s);
-                w_fp[0] += f_gp[0]; w_fp[1] += f_gp[1]; w_fp[2] += f_gp[2];
-                if (imp_c) {
-                    #pragma unroll
-                    for (int k = 0; k < 6; ++k) env.plate_Kc[p][k] += k_gp[k];
-                }
-            } else {
-                const float* wc = env.wall_cfg;
-                const float y_c = wc[0], y_al = wc[1], x_en = wc[2], x_ex = wc[3], k_w = wc[4];
-                lat_s = xp[1] - y_c;
-                if (k_w > 0.0f && y_al < 10.0f) {
-                    const float px_w = xp[0];
-                    const bool in_fun = (px_w <= x_en + 0.08f) && (px_w > x_en);
-                    const bool in_cor = (px_w <= x_en) && (px_w >= x_ex);
-                    if (in_fun || in_cor) {
-                        float u_fun = fminf(fmaxf((x_en + 0.08f - px_w) / 0.08f, 0.0f), 1.0f);
-                        float y_lim = in_fun ? (y_al + 0.055f * (1.0f - u_fun)) : y_al;
-                        float pen_w = fabsf(lat_s) - y_lim;
-                        if (pen_w > 0.0f) {
-                            float sgn_w = (lat_s >= 0.0f) ? 1.0f : -1.0f;
-                            fn_w = fmaxf(k_w * pen_w + 18.0f * (vp[1] * sgn_w), 0.0f);
-                            if (fn_w > 0.0f) {
-                                float th_vx = tanhf(vp[0] / 0.015f);
-                                w_fp[1] += -sgn_w * fn_w;
-                                w_fp[0] += -0.35f * fn_w * th_vx;
-                                if (imp_c) {
-                                    w_fp[1] += 18.0f * vp[1];
-                                    float ct_wx = (0.35f * fn_w / 0.015f) * fmaxf(1.0f - th_vx * th_vx, 0.0f);
-                                    w_fp[0] += ct_wx * vp[0];
-                                    env.plate_Kc[p][0] += h * ct_wx;
-                                    env.plate_Kc[p][2] += h * 18.0f + h * h * k_w;
-                                }
-                            }
-                        }
-                    }
-                }
+            const int pw_off = imp_c ? 0 : (implicit_contact ? 3 : -1);
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                w_fp[c] += f_pw[c] + ((pw_off >= 0) ? f_pw_extra[pw_off + c] : 0.0f);
             }
-            p_wall_hit = (fn_w > 0.0f);
-            env.last_wall[p] = fn_w;
-            env.last_lat[p] = lat_s;
+            if (imp_c) {
+                #pragma unroll
+                for (int k = 0; k < 6; ++k) env.plate_Kc[p][k] += k_pw[k];
+            }
             #pragma unroll
             for (int r = 0; r < 6; ++r) env.plate_ext[p][r] += w_fp[r];
-        }
-        const uint32_t m_pwall = __ballot_sync(0xFFFFFFFFu, p_wall_hit);
-        if (lane == 0) {
-            env.last_pwall = do_rebuild ? m_pwall : ((m_pwall != env.last_pwall) ? 0xFFFFFFFFu : env.last_pwall);
         }
     }
     __syncwarp();
 
     // Phase 2: 40-Strip Universal ROM + Analytic Bow Contact -> 5 x 12x12 SPD systems
     // Pass 1: segments 0, 1, 2, 3 (all 32 lanes active!)
-    assemble_segment_strips_subwarp(env, sc, lane >> 3, lane & 7, 0xFFFFFFFFu, do_rebuild, h, L_rest, ground_contact, strip_node_contact);
+    bool bmh03 = false;
+    assemble_segment_strips_subwarp(env, sc, lane >> 3, lane & 7, 0xFFFFFFFFu, do_rebuild, h, L_rest, ground_contact, strip_node_contact, bmh03);
+    const uint32_t m_b03 = __ballot_sync(0xFFFFFFFFu, bmh03);
+    if (lane == 0) {
+        if (do_rebuild) env.last_bow03 = m_b03;
+        else if (m_b03 != env.last_bow03) env.bow_dirty = 1u;
+    }
     // Pass 2: segment 4 (lanes 0..7 only -> explicit 0x000000FFu sub-warp mask!)
     if (lane < STRIPS_PER_SEG) {
-        assemble_segment_strips_subwarp(env, sc, 4, lane, 0x000000FFu, do_rebuild, h, L_rest, ground_contact, strip_node_contact);
+        bool bmh4 = false;
+        assemble_segment_strips_subwarp(env, sc, 4, lane, 0x000000FFu, do_rebuild, h, L_rest, ground_contact, strip_node_contact, bmh4);
+        const uint32_t m_b4 = __ballot_sync(0x000000FFu, bmh4);
+        if (lane == 0) {
+            if (do_rebuild) env.last_bow4 = m_b4;
+            else if (m_b4 != env.last_bow4) env.bow_dirty = 1u;
+        }
     }
     __syncwarp();
 
@@ -1794,13 +1860,22 @@ __device__ __forceinline__ void rom_substep_warp(
                 rhs[6 + c] += h * env.plate_ext[p1][c] + dm1[c] * (gc - ray_m * env.v[p1][c]);
             }
             chol_solve_only_12x12_packed_f(S, inv_d, rhs);
+            bool ok = true;
             #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                env.v[p0][c] += rhs[c];
-                env.v[p1][c] += rhs[6 + c];
+            for (int c = 0; c < 12; ++c) {
+                if (!isfinite(rhs[c])) ok = false;
             }
-            se3_integrate_f(env.x[p0], env.v[p0], h);
-            se3_integrate_f(env.x[p1], env.v[p1], h);
+            if (!ok) {
+                env.seg_fail = 1;
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 6; ++c) {
+                    env.v[p0][c] += rhs[c];
+                    env.v[p1][c] += rhs[6 + c];
+                }
+                se3_integrate_f(env.x[p0], env.v[p0], h);
+                se3_integrate_f(env.x[p1], env.v[p1], h);
+            }
         }
     }
     __syncwarp();
@@ -1883,6 +1958,9 @@ __device__ __forceinline__ void load_env_smem(
         env.last_wlock = 0u;
         env.last_wslide = 0u;
         env.last_pwall = 0u;
+        env.last_bow03 = 0u;
+        env.last_bow4 = 0u;
+        env.bow_dirty = 0u;
     }
     __syncwarp();
 }
@@ -2281,6 +2359,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 4) rom_policy_step_kernel(
 //           180-Pair Finite-Cylinder Certified Wheel Clearance (0.05 ms!)
 // ---------------------------------------------------------------------------
 
+// === ROM_HYPER_SPLICE_GEOM_START ===
 __device__ __constant__ uint8_t PLATE_PAIR_I[45] = {
     0,0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1, 2,2,2,2,2,2,2, 3,3,3,3,3,3,
     4,4,4,4,4, 5,5,5,5, 6,6,6, 7,7, 8
@@ -2525,6 +2604,7 @@ __device__ __forceinline__ float eval_cyl_dir_gap_f(
     float sup_b = 0.006f * fabsf(db) + 0.018f * sb;
     return fabsf(dot3f(n, delta)) - sup_a - sup_b;
 }
+// === ROM_HYPER_SPLICE_GEOM_END ===
 
 __global__ void __launch_bounds__(256, 4) rom_eval_geom_clearance_kernel(
     int B,
@@ -2666,6 +2746,7 @@ __global__ void __launch_bounds__(256, 4) rom_eval_geom_clearance_kernel(
 //           Replaces ~120 Python/PyTorch kernels (~6-10 ms) with 1 launch (~0.12 ms)!
 // ---------------------------------------------------------------------------
 
+// === ROM_HYPER_SPLICE_POST_START ===
 __device__ __forceinline__ float smooth_abs_f(float x) {
     return hypotf(x, 5e-4f) - 5e-4f;
 }
@@ -2673,6 +2754,7 @@ __device__ __forceinline__ float smooth_abs_f(float x) {
 __device__ __forceinline__ float clean_f(float x) {
     return isfinite(x) ? x : 0.0f;
 }
+// === ROM_HYPER_SPLICE_POST_END ===
 
 __global__ void __launch_bounds__(256, 4) rom_post_step_kernel(
     int B,
@@ -3533,6 +3615,7 @@ __global__ void __launch_bounds__(256, 4) rom_reset_finalize_kernel(
 // Replaces ~60 full-batch PyTorch launches (~3.5 ms) with 1 sparse CUDA kernel (~0.03 ms!)
 // ---------------------------------------------------------------------------
 
+// === ROM_HYPER_SPLICE_RNG_START ===
 __device__ __forceinline__ float rng_u01_sm64(uint64_t& state) {
     state += 0x9e3779b97f4a7c15ULL;
     uint64_t z = state;
@@ -3541,6 +3624,7 @@ __device__ __forceinline__ float rng_u01_sm64(uint64_t& state) {
     z = z ^ (z >> 31);
     return (float)(z >> 40) * (1.0f / 16777216.0f);
 }
+// === ROM_HYPER_SPLICE_RNG_END ===
 
 __global__ void rom_reset_sample_v8_kernel(
     int B,

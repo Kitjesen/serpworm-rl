@@ -10,8 +10,9 @@ use crate::actuation::{
 };
 use crate::continuum::{CorotationalBeamData, DerBeamData, DerBeamState};
 use crate::integrator::{
-    BeamFactorKind, ContactBackend, EnergyMomentumReport, FactoredBipartiteSystem, IntegratorKind,
-    SolverConfig, SolverError, StepDiagnostics, WorldState,
+    generalized_alpha_params, BeamFactorKind, ContactBackend, EnergyMomentumReport,
+    FactoredBipartiteSystem, IntegratorKind, SolverConfig, SolverError, StepDiagnostics,
+    WorldState,
 };
 #[cfg(feature = "faer-sparse")]
 use crate::schur::FaerSparsePattern;
@@ -19,6 +20,7 @@ use crate::schur::{
     BeamSchurContribution, CorotationalBeamFactor, LinearSolveError, RigidSchurFactor,
     RigidSchurMatrix,
 };
+use fg_contact::arpc::{eval_arpc_site_newton_tangent, eval_sdf_surface_newton_tangent};
 use fg_contact::{
     accd_point_sdf, compute_safe_step_segments, compute_safe_step_segments_tight_inclusion,
     eval_arpc_site, eval_arpc_site_with_mass, eval_sdf_surface_contact, implicit_wheel_contact,
@@ -28,8 +30,8 @@ use fg_contact::{
 #[cfg(feature = "parry-mesh")]
 use fg_contact::tight_inclusion_point_triangle_ccd;
 use fg_ir::{
-    BeamFormulation, ColliderGeometry, ContactAttachment, ContactMode, GraphTopologyAnalysis,
-    RigidFlexGraph,
+    BeamFormulation, ColliderGeometry, ContactAttachment, ContactMode, ContactSiteSpec,
+    GraphTopologyAnalysis, RigidFlexGraph,
 };
 use fg_math::{so3_dexp_inv, Mat12, Mat3, Mat6, Quat, Se3, SolRefImp, Vec12, Vec3, Vec6};
 #[cfg(feature = "parry-mesh")]
@@ -48,13 +50,17 @@ pub(crate) enum BeamRuntime {
 /// Output of one linearized Newton tangent solve: `(delta_xi_nodes, delta_der_thetas)`.
 type NewtonLinearStep = (Vec<Vec6>, Vec<Option<Vec<f64>>>);
 
-/// Per-beam DER twist kinematics tuple `(dtheta, theta_vel, theta_accel)`.
-type DerKinematics = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>);
+/// Per-beam DER twist kinematics tuple `(dtheta, theta_vel, theta_accel, theta_aux_accel)`.
+type DerKinematics = (Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>, Vec<Vec<f64>>);
+
+/// Output of consistent initial acceleration solve (`M(x_0) * a_0 = f_0`).
+type InitAccelResult = Result<(Vec<Vec6>, Vec<Option<Vec<f64>>>), LinearSolveError>;
 
 /// Evaluated contact forces & tangent matrices for one step or Newton residual evaluation.
 pub(crate) struct ContactEvalBundle {
     pub(crate) body_wrenches: Vec<Vec6>,
     pub(crate) body_k_tan: Vec<Mat6>,
+    pub(crate) body_off_blocks: Vec<(usize, usize, Mat6)>,
     /// Per-beam interior node forces (indexed `[beam_idx][free_node_local_idx]`).
     pub(crate) beam_int_forces: Vec<Vec<Vec3>>,
     /// Per-beam interior node 3x3 SPD contact stiffness blocks.
@@ -69,6 +75,197 @@ pub(crate) struct ContactEvalBundle {
     pub(crate) _potential_energy: f64,
 }
 
+/// Output of dynamic sphere-sphere rigid-body contact pair evaluation.
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct BodyPairContactEval {
+    pub active: bool,
+    pub pen: f64,
+    pub n: Vec3,
+    pub arm_i: Vec3,
+    pub arm_j: Vec3,
+    pub ct: f64,
+    pub w_i: Vec6,
+    pub w_j: Vec6,
+}
+
+/// Collect all unordered non-adjacent rigid-body pairs `(i < j)` eligible for dynamic sphere-sphere collision.
+pub(crate) fn collect_body_collision_pairs(graph: &RigidFlexGraph) -> Vec<(usize, usize)> {
+    let nb = graph.bodies.len();
+    let mut adj = std::collections::HashSet::<(usize, usize)>::new();
+    for j in &graph.joints {
+        let (a, b) = (j.body_a.min(j.body_b), j.body_a.max(j.body_b));
+        adj.insert((a, b));
+    }
+    for b in &graph.beams {
+        if let Some(bb) = b.body_b {
+            let (x, y) = (b.body_a.min(bb), b.body_a.max(bb));
+            adj.insert((x, y));
+        }
+    }
+    let mut pairs = Vec::new();
+    for i in 0..nb {
+        if graph.bodies[i].collision_radius <= 0.0 {
+            continue;
+        }
+        for j in (i + 1)..nb {
+            if graph.bodies[j].collision_radius <= 0.0 {
+                continue;
+            }
+            if graph.bodies[i].is_fixed && graph.bodies[j].is_fixed {
+                continue;
+            }
+            if !adj.contains(&(i, j)) {
+                pairs.push((i, j));
+            }
+        }
+    }
+    pairs
+}
+
+/// Apply per-reset domain randomization multipliers to graph contact sites from immutable baseline modes.
+pub(crate) fn apply_site_domain_rand(
+    sites: &mut [ContactSiteSpec],
+    base_modes: &[ContactMode],
+    mu_scale: Option<f64>,
+    rolling_scale: Option<f64>,
+    clutch_drag_nm: Option<f64>,
+) {
+    for (site, base_mode) in sites.iter_mut().zip(base_modes.iter()) {
+        match (&mut site.mode, base_mode) {
+            (
+                ContactMode::RatchetWheel {
+                    ref mut mu_fwd,
+                    ref mut rolling_resistance,
+                    clutch_drag_nm: ref mut cd,
+                    ..
+                },
+                ContactMode::RatchetWheel {
+                    mu_fwd: bmu,
+                    rolling_resistance: br,
+                    ..
+                },
+            ) => {
+                if let Some(ms) = mu_scale {
+                    *mu_fwd = bmu * ms.max(0.0);
+                }
+                if let Some(rs) = rolling_scale {
+                    *rolling_resistance = br * rs.max(0.0);
+                }
+                if let Some(c) = clutch_drag_nm {
+                    *cd = c.max(0.0);
+                }
+            }
+            (
+                ContactMode::AnisotropicScale {
+                    ref mut mu_fwd,
+                    ref mut mu_rev,
+                    ref mut mu_lat,
+                    ..
+                },
+                ContactMode::AnisotropicScale {
+                    mu_fwd: b0,
+                    mu_rev: b1,
+                    mu_lat: b2,
+                    ..
+                },
+            ) => {
+                if let Some(ms) = mu_scale {
+                    let s = ms.max(0.0);
+                    *mu_fwd = b0 * s;
+                    *mu_rev = b1 * s;
+                    *mu_lat = b2 * s;
+                }
+            }
+            (
+                ContactMode::IsotropicPad { ref mut mu, .. },
+                ContactMode::IsotropicPad { mu: bmu, .. },
+            ) => {
+                if let Some(ms) = mu_scale {
+                    *mu = bmu * ms.max(0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Evaluate pairwise dynamic sphere-sphere action-reaction contact wrenches.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_body_pair_contact(
+    pose_i: Se3,
+    vel_i: Vec6,
+    rad_i: f64,
+    pose_j: Se3,
+    vel_j: Vec6,
+    rad_j: f64,
+    k: f64,
+    c: f64,
+    mu: f64,
+) -> BodyPairContactEval {
+    let d_vec = pose_i.pos - pose_j.pos;
+    let dist = d_vec.norm();
+    let pen = (rad_i + rad_j) - dist;
+    if pen <= 0.0 || dist < 1e-12 {
+        return BodyPairContactEval::default();
+    }
+    let n = d_vec * (1.0 / dist);
+    // Use midpoint of the overlap segment so both contact points coincide (p_ci == p_cj),
+    // eliminating spurious (-pen * n) x f_fric couples and guaranteeing exact angular momentum conservation.
+    let arm_i = n * (-rad_i + 0.5 * pen);
+    let arm_j = n * (rad_j - 0.5 * pen);
+    let v_ci = vel_i.lin() + vel_i.ang().cross(arm_i);
+    let v_cj = vel_j.lin() + vel_j.ang().cross(arm_j);
+    let v_rel = v_ci - v_cj;
+    let vn = v_rel.dot(n);
+    let fn_val = (k * pen - c * vn).max(0.0);
+    if fn_val <= 0.0 {
+        return BodyPairContactEval::default();
+    }
+    let vt = v_rel - n * vn;
+    let vt_mag = vt.norm();
+    let v_reg = 0.015;
+    let th = (vt_mag / v_reg).tanh();
+    let inv_vt = if vt_mag > 1e-9 {
+        th / vt_mag
+    } else {
+        1.0 / v_reg
+    };
+    let ct = (mu * fn_val / v_reg) * (1.0 - th * th).max(0.0);
+    let f_fric = vt * (-(mu * fn_val * inv_vt));
+    let f_tot = n * fn_val + f_fric;
+    let w_i = Vec6::from_parts(f_tot, arm_i.cross(f_tot));
+    let w_j = Vec6::from_parts(-f_tot, arm_j.cross(-f_tot));
+
+    BodyPairContactEval {
+        active: true,
+        pen,
+        n,
+        arm_i,
+        arm_j,
+        ct,
+        w_i,
+        w_j,
+    }
+}
+
+/// Assemble exact coupled `12x12` contact tangent stiffness blocks `(K_ii, K_jj, K_ij, K_ji)`
+/// matching `J_p^T K_lin J_p` for `J_p = [-I, S(arm_i), I, -S(arm_j)]`.
+#[inline]
+fn assemble_contact_pos_12x12(arm_i: Vec3, arm_j: Vec3, k_lin: Mat3) -> (Mat6, Mat6, Mat6, Mat6) {
+    let sa = arm_i.skew();
+    let sb = arm_j.skew();
+    let k_sa = k_lin.mul_mat(sa);
+    let sa_k = sa.mul_mat(k_lin);
+    let k_sb = k_lin.mul_mat(sb);
+    let sb_k = sb.mul_mat(k_lin);
+    let k_ii = Mat6::from_blocks(k_lin, -k_sa, sa_k, -sa_k.mul_mat(sa));
+    let k_jj = Mat6::from_blocks(k_lin, -k_sb, sb_k, -sb_k.mul_mat(sb));
+    let k_ij = Mat6::from_blocks(-k_lin, k_sb, -sa_k, sa_k.mul_mat(sb));
+    let k_ji = Mat6::from_blocks(-k_lin, k_sa, -sb_k, sb_k.mul_mat(sa));
+    (k_ii, k_jj, k_ij, k_ji)
+}
+
 /// Complete rigid-flexible continuum simulation world.
 pub struct FlexGraphWorld {
     pub graph: RigidFlexGraph,
@@ -80,6 +277,17 @@ pub struct FlexGraphWorld {
     pub(crate) beams: Vec<BeamRuntime>,
     /// Precomputed segment pairs `(node_u, node_v)` across all beams with `enable_self_contact == true`.
     self_contact_segments: Vec<(usize, usize)>,
+    /// Precomputed non-adjacent rigid-body pairs `(i < j)` eligible for dynamic sphere-sphere contact.
+    body_collision_pairs: Vec<(usize, usize)>,
+    /// Baseline per-body masses/inertias, contact modes, and beam/tendon/joint params for domain randomization.
+    base_body_masses: Vec<f64>,
+    base_body_inertias: Vec<Mat3>,
+    base_site_modes: Vec<ContactMode>,
+    base_beam_youngs: Vec<f64>,
+    base_tendon_stiffness: Vec<f64>,
+    base_tendon_slack: Vec<f64>,
+    base_joint_kp: Vec<f64>,
+    base_joint_kd: Vec<f64>,
     /// Sorted unique tendon actuator IDs present in `graph.tendons`.
     pub(crate) tendon_actuator_ids: Vec<usize>,
     /// Sorted unique joint actuator IDs present in `graph.joints`.
@@ -284,6 +492,7 @@ impl FlexGraphWorld {
             poses: rest_poses.clone(),
             vels: vec![Vec6::ZERO; total_nodes],
             accels: vec![Vec6::ZERO; total_nodes],
+            aux_accels: vec![Vec6::ZERO; total_nodes],
             prev_dx: vec![Vec6::ZERO; total_nodes],
             prev_vels: vec![Vec6::ZERO; total_nodes],
             actuation,
@@ -291,6 +500,7 @@ impl FlexGraphWorld {
             contact_normal_forces: vec![0.0; n_sites],
             contact_slips: vec![[0.0; 2]; n_sites],
             der_states,
+            aux_der_theta_accels: der_theta_accels.clone(),
             der_theta_accels,
             prev_der_dtheta,
             prev_der_theta_vel,
@@ -317,6 +527,16 @@ impl FlexGraphWorld {
             None
         };
 
+        let body_collision_pairs = collect_body_collision_pairs(&graph);
+        let base_body_masses: Vec<f64> = graph.bodies.iter().map(|b| b.mass).collect();
+        let base_body_inertias: Vec<Mat3> = graph.bodies.iter().map(|b| b.inertia).collect();
+        let base_site_modes: Vec<ContactMode> = graph.contact_sites.iter().map(|s| s.mode).collect();
+        let base_beam_youngs: Vec<f64> = graph.beams.iter().map(|b| b.material.youngs_modulus).collect();
+        let base_tendon_stiffness: Vec<f64> = graph.tendons.iter().map(|t| t.stiffness).collect();
+        let base_tendon_slack: Vec<f64> = graph.tendons.iter().map(|t| t.slack).collect();
+        let base_joint_kp: Vec<f64> = graph.joints.iter().map(|j| j.kp).collect();
+        let base_joint_kd: Vec<f64> = graph.joints.iter().map(|j| j.kd).collect();
+
         Ok(Self {
             graph,
             analysis,
@@ -326,6 +546,15 @@ impl FlexGraphWorld {
             rest_poses,
             beams,
             self_contact_segments,
+            body_collision_pairs,
+            base_body_masses,
+            base_body_inertias,
+            base_site_modes,
+            base_beam_youngs,
+            base_tendon_stiffness,
+            base_tendon_slack,
+            base_joint_kp,
+            base_joint_kd,
             tendon_actuator_ids,
             joint_actuator_ids,
             #[cfg(feature = "faer-sparse")]
@@ -399,6 +628,98 @@ impl FlexGraphWorld {
         }
     }
 
+    /// Apply per-environment domain randomization multipliers from baseline graph parameters.
+    pub fn apply_domain_rand(
+        &mut self,
+        mass_scale: Option<f64>,
+        mu_scale: Option<f64>,
+        rolling_scale: Option<f64>,
+        clutch_drag_nm: Option<f64>,
+    ) {
+        self.apply_domain_rand_v2(
+            mass_scale,
+            mu_scale,
+            rolling_scale,
+            clutch_drag_nm,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Apply full 9-parameter per-environment domain randomization from immutable baseline snapshots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_domain_rand_v2(
+        &mut self,
+        mass_scale: Option<f64>,
+        mu_scale: Option<f64>,
+        rolling_scale: Option<f64>,
+        clutch_drag_nm: Option<f64>,
+        beam_stiffness_scale: Option<f64>,
+        tendon_stiffness_scale: Option<f64>,
+        tendon_slack_delta: Option<f64>,
+        joint_kp_scale: Option<f64>,
+        joint_kd_scale: Option<f64>,
+    ) {
+        if let Some(ms) = mass_scale {
+            let s = ms.max(1e-6);
+            for (bi, body) in self.graph.bodies.iter_mut().enumerate() {
+                if !body.is_fixed {
+                    body.mass = (self.base_body_masses[bi] * s).max(1e-6);
+                    body.inertia = self.base_body_inertias[bi] * s;
+                }
+            }
+        }
+        apply_site_domain_rand(
+            &mut self.graph.contact_sites,
+            &self.base_site_modes,
+            mu_scale,
+            rolling_scale,
+            clutch_drag_nm,
+        );
+        if let Some(bs) = beam_stiffness_scale {
+            let s = bs.max(1e-6);
+            let mut rebuild = false;
+            for (si, beam) in self.graph.beams.iter_mut().enumerate() {
+                let target = (self.base_beam_youngs[si] * s).max(1e-6);
+                if (beam.material.youngs_modulus - target).abs() > 1e-12 * target.max(1.0) {
+                    beam.material.youngs_modulus = target;
+                    rebuild = true;
+                }
+            }
+            if rebuild {
+                self.rebuild_beam_data();
+            }
+        }
+        if let Some(ts) = tendon_stiffness_scale {
+            let s = ts.max(0.0);
+            for (ti, ten) in self.graph.tendons.iter_mut().enumerate() {
+                ten.stiffness = (self.base_tendon_stiffness[ti] * s).max(0.0);
+            }
+        }
+        if let Some(sd) = tendon_slack_delta {
+            if sd.is_finite() {
+                for (ti, ten) in self.graph.tendons.iter_mut().enumerate() {
+                    ten.slack = self.base_tendon_slack[ti] + sd;
+                }
+            }
+        }
+        if let Some(kp_s) = joint_kp_scale {
+            let s = kp_s.max(0.0);
+            for (ji, jnt) in self.graph.joints.iter_mut().enumerate() {
+                jnt.kp = (self.base_joint_kp[ji] * s).max(0.0);
+            }
+        }
+        if let Some(kd_s) = joint_kd_scale {
+            let s = kd_s.max(0.0);
+            for (ji, jnt) in self.graph.joints.iter_mut().enumerate() {
+                jnt.kd = (self.base_joint_kd[ji] * s).max(0.0);
+            }
+        }
+    }
+
     /// Reset world state cleanly to its initial rest configuration and zero velocities.
     pub fn reset(&mut self) {
         let total = self.analysis.indexing.total_nodes;
@@ -407,6 +728,8 @@ impl FlexGraphWorld {
         self.state.poses.clone_from(&self.rest_poses);
         self.state.vels.fill(Vec6::ZERO);
         self.state.accels.fill(Vec6::ZERO);
+        self.state.aux_accels.resize(total, Vec6::ZERO);
+        self.state.aux_accels.fill(Vec6::ZERO);
         self.state.prev_dx.fill(Vec6::ZERO);
         self.state.prev_vels.fill(Vec6::ZERO);
         self.state.actuation = ActuationState::from_specs(
@@ -424,6 +747,11 @@ impl FlexGraphWorld {
                 let (_, st) = DerBeamData::from_spec(spec);
                 self.state.der_states[s] = Some(st);
                 self.state.der_theta_accels[s].fill(0.0);
+                if self.state.aux_der_theta_accels.len() <= s {
+                    self.state.aux_der_theta_accels.resize(s + 1, Vec::new());
+                }
+                self.state.aux_der_theta_accels[s].resize(spec.n_elements, 0.0);
+                self.state.aux_der_theta_accels[s].fill(0.0);
                 self.state.prev_der_dtheta[s].fill(0.0);
                 self.state.prev_der_theta_vel[s].fill(0.0);
             }
@@ -534,13 +862,25 @@ impl FlexGraphWorld {
 
     /// Advance the world by one time step `dt`.
     pub fn step(&mut self, dt: f64) -> Result<StepDiagnostics, SolverError> {
+        self.step_inner(dt, true)
+    }
+
+    /// Advance the world by one time step `dt` inside an outer Rayon batch (disables inner beam Rayon).
+    pub fn step_in_batch(&mut self, dt: f64) -> Result<StepDiagnostics, SolverError> {
+        self.step_inner(dt, false)
+    }
+
+    fn step_inner(&mut self, dt: f64, allow_inner_par: bool) -> Result<StepDiagnostics, SolverError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(SolverError::InvalidDt(dt));
         }
         match self.config.integrator {
-            IntegratorKind::LinearlyImplicitEuler => self.step_linearly_implicit_euler(dt),
+            IntegratorKind::LinearlyImplicitEuler => {
+                self.step_linearly_implicit_euler(dt, allow_inner_par)
+            }
             IntegratorKind::DampedNewtonEuler
             | IntegratorKind::NewmarkBeta { .. }
+            | IntegratorKind::GeneralizedAlpha { .. }
             | IntegratorKind::Bdf2 => self.step_damped_newton(dt),
         }
     }
@@ -554,12 +894,25 @@ impl FlexGraphWorld {
         Ok(last)
     }
 
+    /// Advance the world by `n_steps` inside an outer Rayon batch (disables inner beam Rayon).
+    pub fn step_n_in_batch(
+        &mut self,
+        n_steps: usize,
+        dt: f64,
+    ) -> Result<StepDiagnostics, SolverError> {
+        let mut last = StepDiagnostics::default();
+        for _ in 0..n_steps {
+            last = self.step_in_batch(dt)?;
+        }
+        Ok(last)
+    }
+
     /// Step a batch of independent `FlexGraphWorld` environments in parallel across CPU cores via Rayon.
     pub fn step_batch_rayon(
         worlds: &mut [FlexGraphWorld],
         dt: f64,
     ) -> Result<Vec<StepDiagnostics>, SolverError> {
-        worlds.par_iter_mut().map(|w| w.step(dt)).collect()
+        worlds.par_iter_mut().map(|w| w.step_in_batch(dt)).collect()
     }
 
     /// Step a batch of `FlexGraphWorld` environments for `n_steps` each in parallel via Rayon.
@@ -570,7 +923,7 @@ impl FlexGraphWorld {
     ) -> Result<Vec<StepDiagnostics>, SolverError> {
         worlds
             .par_iter_mut()
-            .map(|w| w.step_n(n_steps, dt))
+            .map(|w| w.step_n_in_batch(n_steps, dt))
             .collect()
     }
 
@@ -617,10 +970,23 @@ impl FlexGraphWorld {
         k_scale_barrier: f64,
         c_scale_fric: f64,
     ) -> ContactEvalBundle {
+        self.evaluate_contacts_inner(poses, vels, dt, k_scale_barrier, c_scale_fric, false)
+    }
+
+    pub(crate) fn evaluate_contacts_inner(
+        &self,
+        poses: &[Se3],
+        vels: &[Vec6],
+        dt: f64,
+        k_scale_barrier: f64,
+        c_scale_fric: f64,
+        add_body_vel_stabilization: bool,
+    ) -> ContactEvalBundle {
         let nb = self.graph.bodies.len();
         let n_sites = self.graph.contact_sites.len();
         let mut body_wrenches = vec![Vec6::ZERO; nb];
         let mut body_k_tan = vec![Mat6::ZERO; nb];
+        let mut body_off_blocks: Vec<(usize, usize, Mat6)> = Vec::new();
         let mut beam_int_forces: Vec<Vec<Vec3>> = self
             .analysis
             .indexing
@@ -994,9 +1360,71 @@ impl FlexGraphWorld {
             }
         }
 
+        // --- 4. Dynamic Sphere-Sphere Rigid-Body Collision ---
+        if self.config.enable_body_collision && !self.body_collision_pairs.is_empty() {
+            let k_bc = self.config.body_collision_k.max(0.0);
+            let c_bc = self.config.body_collision_c.max(0.0);
+            let mu_bc = self.config.body_collision_mu.max(0.0);
+            for &(bi, bj) in &self.body_collision_pairs {
+                let ev = eval_body_pair_contact(
+                    poses[bi],
+                    vels[bi],
+                    self.graph.bodies[bi].collision_radius,
+                    poses[bj],
+                    vels[bj],
+                    self.graph.bodies[bj].collision_radius,
+                    k_bc,
+                    c_bc,
+                    mu_bc,
+                );
+                if ev.active {
+                    active_self_contacts += 1;
+                    potential_energy += 0.5 * k_bc * ev.pen * ev.pen;
+                    let use_implicit_body_col = add_body_vel_stabilization
+                        && !matches!(
+                            self.config.contact,
+                            ContactBackend::Arpc { implicit: false }
+                                | ContactBackend::GpuCoreKelvinParity { .. }
+                        );
+                    let free_i = !self.graph.bodies[bi].is_fixed;
+                    let free_j = !self.graph.bodies[bj].is_fixed;
+                    if use_implicit_body_col {
+                        let inv_dt = 1.0 / dt.max(1e-12);
+                        let n_outer = ev.n.outer(ev.n);
+                        let k_lin = n_outer * (k_bc * dt * dt + c_bc * dt)
+                            + (Mat3::IDENTITY - n_outer) * (ev.ct * dt);
+                        let (k_ii, k_jj, k_ij, k_ji) =
+                            assemble_contact_pos_12x12(ev.arm_i, ev.arm_j, k_lin);
+                        if free_i {
+                            body_wrenches[bi] +=
+                                ev.w_i + (k_ii.mul_vec(vels[bi]) + k_ij.mul_vec(vels[bj])) * inv_dt;
+                            body_k_tan[bi] += k_ii;
+                        }
+                        if free_j {
+                            body_wrenches[bj] +=
+                                ev.w_j + (k_ji.mul_vec(vels[bi]) + k_jj.mul_vec(vels[bj])) * inv_dt;
+                            body_k_tan[bj] += k_jj;
+                        }
+                        if free_i && free_j {
+                            body_off_blocks.push((bi, bj, k_ij));
+                            body_off_blocks.push((bj, bi, k_ji));
+                        }
+                    } else {
+                        if free_i {
+                            body_wrenches[bi] += ev.w_i;
+                        }
+                        if free_j {
+                            body_wrenches[bj] += ev.w_j;
+                        }
+                    }
+                }
+            }
+        }
+
         ContactEvalBundle {
             body_wrenches,
             body_k_tan,
+            body_off_blocks,
             beam_int_forces,
             beam_int_k,
             next_site_states,
@@ -1012,8 +1440,12 @@ impl FlexGraphWorld {
     /// 1-step Linearly Implicit Euler matching `serpworm.physics.gpu_core.GPUCore` to `< 1e-10` FP64,
     /// extended seamlessly to all 3 Schur routes, cantilevers, DER rods, ARPC, IPC self-contact,
     /// and Delassus-Schur Frictional Contact LCP!
-    fn step_linearly_implicit_euler(&mut self, dt: f64) -> Result<StepDiagnostics, SolverError> {
-        let (diag, _) = self.step_linearly_implicit_euler_inner(dt, false)?;
+    fn step_linearly_implicit_euler(
+        &mut self,
+        dt: f64,
+        allow_inner_par: bool,
+    ) -> Result<StepDiagnostics, SolverError> {
+        let (diag, _) = self.step_linearly_implicit_euler_inner(dt, false, allow_inner_par)?;
         Ok(diag)
     }
 
@@ -1023,7 +1455,7 @@ impl FlexGraphWorld {
         &mut self,
         dt: f64,
     ) -> Result<(StepDiagnostics, FactoredBipartiteSystem), SolverError> {
-        let (diag, fac_opt) = self.step_linearly_implicit_euler_inner(dt, true)?;
+        let (diag, fac_opt) = self.step_linearly_implicit_euler_inner(dt, true, true)?;
         Ok((
             diag,
             fac_opt.expect("return_factor=true always returns FactoredBipartiteSystem"),
@@ -1034,6 +1466,7 @@ impl FlexGraphWorld {
         &mut self,
         dt: f64,
         return_factor: bool,
+        allow_inner_par: bool,
     ) -> Result<(StepDiagnostics, Option<FactoredBipartiteSystem>), SolverError> {
         let nb = self.graph.bodies.len();
         let total = self.analysis.indexing.total_nodes;
@@ -1061,13 +1494,14 @@ impl FlexGraphWorld {
             dt,
         );
 
-        // 3. Evaluate contacts (ARPC / GpuCoreKelvinParity / SdfBarrier + SelfContact)
-        let contacts = self.evaluate_contacts(
+        // 3. Evaluate contacts (ARPC / GpuCoreKelvinParity / SdfBarrier + SelfContact + Body-Body)
+        let contacts = self.evaluate_contacts_inner(
             &self.state.poses,
             &self.state.vels,
             dt,
             dt * dt,
             dt,
+            true,
         );
 
         // 4. Assemble global RHS and per-beam condensation (Stage 1)
@@ -1096,6 +1530,16 @@ impl FlexGraphWorld {
             }
         }
 
+        // Scatter implicit dynamic body-body collision coupling blocks into rigid Schur matrix
+        for &(ba, bb, blk) in &contacts.body_off_blocks {
+            if let (Some(u), Some(v)) = (
+                self.analysis.body_to_free_slot[ba],
+                self.analysis.body_to_free_slot[bb],
+            ) {
+                rigid_mat.add_block(u, v, blk);
+            }
+        }
+
         let mut beam_factors: Vec<BeamFactorKind> = Vec::with_capacity(self.beams.len());
         let mut beam_contribs: Vec<BeamSchurContribution> = Vec::with_capacity(self.beams.len());
 
@@ -1105,7 +1549,7 @@ impl FlexGraphWorld {
             .iter()
             .all(|b| matches!(b, BeamRuntime::Corotational(_)));
 
-        if all_corot && self.beams.len() >= 4 {
+        if allow_inner_par && all_corot && self.beams.len() >= 4 {
             let use_jac = self.config.use_strain_jacobian;
             let results: Result<Vec<(CorotationalBeamFactor, BeamSchurContribution, Vec6, Vec6)>, LinearSolveError> =
                 self.beams
@@ -1253,6 +1697,7 @@ impl FlexGraphWorld {
             };
             let (dv_lcp, n_con, iters, res, normal_forces) = self.solve_delassus_lcp_correction(
                 &factored,
+                None,
                 &v_new,
                 dt,
                 &lcp,
@@ -1299,8 +1744,10 @@ impl FlexGraphWorld {
         self.state.prev_positions = self.state.poses.iter().map(|p| p.pos).collect();
         self.state.prev_vels.clone_from(&self.state.vels);
         let mut max_q_err = 0.0_f64;
+        self.state.aux_accels.resize(total, Vec6::ZERO);
         for i in 0..total {
             self.state.accels[i] = (v_new[i] - self.state.vels[i]) * (1.0 / dt);
+            self.state.aux_accels[i] = self.state.accels[i];
             self.state.prev_dx[i] = v_new[i] * dt;
             self.state.vels[i] = v_new[i];
             if i < nb && self.graph.bodies[i].is_fixed {
@@ -1312,15 +1759,20 @@ impl FlexGraphWorld {
         }
 
         // Advance DER twist angles & parallel-transport Bishop frames
+        if self.state.aux_der_theta_accels.len() < self.beams.len() {
+            self.state.aux_der_theta_accels.resize(self.beams.len(), Vec::new());
+        }
         for (s, br) in self.beams.iter().enumerate() {
             if let (BeamRuntime::Der(data), Some(ref mut dst), Some(ref v_th)) =
                 (br, &mut self.state.der_states[s], &der_theta_vels[s])
             {
                 let map = &self.analysis.indexing.beam_maps[s];
+                self.state.aux_der_theta_accels[s].resize(data.n_elements, 0.0);
                 for e in 0..data.n_elements {
                     self.state.prev_der_theta_vel[s][e] = dst.theta_vel[e];
                     self.state.prev_der_dtheta[s][e] = dt * v_th[e];
                     self.state.der_theta_accels[s][e] = (v_th[e] - dst.theta_vel[e]) / dt;
+                    self.state.aux_der_theta_accels[s][e] = self.state.der_theta_accels[s][e];
                     dst.theta_vel[e] = v_th[e];
                     dst.theta[e] += dt * v_th[e];
                 }
@@ -1366,7 +1818,13 @@ impl FlexGraphWorld {
         dt: f64,
         use_strain_jacobian: bool,
     ) -> Result<(CorotationalBeamFactor, BeamSchurContribution, Vec6, Vec6), LinearSolveError> {
-        let eval = data.evaluate(map, poses, use_strain_jacobian);
+        let eval = data.evaluate_with_options(
+            map,
+            poses,
+            use_strain_jacobian,
+            self.config.use_geometric_stiffness,
+            false,
+        );
         let n_el = data.n_elements;
         let n_free = map.free_node_ids.len();
 
@@ -1376,7 +1834,8 @@ impl FlexGraphWorld {
         let mut end_b_rhs = Vec6::ZERO;
 
         let cm = 1.0 + dt * data.rayleigh_alpha;
-        let ck = dt * data.rayleigh_beta + dt * dt;
+        let c_damp_k = dt * data.rayleigh_beta;
+        let c_stiff_k = dt * dt;
 
         for e in 0..n_el {
             let n0 = map.chain_node_ids[e];
@@ -1395,7 +1854,19 @@ impl FlexGraphWorld {
             } else {
                 int_rhs[e] += rhs_e.tail();
             }
-            elem_a.push(eval.elem_m[e] * cm + eval.elem_k[e] * ck);
+            let a_e = if self.config.use_geometric_stiffness && use_strain_jacobian {
+                let raw = eval.elem_m[e] * cm
+                    + eval.elem_k[e] * c_damp_k
+                    + eval.elem_k_tan[e] * c_stiff_k;
+                if self.config.project_corot_hessian_spd && !raw.is_spd() {
+                    eval.elem_m[e] * cm + eval.elem_k[e] * (c_damp_k + c_stiff_k)
+                } else {
+                    raw
+                }
+            } else {
+                eval.elem_m[e] * cm + eval.elem_k[e] * (c_damp_k + c_stiff_k)
+            };
+            elem_a.push(a_e);
         }
 
         let mut int_k6 = vec![Mat6::ZERO; n_free];
@@ -1421,6 +1892,8 @@ impl FlexGraphWorld {
     /// Clamping, and Adaptive Levenberg-Marquardt Regularization on $SE(3)$ supporting:
     /// - `IntegratorKind::DampedNewtonEuler` (exact angular-momentum conserving Backward Euler),
     /// - `IntegratorKind::NewmarkBeta { beta, gamma }` (2nd-order symplectic/trapezoidal),
+    /// - `IntegratorKind::GeneralizedAlpha { rho_inf }` (2nd-order Chung-Hulbert / Brüls-Cardona
+    ///   with tunable high-frequency spectral dissipation $\rho_\infty \in [0, 1]$),
     /// - `IntegratorKind::Bdf2` (2nd-order L-stable).
     fn step_damped_newton(&mut self, dt: f64) -> Result<StepDiagnostics, SolverError> {
         let nb = self.graph.bodies.len();
@@ -1430,14 +1903,44 @@ impl FlexGraphWorld {
         // Advance tendon servos once at start of step
         advance_tendon_servos(&self.graph.tendons, &mut self.state.actuation, dt);
 
+        // Ensure auxiliary Generalized-alpha acceleration buffers are sized cleanly (serde back-compat)
+        if self.state.aux_accels.len() != total {
+            self.state.aux_accels = self.state.accels.clone();
+        }
+        if self.state.aux_der_theta_accels.len() != self.beams.len() {
+            self.state.aux_der_theta_accels = self.state.der_theta_accels.clone();
+        }
+
+        // Consistent initial acceleration solve `M(x_0) a_0 = f_0` on step 0 for Lie-group
+        // Generalized-alpha (Brüls & Cardona 2010 Algorithm 1) so 2nd-order O(dt^2) accuracy
+        // holds from step 0 with zero startup velocity kick.
+        if self.state.step_count == 0
+            && matches!(self.config.integrator, IntegratorKind::GeneralizedAlpha { .. })
+            && self.state.accels.iter().all(|a| a.max_abs() == 0.0)
+            && self.state.aux_accels.iter().all(|a| a.max_abs() == 0.0)
+        {
+            if let Ok((a0, der_a0)) = self.solve_consistent_initial_acceleration(dt) {
+                self.state.accels = a0.clone();
+                self.state.aux_accels = a0;
+                for s in 0..self.beams.len() {
+                    if let Some(da) = &der_a0[s] {
+                        self.state.der_theta_accels[s] = da.clone();
+                        self.state.aux_der_theta_accels[s] = da.clone();
+                    }
+                }
+            }
+        }
+
         // Save step-n base state
         let x_n = self.state.poses.clone();
         let v_n = self.state.vels.clone();
         let a_n = self.state.accels.clone();
+        let aux_a_n = self.state.aux_accels.clone();
         let prev_dx = self.state.prev_dx.clone();
         let prev_v = self.state.prev_vels.clone();
         let der_n = self.state.der_states.clone();
         let der_a_n = self.state.der_theta_accels.clone();
+        let der_aux_a_n = self.state.aux_der_theta_accels.clone();
         let prev_der_dth = self.state.prev_der_dtheta.clone();
         let prev_der_v = self.state.prev_der_theta_vel.clone();
 
@@ -1461,6 +1964,10 @@ impl FlexGraphWorld {
                 let g = gamma.clamp(0.5, 1.0);
                 (g / (b * dt), 1.0 / (b * dt * dt))
             }
+            IntegratorKind::GeneralizedAlpha { rho_inf } => {
+                let (am, af, b, g) = generalized_alpha_params(rho_inf);
+                (g / (b * dt), (1.0 - am) / ((1.0 - af) * b * dt * dt))
+            }
             IntegratorKind::Bdf2 => {
                 if is_bdf2_active {
                     (1.5 / dt, 2.25 / (dt * dt))
@@ -1470,11 +1977,12 @@ impl FlexGraphWorld {
             }
         };
 
-        // Kinematic evaluator: given trial poses `x_k` -> `(v_k, a_k)` on SE(3)
-        let compute_kinematics = |x_k: &[Se3]| -> (Vec<Vec6>, Vec<Vec6>, Vec<Vec6>) {
+        // Kinematic evaluator: given trial poses `x_k` -> `(dx, v_k, a_k, aux_a_k)` on SE(3)
+        let compute_kinematics = |x_k: &[Se3]| -> (Vec<Vec6>, Vec<Vec6>, Vec<Vec6>, Vec<Vec6>) {
             let mut dx = vec![Vec6::ZERO; total];
             let mut v_k = vec![Vec6::ZERO; total];
             let mut a_k = vec![Vec6::ZERO; total];
+            let mut aux_a_k = vec![Vec6::ZERO; total];
             for i in 0..total {
                 if i < nb && self.graph.bodies[i].is_fixed {
                     continue;
@@ -1486,6 +1994,7 @@ impl FlexGraphWorld {
                     IntegratorKind::DampedNewtonEuler | IntegratorKind::LinearlyImplicitEuler => {
                         v_k[i] = dx[i] * (1.0 / dt);
                         a_k[i] = (v_k[i] - v_n[i]) * (1.0 / dt);
+                        aux_a_k[i] = a_k[i];
                     }
                     IntegratorKind::NewmarkBeta { beta, gamma } => {
                         let b = beta.clamp(0.05, 0.5);
@@ -1494,6 +2003,19 @@ impl FlexGraphWorld {
                             - v_n[i] * (1.0 / (b * dt))
                             - a_n[i] * (0.5 / b - 1.0);
                         v_k[i] = v_n[i] + a_n[i] * ((1.0 - g) * dt) + a_k[i] * (g * dt);
+                        aux_a_k[i] = a_k[i];
+                    }
+                    IntegratorKind::GeneralizedAlpha { rho_inf } => {
+                        let (am, af, b, g) = generalized_alpha_params(rho_inf);
+                        let aux_k = dx[i] * (1.0 / (b * dt * dt))
+                            - v_n[i] * (1.0 / (b * dt))
+                            - aux_a_n[i] * (0.5 / b - 1.0);
+                        aux_a_k[i] = aux_k;
+                        v_k[i] = v_n[i] + aux_a_n[i] * ((1.0 - g) * dt) + aux_k * (g * dt);
+                        let inv_1maf = 1.0 / (1.0 - af);
+                        a_k[i] = aux_k * ((1.0 - am) * inv_1maf)
+                            + aux_a_n[i] * (am * inv_1maf)
+                            - a_n[i] * (af * inv_1maf);
                     }
                     IntegratorKind::Bdf2 => {
                         if is_bdf2_active {
@@ -1504,23 +2026,26 @@ impl FlexGraphWorld {
                             v_k[i] = dx[i] * (1.0 / dt);
                             a_k[i] = (v_k[i] - v_n[i]) * (1.0 / dt);
                         }
+                        aux_a_k[i] = a_k[i];
                     }
                 }
             }
-            (dx, v_k, a_k)
+            (dx, v_k, a_k, aux_a_k)
         };
 
-        // DER twist kinematics evaluator matching the active integrator (Euler / NewmarkBeta / Bdf2)
+        // DER twist kinematics evaluator matching the active integrator (Euler / NewmarkBeta / GeneralizedAlpha / Bdf2)
         let compute_der_kinematics = |der_k: &[Option<DerBeamState>]| -> DerKinematics {
                 let mut dth_all = vec![Vec::new(); self.beams.len()];
                 let mut vth_all = vec![Vec::new(); self.beams.len()];
                 let mut ath_all = vec![Vec::new(); self.beams.len()];
+                let mut aux_ath_all = vec![Vec::new(); self.beams.len()];
                 for (s, br) in self.beams.iter().enumerate() {
                     if let (BeamRuntime::Der(data), Some(dst), Some(dn)) = (br, &der_k[s], &der_n[s])
                     {
                         let mut dth_v = vec![0.0; data.n_elements];
                         let mut vth_v = vec![0.0; data.n_elements];
                         let mut ath_v = vec![0.0; data.n_elements];
+                        let mut aux_ath_v = vec![0.0; data.n_elements];
                         for e in 0..data.n_elements {
                             let dth = dst.theta[e] - dn.theta[e];
                             dth_v[e] = dth;
@@ -1529,6 +2054,7 @@ impl FlexGraphWorld {
                                 | IntegratorKind::LinearlyImplicitEuler => {
                                     vth_v[e] = dth / dt;
                                     ath_v[e] = (vth_v[e] - dn.theta_vel[e]) / dt;
+                                    aux_ath_v[e] = ath_v[e];
                                 }
                                 IntegratorKind::NewmarkBeta { beta, gamma } => {
                                     let b = beta.clamp(0.05, 0.5);
@@ -1537,9 +2063,25 @@ impl FlexGraphWorld {
                                         - dn.theta_vel[e] / (b * dt)
                                         - der_a_n[s][e] * (0.5 / b - 1.0);
                                     ath_v[e] = a_th;
+                                    aux_ath_v[e] = a_th;
                                     vth_v[e] = dn.theta_vel[e]
                                         + (1.0 - g) * dt * der_a_n[s][e]
                                         + g * dt * a_th;
+                                }
+                                IntegratorKind::GeneralizedAlpha { rho_inf } => {
+                                    let (am, af, b, g) = generalized_alpha_params(rho_inf);
+                                    let aux_n = der_aux_a_n[s][e];
+                                    let aux_k = dth / (b * dt * dt)
+                                        - dn.theta_vel[e] / (b * dt)
+                                        - aux_n * (0.5 / b - 1.0);
+                                    aux_ath_v[e] = aux_k;
+                                    vth_v[e] = dn.theta_vel[e]
+                                        + (1.0 - g) * dt * aux_n
+                                        + g * dt * aux_k;
+                                    let inv_1maf = 1.0 / (1.0 - af);
+                                    ath_v[e] = ((1.0 - am) * aux_k + am * aux_n
+                                        - af * der_a_n[s][e])
+                                        * inv_1maf;
                                 }
                                 IntegratorKind::Bdf2 => {
                                     if is_bdf2_active {
@@ -1551,15 +2093,17 @@ impl FlexGraphWorld {
                                         vth_v[e] = dth / dt;
                                         ath_v[e] = (vth_v[e] - dn.theta_vel[e]) / dt;
                                     }
+                                    aux_ath_v[e] = ath_v[e];
                                 }
                             }
                         }
                         dth_all[s] = dth_v;
                         vth_all[s] = vth_v;
                         ath_all[s] = ath_v;
+                        aux_ath_all[s] = aux_ath_v;
                     }
                 }
-                (dth_all, vth_all, ath_all)
+                (dth_all, vth_all, ath_all, aux_ath_all)
             };
 
         let residual_norms = |r: &[Vec6], dth_r: &[Vec<f64>]| -> (f64, f64) {
@@ -1574,33 +2118,45 @@ impl FlexGraphWorld {
             (inf, l2_sq.sqrt())
         };
 
-        // Initial predictor x^{(0)} on SE(3)
+        // Initial predictor x^{(0)} on SE(3):
+        // - For NewmarkBeta / GeneralizedAlpha, use the exact zero-new-acceleration predictor
+        //   `dx0 = dt * v_n + (0.5 - beta) * dt^2 * a_aux_n`, which preserves Chung-Hulbert
+        //   velocity-overshoot cancellation at rho_inf -> 0 (h*v_1 + h^2*(0.5-beta)*a_aux_1 == 0!).
+        // - Guard against extreme initial shock accelerations on ultra-stiff 200 GPa elements by
+        //   falling back to `x_n` (`dx0 = 0`) if the predicted step exceeds safe geometric bounds.
         let mut x_trial = x_n.clone();
         for i in 0..total {
             if i < nb && self.graph.bodies[i].is_fixed {
                 continue;
             }
-            let dx0 = match self.config.integrator {
-                IntegratorKind::NewmarkBeta { .. } => v_n[i] * dt + a_n[i] * (0.5 * dt * dt),
+            let raw_dx0 = match self.config.integrator {
+                IntegratorKind::NewmarkBeta { beta, .. } => {
+                    let b = beta.clamp(0.05, 0.5);
+                    v_n[i] * dt + a_n[i] * ((0.5 - b) * dt * dt)
+                }
+                IntegratorKind::GeneralizedAlpha { rho_inf } => {
+                    let (_, _, b, _) = generalized_alpha_params(rho_inf);
+                    v_n[i] * dt + aux_a_n[i] * ((0.5 - b) * dt * dt)
+                }
                 _ => v_n[i] * dt,
+            };
+            let dx0 = if i >= nb && (raw_dx0.lin().norm() > 2.0e-3 || raw_dx0.ang().norm() > 0.15)
+            {
+                Vec6::ZERO
+            } else {
+                raw_dx0
             };
             x_trial[i] = x_n[i].integrate_decoupled(dx0, 1.0);
         }
 
-        // Initial DER trial twists
+        // Initial DER trial twists (constant-velocity predictor)
         let mut der_trial = der_n.clone();
         for (s, br) in self.beams.iter().enumerate() {
             if let (BeamRuntime::Der(data), Some(ref mut dst), Some(ref dn)) =
                 (br, &mut der_trial[s], &der_n[s])
             {
                 for e in 0..data.n_elements {
-                    let dth0 = match self.config.integrator {
-                        IntegratorKind::NewmarkBeta { .. } => {
-                            dt * dn.theta_vel[e] + 0.5 * dt * dt * der_a_n[s][e]
-                        }
-                        _ => dt * dn.theta_vel[e],
-                    };
-                    dst.theta[e] = dn.theta[e] + dth0;
+                    dst.theta[e] = dn.theta[e] + dt * dn.theta_vel[e];
                 }
             }
         }
@@ -1627,7 +2183,9 @@ impl FlexGraphWorld {
         let mut last_alpha = 1.0_f64;
         let mut last_res_inf = 0.0_f64;
         let mut last_res_l2 = 0.0_f64;
+        let mut use_geo_this_step = self.config.use_geometric_stiffness;
 
+        type NewtonResidualEval = (Vec<Vec6>, ContactEvalBundle, Vec<Vec<f64>>);
         let eval_residual = |world: &FlexGraphWorld,
                              x_k: &[Se3],
                              v_k: &[Vec6],
@@ -1635,7 +2193,7 @@ impl FlexGraphWorld {
                              der_k: &[Option<DerBeamState>],
                              der_th_a: &[Vec<f64>],
                              act_scratch: &mut ActuationState|
-         -> (Vec<Vec6>, ContactEvalBundle, Vec<Vec<f64>>) {
+         -> Result<NewtonResidualEval, SolverError> {
             let body_masses = world.body_masses();
             let act_ev = evaluate_actuation_with_masses(
                 nb,
@@ -1708,7 +2266,7 @@ impl FlexGraphWorld {
                     }
                     BeamRuntime::Der(data) => {
                         let dst = der_k[s].as_ref().unwrap();
-                        if let Ok(out) = data.assemble_and_condense(
+                        let out = data.assemble_and_condense(
                             map,
                             x_k,
                             v_k,
@@ -1723,24 +2281,23 @@ impl FlexGraphWorld {
                             1.0 + data.rayleigh_beta * c_v,
                             false,
                             world.config.project_der_hessian_spd,
-                        ) {
-                            if !world.graph.bodies[data.body_a].is_fixed {
-                                r[data.body_a] -= out.end_a_rhs;
-                            }
-                            if let Some(bb) = data.body_b {
-                                if !world.graph.bodies[bb].is_fixed {
-                                    r[bb] -= out.end_b_rhs;
-                                }
-                            }
-                            for (li, &nid) in map.free_node_ids.iter().enumerate() {
-                                r[nid] = Vec6::from_parts(out.res_verts[li], Vec3::ZERO);
-                            }
-                            der_th_res[s] = out.res_thetas;
+                        )?;
+                        if !world.graph.bodies[data.body_a].is_fixed {
+                            r[data.body_a] -= out.end_a_rhs;
                         }
+                        if let Some(bb) = data.body_b {
+                            if !world.graph.bodies[bb].is_fixed {
+                                r[bb] -= out.end_b_rhs;
+                            }
+                        }
+                        for (li, &nid) in map.free_node_ids.iter().enumerate() {
+                            r[nid] = Vec6::from_parts(out.res_verts[li], Vec3::ZERO);
+                        }
+                        der_th_res[s] = out.res_thetas;
                     }
                 }
             }
-            (r, con, der_th_res)
+            Ok((r, con, der_th_res))
         };
 
         // Note: inside Newton iterations, evaluate ARPC with `implicit = false` for exact uncompensated
@@ -1758,8 +2315,8 @@ impl FlexGraphWorld {
 
         for iter in 0..self.config.newton_max_iters {
             newton_iters = iter + 1;
-            let (_dx_k, v_k, a_k) = compute_kinematics(&x_trial);
-            let (_dth_k, th_v_k, th_a_k) = compute_der_kinematics(&der_trial);
+            let (_dx_k, v_k, a_k, _aux_k) = compute_kinematics(&x_trial);
+            let (_dth_k, th_v_k, th_a_k, _th_aux_k) = compute_der_kinematics(&der_trial);
 
             // Sync DER trial twist velocities from trial twist angles
             for (s, dst_opt) in der_trial.iter_mut().enumerate() {
@@ -1768,7 +2325,7 @@ impl FlexGraphWorld {
                 }
             }
 
-            let (r_k, con_k, der_th_res_k) = eval_residual(
+            let (r_k, mut con_k, der_th_res_k) = match eval_residual(
                 self,
                 &x_trial,
                 &v_k,
@@ -1776,7 +2333,14 @@ impl FlexGraphWorld {
                 &der_trial,
                 &th_a_k,
                 &mut act_scratch,
-            );
+            ) {
+                Ok(val) => val,
+                Err(e) => {
+                    self.config.contact = saved_contact;
+                    self.state.failed = true;
+                    return Err(e);
+                }
+            };
             let (res_inf, res_l2) = residual_norms(&r_k, &der_th_res_k);
             last_res_inf = res_inf;
             last_res_l2 = res_l2;
@@ -1785,14 +2349,20 @@ impl FlexGraphWorld {
                 break;
             }
 
-            // Assemble tangent system H * delta_xi = -r_k
-            // For ARPC contact stiffness in Newton tangent, query SPD Contact-Schur scaled to position space (div by dt^2)
+            // Assemble tangent system H * delta_xi = -r_k.
+            // Evaluate exact position-space Contact-Schur tangents `K + c_v * C` for both rigid-body
+            // ARPC sites and beam interior SDF contact sites/nodes.
             let mut arpc_tan_k = vec![Mat6::ZERO; nb];
             if newton_contact_implicit {
                 for (si, site) in self.graph.contact_sites.iter().enumerate() {
-                    if let ContactAttachment::RigidBody { body_id } = site.attachment {
-                        let ev = if site.solref_imp.is_some() {
-                            eval_arpc_site_with_mass(
+                    match site.attachment {
+                        ContactAttachment::RigidBody { body_id } => {
+                            let eff_mass = if site.solref_imp.is_some() {
+                                self.graph.bodies[body_id].mass
+                            } else {
+                                1.0
+                            };
+                            let k_tan = eval_arpc_site_newton_tangent(
                                 site,
                                 x_trial[body_id],
                                 v_k[body_id],
@@ -1800,25 +2370,50 @@ impl FlexGraphWorld {
                                 &self.sdf.materials,
                                 &self.state.contact_states[si],
                                 dt,
-                                true,
-                                self.graph.bodies[body_id].mass,
-                            )
-                        } else {
-                            eval_arpc_site(
-                                site,
-                                x_trial[body_id],
-                                v_k[body_id],
-                                &self.sdf,
-                                &self.sdf.materials,
-                                &self.state.contact_states[si],
-                                dt,
-                                true,
-                            )
-                        };
-                        if ev.active {
-                            // `ev.k_tan` is `dt*C + dt^2*K` (velocity space); divide by `dt^2` -> `K + (1/dt)*C`!
-                            arpc_tan_k[body_id] += ev.k_tan * (1.0 / (dt * dt));
+                                eff_mass,
+                                c_v,
+                            );
+                            arpc_tan_k[body_id] += k_tan;
                         }
+                        ContactAttachment::BeamInteriorNode {
+                            beam_id,
+                            node_local_idx,
+                        } => {
+                            let nid = self.analysis.indexing.beam_maps[beam_id].free_node_ids
+                                [node_local_idx];
+                            let pos = x_trial[nid].transform_point(site.local_pos);
+                            let vel = v_k[nid].lin();
+                            let k3 = eval_sdf_surface_newton_tangent(
+                                pos,
+                                vel,
+                                site.radius,
+                                &self.sdf,
+                                &self.sdf.materials,
+                                1.0,
+                                1.0,
+                                c_v,
+                            );
+                            con_k.beam_int_k[beam_id][node_local_idx] += k3;
+                        }
+                    }
+                }
+                for (s, spec) in self.graph.beams.iter().enumerate() {
+                    let Some(radius) = spec.interior_node_contact_radius else {
+                        continue;
+                    };
+                    let map = &self.analysis.indexing.beam_maps[s];
+                    for (li, &nid) in map.free_node_ids.iter().enumerate() {
+                        let k3 = eval_sdf_surface_newton_tangent(
+                            x_trial[nid].pos,
+                            v_k[nid].lin(),
+                            radius,
+                            &self.sdf,
+                            &self.sdf.materials,
+                            0.25,
+                            1.0,
+                            c_v,
+                        );
+                        con_k.beam_int_k[s][li] += k3;
                     }
                 }
             }
@@ -1841,7 +2436,11 @@ impl FlexGraphWorld {
                 dt,
             );
 
-            // Solve H * delta_xi = -r_k via Bipartite Direct Solver (with adaptive LM retry on singularity)
+            // Solve H * delta_xi = -r_k via Bipartite Direct Solver (with adaptive LM retry on singularity).
+            // Uses exact `K_mat + K_geo` in the quadratic basin; if Armijo rejects an indefinite
+            // post-buckling/shock step or viscous geometric coupling stalls contraction, latches
+            // guaranteed-SPD Gauss-Newton `K_mat` for the remainder of the current step.
+            let use_geo_this_iter = use_geo_this_step;
             let mut solve_ok = None;
             for lm_try in 0..6 {
                 let cur_lm = if lm_try == 0 {
@@ -1864,6 +2463,7 @@ impl FlexGraphWorld {
                     c_v,
                     c_a,
                     cur_lm,
+                    use_geo_this_iter,
                 ) {
                     solve_ok = Some((dxi, d_der_th, cur_lm));
                     break;
@@ -1944,14 +2544,14 @@ impl FlexGraphWorld {
                     }
                 }
 
-                let (_dx_c, v_c, a_c) = compute_kinematics(&x_cand);
-                let (_dth_c, th_v_c, th_a_c) = compute_der_kinematics(&der_cand);
+                let (_dx_c, v_c, a_c, _aux_c) = compute_kinematics(&x_cand);
+                let (_dth_c, th_v_c, th_a_c, _th_aux_c) = compute_der_kinematics(&der_cand);
                 for (s, dst_opt) in der_cand.iter_mut().enumerate() {
                     if let Some(ref mut dst) = dst_opt {
                         dst.theta_vel.clone_from(&th_v_c[s]);
                     }
                 }
-                let (r_c, _, der_th_res_c) = eval_residual(
+                let Ok((r_c, _, der_th_res_c)) = eval_residual(
                     self,
                     &x_cand,
                     &v_c,
@@ -1959,7 +2559,10 @@ impl FlexGraphWorld {
                     &der_cand,
                     &th_a_c,
                     &mut act_scratch,
-                );
+                ) else {
+                    alpha *= 0.5;
+                    continue;
+                };
                 let (res_c_inf, res_c_l2) = residual_norms(&r_c, &der_th_res_c);
 
                 if res_c_l2.is_finite() && res_c_l2 <= (1.0 - 1.0e-4 * alpha) * res_l2 + 1.0e-14 {
@@ -1970,6 +2573,16 @@ impl FlexGraphWorld {
                     last_res_l2 = res_c_l2;
                     lm *= 0.25;
                     if lm < 1e-12 {
+                        lm = 0.0;
+                    }
+                    if use_geo_this_iter
+                        && (alpha < 0.25
+                            || (iter >= 2 && res_c_l2 > 0.65 * res_l2)
+                            || (iter >= 8 && res_c_l2 > 0.35 * res_l2))
+                    {
+                        // Backtracking or slow contraction under stiff viscous/buckled coupling:
+                        // latch guaranteed-SPD Gauss-Newton for remainder of this step
+                        use_geo_this_step = false;
                         lm = 0.0;
                     }
                     accepted = true;
@@ -1983,6 +2596,13 @@ impl FlexGraphWorld {
                 // accept convergence cleanly without futile LM spinning.
                 if step_inf < 1e-13 && energy_err < 1e-20 {
                     break;
+                }
+                // If exact indefinite K_geo failed Armijo descent (shock/snap-through), immediately
+                // switch to guaranteed-SPD Gauss-Newton `K_mat` for remainder of this step without corrupting x_trial!
+                if use_geo_this_iter {
+                    use_geo_this_step = false;
+                    lm = 0.0;
+                    continue;
                 }
                 // Take damped safeguard step strictly clamped by ACCD TOI, and increase LM damping
                 let tiny = alpha.max(1.0e-4).min(iter_ccd_toi);
@@ -2006,8 +2626,8 @@ impl FlexGraphWorld {
 
         // Restore original contact backend & commit final converged state!
         self.config.contact = saved_contact;
-        let (mut dx_fin, mut v_fin, a_fin) = compute_kinematics(&x_trial);
-        let (dth_fin, th_v_fin, th_a_fin) = compute_der_kinematics(&der_trial);
+        let (mut dx_fin, mut v_fin, a_fin, aux_a_fin) = compute_kinematics(&x_trial);
+        let (dth_fin, th_v_fin, th_a_fin, th_aux_a_fin) = compute_der_kinematics(&der_trial);
         if x_trial
             .iter()
             .any(|p| p.pos.0.iter().any(|v| !v.is_finite()))
@@ -2059,6 +2679,7 @@ impl FlexGraphWorld {
             )?;
             let (dv_lcp, n_con, iters, res, normal_forces) = self.solve_delassus_lcp_correction(
                 &factored,
+                Some(&x_trial),
                 &v_fin,
                 dt,
                 &lcp,
@@ -2109,8 +2730,12 @@ impl FlexGraphWorld {
         self.state.poses = x_trial;
         self.state.vels = v_fin;
         self.state.accels = a_fin;
+        self.state.aux_accels = aux_a_fin;
 
         // Commit DER states & update Bishop frames
+        if self.state.aux_der_theta_accels.len() < self.beams.len() {
+            self.state.aux_der_theta_accels.resize(self.beams.len(), Vec::new());
+        }
         for (s, br) in self.beams.iter().enumerate() {
             if let (BeamRuntime::Der(data), Some(mut dst), Some(ref dn)) =
                 (br, der_trial[s].take(), &der_n[s])
@@ -2119,6 +2744,7 @@ impl FlexGraphWorld {
                 self.state.prev_der_theta_vel[s].clone_from(&dn.theta_vel);
                 self.state.prev_der_dtheta[s].clone_from(&dth_fin[s]);
                 self.state.der_theta_accels[s].clone_from(&th_a_fin[s]);
+                self.state.aux_der_theta_accels[s].clone_from(&th_aux_a_fin[s]);
                 dst.theta_vel.clone_from(&th_v_fin[s]);
                 data.update_bishop_frames_and_sync_poses(map, &mut self.state.poses, &mut dst);
                 self.state.der_states[s] = Some(dst);
@@ -2171,6 +2797,7 @@ impl FlexGraphWorld {
         c_v: f64,
         c_a: f64,
         lm_shift: f64,
+        use_geo_stiffness: bool,
     ) -> Result<NewtonLinearStep, LinearSolveError> {
         let nb = self.graph.bodies.len();
         let total = self.analysis.indexing.total_nodes;
@@ -2230,11 +2857,29 @@ impl FlexGraphWorld {
             let map = &self.analysis.indexing.beam_maps[s];
             match br {
                 BeamRuntime::Corotational(data) => {
-                    let ev = data.evaluate(map, x_k, self.config.use_strain_jacobian);
+                    let ev = data.evaluate_with_options(
+                        map,
+                        x_k,
+                        self.config.use_strain_jacobian,
+                        use_geo_stiffness,
+                        false,
+                    );
                     let cm = c_a + data.rayleigh_alpha * c_v;
-                    let ck = 1.0 + data.rayleigh_beta * c_v;
+                    let c_damp_k = data.rayleigh_beta * c_v;
                     let elem_a: Vec<Mat12> = (0..data.n_elements)
-                        .map(|e| ev.elem_m[e] * cm + ev.elem_k[e] * ck)
+                        .map(|e| {
+                            if use_geo_stiffness && self.config.use_strain_jacobian {
+                                let raw =
+                                    ev.elem_m[e] * cm + ev.elem_k[e] * c_damp_k + ev.elem_k_tan[e];
+                                if self.config.project_corot_hessian_spd && !raw.is_spd() {
+                                    ev.elem_m[e] * cm + ev.elem_k[e] * (1.0 + c_damp_k)
+                                } else {
+                                    raw
+                                }
+                            } else {
+                                ev.elem_m[e] * cm + ev.elem_k[e] * (1.0 + c_damp_k)
+                            }
+                        })
                         .collect();
                     let int_rhs: Vec<Vec6> = map.free_node_ids.iter().map(|&nid| -r_k[nid]).collect();
                     let int_k6: Vec<Mat6> = con_k.beam_int_k[s]
@@ -2331,6 +2976,169 @@ impl FlexGraphWorld {
         }
         debug_assert_eq!(nb, self.graph.bodies.len());
         Ok((delta_xi, delta_der_th))
+    }
+
+    /// Solve consistent initial acceleration `M(x_0) * a_0 = f_0` at `step_count == 0`
+    /// (Brüls & Cardona 2010 Algorithm 1) using the strictly-SPD bipartite mass operator.
+    fn solve_consistent_initial_acceleration(&self, dt: f64) -> InitAccelResult {
+        let nb = self.graph.bodies.len();
+        let total = self.analysis.indexing.total_nodes;
+        let g6 = Vec6::from_parts(self.graph.gravity, Vec3::ZERO);
+
+        let mut act_scratch = self.state.actuation.clone();
+        let body_masses = self.body_masses();
+        let act_ev = evaluate_actuation_with_masses(
+            nb,
+            &self.graph.tendons,
+            &self.graph.joints,
+            &self.rest_poses,
+            &self.state.poses,
+            &self.state.vels,
+            &mut act_scratch,
+            0.0,
+            0.0,
+            false,
+            false,
+            self.config.joint_stribeck_friction,
+            Some(&body_masses),
+            dt,
+        );
+        let con_ev = self.evaluate_contacts(&self.state.poses, &self.state.vels, dt, 0.0, 0.0);
+
+        let mut rhs_bodies = vec![Vec6::ZERO; nb];
+        let mut rigid_mat = RigidSchurMatrix::zeros(self.analysis.num_free_bodies);
+        for bi in 0..nb {
+            if self.graph.bodies[bi].is_fixed {
+                continue;
+            }
+            let m6 = self.body_inertia_mat6(bi, self.state.poses[bi].rot);
+            let alpha = self.graph.bodies[bi].rayleigh_alpha;
+            let gyro = self.body_gyro_wrench(bi, self.state.poses[bi].rot, self.state.vels[bi]);
+            rhs_bodies[bi] += m6.mul_vec(g6 - alpha * self.state.vels[bi])
+                + act_ev.body_wrenches[bi]
+                + con_ev.body_wrenches[bi]
+                - gyro;
+            if let Some(slot) = self.analysis.body_to_free_slot[bi] {
+                rigid_mat.add_block(slot, slot, m6);
+            }
+        }
+
+        let mut beam_factors = Vec::with_capacity(self.beams.len());
+        let mut beam_contribs = Vec::with_capacity(self.beams.len());
+        for (s, br) in self.beams.iter().enumerate() {
+            let map = &self.analysis.indexing.beam_maps[s];
+            let n_free = map.free_node_ids.len();
+            match br {
+                BeamRuntime::Corotational(data) => {
+                    let ev = data.evaluate(map, &self.state.poses, self.config.use_strain_jacobian);
+                    let mut int_rhs = vec![Vec6::ZERO; n_free];
+                    for e in 0..data.n_elements {
+                        let n0 = map.chain_node_ids[e];
+                        let n1 = map.chain_node_ids[e + 1];
+                        let v12 = Vec12::from_halves(self.state.vels[n0], self.state.vels[n1]);
+                        let g12 = Vec12::from_halves(g6, g6);
+                        let f_net = ev.elem_m[e].mul_vec(g12 - v12 * data.rayleigh_alpha)
+                            - ev.elem_k[e].mul_vec(v12 * data.rayleigh_beta)
+                            + ev.elem_elastic[e];
+                        if e == 0 {
+                            rhs_bodies[data.body_a] += f_net.head();
+                        } else {
+                            int_rhs[e - 1] += f_net.head();
+                        }
+                        if e + 1 == data.n_elements {
+                            if let Some(bb) = data.body_b {
+                                rhs_bodies[bb] += f_net.tail();
+                            } else {
+                                int_rhs[e] += f_net.tail();
+                            }
+                        } else {
+                            int_rhs[e] += f_net.tail();
+                        }
+                    }
+                    for i in 0..n_free {
+                        int_rhs[i] += Vec6::from_parts(con_ev.beam_int_forces[s][i], Vec3::ZERO);
+                    }
+                    let zero_k = vec![Mat6::ZERO; n_free];
+                    let (fac, contrib) = CorotationalBeamFactor::factor_and_condense(
+                        data.beam_id,
+                        data.body_a,
+                        data.body_b,
+                        &ev.elem_m,
+                        &zero_k,
+                        &int_rhs,
+                    )?;
+                    beam_factors.push(BeamFactorKind::Corotational(Box::new(fac)));
+                    beam_contribs.push(contrib);
+                }
+                BeamRuntime::Der(data) => {
+                    let dst = self.state.der_states[s]
+                        .as_ref()
+                        .expect("DER beam must have state");
+                    let zero_a = vec![Vec6::ZERO; total];
+                    let zero_th_a = vec![0.0; data.n_elements];
+                    let zero_k3 = vec![Mat3::ZERO; n_free];
+                    let out = data.assemble_and_condense(
+                        map,
+                        &self.state.poses,
+                        &self.state.vels,
+                        Some(&zero_a),
+                        Some(&zero_th_a),
+                        dst,
+                        self.graph.gravity,
+                        &con_ev.beam_int_forces[s],
+                        &zero_k3,
+                        dt,
+                        1.0,
+                        0.0,
+                        false,
+                        false,
+                    )?;
+                    rhs_bodies[data.body_a] += out.end_a_rhs;
+                    if let Some(bb) = data.body_b {
+                        rhs_bodies[bb] += out.end_b_rhs;
+                    }
+                    beam_factors.push(BeamFactorKind::Der(Box::new(out.factor)));
+                    beam_contribs.push(out.contrib);
+                }
+            }
+        }
+
+        let mut rhs_free = vec![Vec6::ZERO; self.analysis.num_free_bodies];
+        for (slot, &bi) in self.analysis.free_body_ids.iter().enumerate() {
+            rhs_free[slot] = rhs_bodies[bi];
+        }
+        for contrib in &beam_contribs {
+            rigid_mat.scatter_beam(&mut rhs_free, contrib, &self.analysis.body_to_free_slot);
+        }
+        let rigid_factor = self.factorize_rigid_schur(&rigid_mat)?;
+        let a_free = rigid_factor.solve(&rhs_free)?;
+
+        let mut a_out = vec![Vec6::ZERO; total];
+        for (slot, &bi) in self.analysis.free_body_ids.iter().enumerate() {
+            a_out[bi] = a_free[slot];
+        }
+        let mut der_a_out: Vec<Option<Vec<f64>>> = vec![None; self.beams.len()];
+        for (s, fac) in beam_factors.iter().enumerate() {
+            let map = &self.analysis.indexing.beam_maps[s];
+            let aa = a_out[map.node_a];
+            let ab = map.node_b.map_or(Vec6::ZERO, |bb| a_out[bb]);
+            match fac {
+                BeamFactorKind::Corotational(cf) => {
+                    let ai = cf.back_substitute(aa, ab);
+                    for (li, &nid) in map.free_node_ids.iter().enumerate() {
+                        a_out[nid] = ai[li];
+                    }
+                }
+                BeamFactorKind::Der(df) => {
+                    let (av, ath) = df.back_substitute(aa, ab);
+                    for (li, &nid) in map.free_node_ids.iter().enumerate() {
+                        a_out[nid] = Vec6::from_parts(av[li], Vec3::ZERO);
+                    }
+                    der_a_out[s] = Some(ath);
+                }
+            }
+        }
+        Ok((a_out, der_a_out))
     }
 
     /// Check whether `(ba, bb)` is already present in the compile-time rigid Schur sparsity graph.
@@ -2595,10 +3403,11 @@ impl FlexGraphWorld {
 
     /// Engine B: Exact Compliance-Based Frictional Contact LCP / Delassus-Schur correction
     /// (`W = J_c H^{-1} J_c^T`, Shen et al. IJRR 2026 & Moreau Contact-Implicit).
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn solve_delassus_lcp_correction(
         &mut self,
         factored: &FactoredBipartiteSystem,
+        eval_poses_opt: Option<&[Se3]>,
         v_free: &[Vec6],
         dt: f64,
         lcp_cfg: &LcpSolverConfig,
@@ -2606,12 +3415,14 @@ impl FlexGraphWorld {
         baumgarte_beta: f64,
     ) -> Result<(Vec<Vec6>, usize, usize, f64, Vec<(usize, f64)>), LinearSolveError> {
         let total = self.analysis.indexing.total_nodes;
+        let eval_poses = eval_poses_opt.unwrap_or(&self.state.poses);
 
         struct Candidate {
             node_id: usize,
             arm: Vec3,
             pos: Vec3,
             pen: f64,
+            phi_n: f64,
             normal: Vec3,
             mu_1: f64,
             mu_2: f64,
@@ -2623,19 +3434,19 @@ impl FlexGraphWorld {
         for (si, site) in self.graph.contact_sites.iter().enumerate() {
             let (nid, arm, pos) = match site.attachment {
                 ContactAttachment::RigidBody { body_id } => {
-                    let off = self.state.poses[body_id].rot.rotate(site.local_pos);
-                    let c_pos = self.state.poses[body_id].pos + off;
+                    let off = eval_poses[body_id].rot.rotate(site.local_pos);
+                    let c_pos = eval_poses[body_id].pos + off;
                     let q0 = self.sdf.query(c_pos);
                     let rim = -site.radius * q0.normal.normalized_or(Vec3::EZ);
                     let arm = off + rim;
-                    (body_id, arm, self.state.poses[body_id].pos + arm)
+                    (body_id, arm, eval_poses[body_id].pos + arm)
                 }
                 ContactAttachment::BeamInteriorNode {
                     beam_id,
                     node_local_idx,
                 } => {
                     let nid = self.analysis.indexing.beam_maps[beam_id].free_node_ids[node_local_idx];
-                    let pos = self.state.poses[nid].pos;
+                    let pos = eval_poses[nid].pos;
                     (nid, Vec3::ZERO, pos)
                 }
             };
@@ -2645,6 +3456,22 @@ impl FlexGraphWorld {
                 ContactAttachment::BeamInteriorNode { .. } => site.radius - q.phi,
             };
             if pen > 0.0 {
+                let phi_n = if eval_poses_opt.is_some() {
+                    match site.attachment {
+                        ContactAttachment::RigidBody { body_id } => {
+                            let off_n = self.state.poses[body_id].rot.rotate(site.local_pos);
+                            let c_pos_n = self.state.poses[body_id].pos + off_n;
+                            let q0_n = self.sdf.query(c_pos_n);
+                            let rim_n = -site.radius * q0_n.normal.normalized_or(Vec3::EZ);
+                            self.sdf.query(c_pos_n + rim_n).phi
+                        }
+                        ContactAttachment::BeamInteriorNode { .. } => {
+                            self.sdf.query(self.state.poses[nid].pos).phi - site.radius
+                        }
+                    }
+                } else {
+                    -pen
+                };
                 let mat = self.sdf.materials.get(q.mat_id);
                 let (mu1, mu2) = match site.mode {
                     ContactMode::RatchetWheel {
@@ -2663,6 +3490,7 @@ impl FlexGraphWorld {
                     arm,
                     pos,
                     pen,
+                    phi_n,
                     normal: q.normal.normalized_or(Vec3::EZ),
                     mu_1: mu1,
                     mu_2: mu2,
@@ -2677,16 +3505,22 @@ impl FlexGraphWorld {
                 continue;
             };
             for &nid in &self.analysis.indexing.beam_maps[s].free_node_ids {
-                let pos = self.state.poses[nid].pos;
+                let pos = eval_poses[nid].pos;
                 let q = self.sdf.query(pos);
                 let pen = radius - q.phi;
                 if pen > 0.0 {
+                    let phi_n = if eval_poses_opt.is_some() {
+                        self.sdf.query(self.state.poses[nid].pos).phi - radius
+                    } else {
+                        -pen
+                    };
                     let mat = self.sdf.materials.get(q.mat_id);
                     cands.push(Candidate {
                         node_id: nid,
                         arm: Vec3::ZERO,
                         pos,
                         pen,
+                        phi_n,
                         normal: q.normal.normalized_or(Vec3::EZ),
                         mu_1: mat.mu,
                         mu_2: mat.mu,
@@ -2730,6 +3564,16 @@ impl FlexGraphWorld {
                 let vn_pre = j_n.dot(self.state.vels[c.node_id]);
                 lc.gap = -c.pen;
                 lc = lc.with_solref_imp(sri).with_pre_vel_n(vn_pre);
+            } else if eval_poses_opt.is_some() {
+                // Trial-pose LCP (Newton/Newmark): contacts are detected at x_trial (`pen > 0`),
+                // while post-LCP pose advances from x_n (`x_n + v_post * dt`). Use start-of-step
+                // signed distance `phi_n` so already-penetrating contacts apply Baumgarte `beta * pen_n / dt`
+                // and newly entered contacts (`phi_n >= 0`) close to `phi = 0` without upward bounce.
+                if c.phi_n < 0.0 {
+                    lc.gap = -(baumgarte_beta.clamp(0.0, 1.0) * (-c.phi_n) / dt);
+                } else {
+                    lc.gap = c.phi_n / dt;
+                }
             } else {
                 // Baumgarte penetration stabilization: bias normal free velocity inward by -beta * pen / dt
                 lc.gap = -(baumgarte_beta.clamp(0.0, 1.0) * c.pen / dt);

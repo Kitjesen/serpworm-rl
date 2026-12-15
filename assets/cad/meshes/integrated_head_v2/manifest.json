@@ -1,0 +1,787 @@
+{
+  "schema_version": 2,
+  "assembly_name": "六节机器人总装_PA12一体打印头架_20261204",
+  "num_segments": 6,
+  "num_plates": 12,
+  "num_wheels": 12,
+  "intra_spacing_m": 0.086,
+  "inter_gap_m": 0.0745,
+  "module_pitch_m": 0.1605,
+  "plate_thickness_m": 0.003,
+  "strip_chord_m": 0.086,
+  "strip_clamp_r_m": 0.0485,
+  "strip_outer_mid_r_m": 0.0722,
+  "stress_free_bow_m": 0.0237,
+  "wheel_radius_m": 0.0115,
+  "wheel_left_rel_seg_mid_w": [
+    0.0005,
+    0.026557,
+    -0.066728
+  ],
+  "wheel_right_rel_seg_mid_w": [
+    0.0005,
+    -0.028404,
+    -0.065962
+  ],
+  "wheel_center_z_rel_plate_m": -0.06635,
+  "wheel_track_half_y_m": 0.02748,
+  "wheel_bot_z_rel_plate_m": -0.07823,
+  "barb_bot_z_rel_plate_m": -0.07572,
+  "plate_even_tail_parts": [
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "stl": "plate_swing.stl",
+      "role": "plate_blk"
+    }
+  ],
+  "plate_even_parts": [
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "stl": "plate_swing.stl",
+      "role": "plate_blk"
+    },
+    {
+      "pos": [
+        -0.0135,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.7071068,
+        0.0,
+        0.7071068
+      ],
+      "stl": "servo_dual_mount.stl",
+      "role": "plate_blk"
+    },
+    {
+      "pos": [
+        0.0165,
+        0.0,
+        0.026
+      ],
+      "quat": [
+        -0.7071068,
+        0.7071068,
+        0.0,
+        0.0
+      ],
+      "stl": "horn_dual_25t.stl",
+      "role": "alu_silver"
+    },
+    {
+      "pos": [
+        0.0165,
+        0.0,
+        -0.026
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.9238795,
+        0.3826835
+      ],
+      "stl": "horn_dual_25t.stl",
+      "role": "alu_silver"
+    },
+    {
+      "pos": [
+        0.0065,
+        0.0,
+        0.02
+      ],
+      "quat": [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ],
+      "stl": "servo_dual.stl",
+      "role": "servo_violet"
+    }
+  ],
+  "plate_odd_parts": [
+    {
+      "pos": [
+        -0.01625,
+        0.028451,
+        0.001225
+      ],
+      "quat": [
+        0.0061149,
+        0.7070803,
+        0.0061149,
+        0.7070803
+      ],
+      "stl": "horn_single.stl",
+      "role": "alu_silver"
+    },
+    {
+      "pos": [
+        -0.01625,
+        -0.028549,
+        0.001225
+      ],
+      "quat": [
+        -0.2831868,
+        0.6479238,
+        -0.2831868,
+        0.6479238
+      ],
+      "stl": "horn_single.stl",
+      "role": "alu_silver"
+    },
+    {
+      "pos": [
+        0.0282,
+        0.0285,
+        -0.008525
+      ],
+      "quat": [
+        -0.7071068,
+        0.0,
+        0.7071068,
+        0.0
+      ],
+      "stl": "servo_single.stl",
+      "role": "servo_violet"
+    },
+    {
+      "pos": [
+        0.0282,
+        -0.0285,
+        -0.008525
+      ],
+      "quat": [
+        -0.7071068,
+        0.0,
+        0.7071068,
+        0.0
+      ],
+      "stl": "servo_single.stl",
+      "role": "servo_violet"
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "plate_retract.stl",
+      "role": "plate_blk"
+    },
+    {
+      "pos": [
+        -0.026,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "servo_conn_plate.stl",
+      "role": "plate_blk"
+    },
+    {
+      "pos": [
+        -0.031,
+        -0.01,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        -0.7071068,
+        0.0,
+        0.7071068
+      ],
+      "stl": "u_bracket_dual.stl",
+      "role": "plate_blk"
+    }
+  ],
+  "plate_odd_head_parts": [
+    {
+      "pos": [
+        -0.01625,
+        0.028451,
+        0.001225
+      ],
+      "quat": [
+        0.0061149,
+        0.7070803,
+        0.0061149,
+        0.7070803
+      ],
+      "stl": "horn_single.stl",
+      "role": "alu_silver"
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "plate_retract.stl",
+      "role": "plate_blk"
+    },
+    {
+      "pos": [
+        0.0282,
+        0.0285,
+        -0.008525
+      ],
+      "quat": [
+        -0.7071068,
+        0.0,
+        0.7071068,
+        0.0
+      ],
+      "stl": "servo_single.stl",
+      "role": "servo_violet"
+    },
+    {
+      "pos": [
+        0.0282,
+        -0.0285,
+        -0.008525
+      ],
+      "quat": [
+        -0.7071068,
+        0.0,
+        0.7071068,
+        0.0
+      ],
+      "stl": "servo_single.stl",
+      "role": "servo_violet"
+    },
+    {
+      "pos": [
+        -0.01625,
+        -0.028549,
+        0.001225
+      ],
+      "quat": [
+        -0.6881318,
+        0.1627101,
+        -0.6881318,
+        0.1627101
+      ],
+      "stl": "horn_single.stl",
+      "role": "alu_silver"
+    }
+  ],
+  "head_parts": [
+    {
+      "pos": [
+        -0.143554,
+        0.0,
+        0.008864
+      ],
+      "quat": [
+        -0.4055799,
+        0.5792279,
+        0.5792279,
+        0.4055799
+      ],
+      "stl": "mid360_body.stl",
+      "role": "mid360_body"
+    },
+    {
+      "pos": [
+        -0.143554,
+        0.0,
+        0.008864
+      ],
+      "quat": [
+        -0.4055799,
+        0.5792279,
+        0.5792279,
+        0.4055799
+      ],
+      "stl": "mid360_dome.stl",
+      "role": "mid360_dome"
+    },
+    {
+      "pos": [
+        -0.0792,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        -0.5,
+        0.5,
+        0.5,
+        0.5
+      ],
+      "stl": "head_cf_plate_d110.stl",
+      "role": "carbon_fiber"
+    },
+    {
+      "pos": [
+        -0.09711,
+        -0.0055,
+        -0.00804
+      ],
+      "quat": [
+        0.4055799,
+        -0.4055799,
+        -0.5792279,
+        0.5792279
+      ],
+      "stl": "rdk_x5.stl",
+      "role": "pcb_rdk"
+    },
+    {
+      "pos": [
+        -0.0042,
+        0.014515,
+        0.048107
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "standoff_m3_70mm.stl",
+      "role": "brass"
+    },
+    {
+      "pos": [
+        -0.0042,
+        -0.014515,
+        0.048107
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "standoff_m3_70mm.stl",
+      "role": "brass"
+    },
+    {
+      "pos": [
+        -0.0042,
+        0.014515,
+        -0.048108
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "standoff_m3_70mm.stl",
+      "role": "brass"
+    },
+    {
+      "pos": [
+        -0.0042,
+        -0.014515,
+        -0.048108
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "standoff_m3_70mm.stl",
+      "role": "brass"
+    },
+    {
+      "pos": [
+        0.53175,
+        -0.036719,
+        0.005774
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "head_bat_cradle.stl",
+      "role": "carbon_fiber"
+    },
+    {
+      "pos": [
+        0.53175,
+        -0.036719,
+        0.005774
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "head_bat_strap.stl",
+      "role": "strap"
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "stl": "pa12_head_bracket.stl",
+      "role": "pa12_nylon",
+      "tri_count": 20990,
+      "bbox_min": [
+        -0.133625,
+        -0.037001,
+        -0.044444
+      ],
+      "bbox_max": [
+        -0.0792,
+        0.038699,
+        0.038711
+      ]
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "stl": "head_m2_standoffs.stl",
+      "role": "brass",
+      "tri_count": 1504,
+      "bbox_min": [
+        -0.126982,
+        -0.026816,
+        -0.032432
+      ],
+      "bbox_max": [
+        -0.089465,
+        0.035803,
+        0.023611
+      ]
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "stl": "cy15a_shims_adapters.stl",
+      "role": "spacer_blk",
+      "tri_count": 3040,
+      "bbox_min": [
+        -0.136163,
+        -0.046001,
+        -0.058544
+      ],
+      "bbox_max": [
+        -0.086237,
+        0.045999,
+        -0.044444
+      ]
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "stl": "cy15a_roller_housing.stl",
+      "role": "cy15a_housing",
+      "tri_count": 1876,
+      "bbox_min": [
+        -0.136177,
+        -0.046001,
+        -0.074144
+      ],
+      "bbox_max": [
+        -0.086223,
+        0.045999,
+        -0.058544
+      ]
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "stl": "cy15a_roller_ball.stl",
+      "role": "cy15a_ball",
+      "tri_count": 912,
+      "bbox_min": [
+        -0.118306,
+        -0.037107,
+        -0.078544
+      ],
+      "bbox_max": [
+        -0.104094,
+        0.037105,
+        -0.074144
+      ]
+    },
+    {
+      "pos": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "quat": [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "stl": "head_fasteners_pa12.stl",
+      "role": "stainless",
+      "tri_count": 8560,
+      "bbox_min": [
+        -0.13345,
+        -0.032751,
+        -0.062344
+      ],
+      "bbox_max": [
+        -0.0742,
+        0.035394,
+        0.028746
+      ]
+    },
+    {
+      "pos": [
+        0.53175,
+        -0.036719,
+        0.005774
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "head_bat_120x75x45.stl",
+      "role": "battery"
+    }
+  ],
+  "tail_parts": [
+    {
+      "pos": [
+        -0.35675,
+        -0.036719,
+        0.005774
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "tail_bat_120x75x45.stl",
+      "role": "battery"
+    },
+    {
+      "pos": [
+        -0.35675,
+        -0.036719,
+        0.005774
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "tail_bat_cradle.stl",
+      "role": "carbon_fiber"
+    },
+    {
+      "pos": [
+        -0.35675,
+        -0.036719,
+        0.005774
+      ],
+      "quat": [
+        0.5,
+        -0.5,
+        -0.5,
+        0.5
+      ],
+      "stl": "tail_bat_strap.stl",
+      "role": "strap"
+    }
+  ],
+  "wheel_hub_left": [
+    {
+      "pos": [
+        -0.043,
+        -0.0181916,
+        0.0204016
+      ],
+      "quat": [
+        -0.5555705,
+        0.0,
+        0.0,
+        0.8314694
+      ],
+      "stl": "barb.stl",
+      "role": "stainless"
+    },
+    {
+      "pos": [
+        0.0,
+        -0.0032336,
+        -0.0013394
+      ],
+      "quat": [
+        -0.3175908,
+        0.4558449,
+        0.6822199,
+        0.4753079
+      ],
+      "stl": "wheel.stl",
+      "role": "rubber"
+    },
+    {
+      "pos": [
+        0.0,
+        -0.0013856,
+        -0.0005744
+      ],
+      "quat": [
+        -0.5555705,
+        0.0,
+        0.0,
+        0.8314694
+      ],
+      "stl": "bearing_link.stl",
+      "role": "stainless"
+    }
+  ],
+  "wheel_hub_right": [
+    {
+      "pos": [
+        -0.043,
+        0.0015624,
+        0.0272904
+      ],
+      "quat": [
+        -0.8314696,
+        0.0,
+        0.0,
+        0.5555703
+      ],
+      "stl": "barb.stl",
+      "role": "stainless"
+    },
+    {
+      "pos": [
+        0.0,
+        -0.0032336,
+        0.0013394
+      ],
+      "quat": [
+        -0.4753079,
+        0.6822199,
+        0.4558449,
+        0.3175908
+      ],
+      "stl": "wheel.stl",
+      "role": "rubber"
+    },
+    {
+      "pos": [
+        0.0,
+        -0.0013866,
+        0.0005744
+      ],
+      "quat": [
+        -0.8314696,
+        0.0,
+        0.0,
+        0.5555703
+      ],
+      "stl": "bearing_link.stl",
+      "role": "stainless"
+    }
+  ],
+  "head_spacer_mode": "short_plus_1mm_shim",
+  "front_casters_rel_p11_m": [
+    [
+      -0.1112,
+      0.03,
+      -0.070607
+    ],
+    [
+      -0.1112,
+      -0.03,
+      -0.070607
+    ]
+  ],
+  "front_caster_radius_m": 0.0079375,
+  "front_caster_bot_z_rel_plate_m": -0.078545
+}

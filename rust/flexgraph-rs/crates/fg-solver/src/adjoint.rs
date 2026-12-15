@@ -7,10 +7,11 @@
 //! ($O(E + \mathrm{nnz}(L))$ back-solve per step, zero matrix re-factorization, zero unrolled
 //! inner solver tape!).
 //!
-//! Supports all 7 [`DiffParamKind`] physical parameter families (`BeamYoungsModulus`,
+//! Supports all 14 [`DiffParamKind`] physical parameter families (`BeamYoungsModulus`,
 //! `BeamDampingBeta`, `ContactMuFwd`, `ContactMuRev`, `ContactStiffness`, `TendonStiffness`,
-//! `BodyMass`), actuator commands `u_k`, and $SE(3)$ Lie-group pose/velocity cotangents
-//! using exact $\mathrm{dexp}(\Delta t\,\omega)$ and $\mathrm{Ad}_{\exp(\Delta t\,\omega)}$ maps.
+//! `BodyMass`, `ClutchDragNm`, `RollingResistance`, `JointKp`, `JointKd`, `RayleighAlpha`,
+//! `RayleighBeta`, `WallStiffness`), actuator commands `u_k`, and $SE(3)$ Lie-group pose/velocity
+//! cotangents using exact $\mathrm{dexp}(\Delta t\,\omega)$ and $\mathrm{Ad}_{\exp(\Delta t\,\omega)}$ maps.
 
 use crate::actuation::{
     advance_tendon_servos, evaluate_actuation_with_masses, ActuationState,
@@ -179,11 +180,11 @@ pub fn get_diff_param_value(world: &FlexGraphWorld, spec: &DiffParamSpec) -> f64
             .beams
             .get(first_id)
             .map_or(0.0, |b| b.material.youngs_modulus),
-        DiffParamKind::BeamDampingBeta => world
+        DiffParamKind::BeamDampingBeta | DiffParamKind::RayleighBeta => world
             .graph
             .beams
             .get(first_id)
-            .map_or(0.0, |b| b.material.rayleigh_beta),
+            .map_or(world.graph.solver_hints.rayleigh_beta, |b| b.material.rayleigh_beta),
         DiffParamKind::ContactMuFwd => {
             if let ContactBackend::SdfBarrier { mu, .. } = world.config.contact {
                 return mu;
@@ -233,6 +234,105 @@ pub fn get_diff_param_value(world: &FlexGraphWorld, spec: &DiffParamSpec) -> f64
             .get(first_id)
             .map_or(0.0, |t| t.stiffness),
         DiffParamKind::BodyMass => world.graph.bodies.get(first_id).map_or(0.0, |b| b.mass),
+        DiffParamKind::ClutchDragNm => {
+            if spec.target_ids.is_empty() {
+                world
+                    .graph
+                    .contact_sites
+                    .iter()
+                    .find_map(|s| match s.mode {
+                        ContactMode::RatchetWheel { clutch_drag_nm, .. } => Some(clutch_drag_nm),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                world
+                    .graph
+                    .contact_sites
+                    .get(first_id)
+                    .map_or(0.0, |s| match s.mode {
+                        ContactMode::RatchetWheel { clutch_drag_nm, .. } => clutch_drag_nm,
+                        _ => 0.0,
+                    })
+            }
+        }
+        DiffParamKind::RollingResistance => {
+            if spec.target_ids.is_empty() {
+                world
+                    .graph
+                    .contact_sites
+                    .iter()
+                    .find_map(|s| match s.mode {
+                        ContactMode::RatchetWheel {
+                            rolling_resistance, ..
+                        } => Some(rolling_resistance),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                world
+                    .graph
+                    .contact_sites
+                    .get(first_id)
+                    .map_or(0.0, |s| match s.mode {
+                        ContactMode::RatchetWheel {
+                            rolling_resistance, ..
+                        } => rolling_resistance,
+                        _ => 0.0,
+                    })
+            }
+        }
+        DiffParamKind::JointKp => {
+            if spec.target_ids.is_empty() {
+                world
+                    .graph
+                    .joints
+                    .iter()
+                    .find(|j| {
+                        !matches!(
+                            j.joint_type,
+                            fg_ir::JointType::AxialStopGap { .. }
+                                | fg_ir::JointType::CableSpring { .. }
+                        ) && (j.actuator_id.is_some() || j.kp != 0.0)
+                    })
+                    .or_else(|| world.graph.joints.first())
+                    .map_or(0.0, |j| j.kp)
+            } else {
+                world.graph.joints.get(first_id).map_or(0.0, |j| j.kp)
+            }
+        }
+        DiffParamKind::JointKd => {
+            if spec.target_ids.is_empty() {
+                world
+                    .graph
+                    .joints
+                    .iter()
+                    .find(|j| {
+                        !matches!(
+                            j.joint_type,
+                            fg_ir::JointType::AxialStopGap { .. }
+                                | fg_ir::JointType::CableSpring { .. }
+                        ) && (j.actuator_id.is_some() || j.kd != 0.0)
+                    })
+                    .or_else(|| world.graph.joints.first())
+                    .map_or(0.0, |j| j.kd)
+            } else {
+                world.graph.joints.get(first_id).map_or(0.0, |j| j.kd)
+            }
+        }
+        DiffParamKind::RayleighAlpha => world
+            .graph
+            .bodies
+            .get(first_id)
+            .map_or(world.graph.solver_hints.rayleigh_alpha, |b| b.rayleigh_alpha),
+        DiffParamKind::WallStiffness => {
+            let mat_id = world
+                .graph
+                .contact_sites
+                .get(first_id)
+                .map_or(0, |s| s.material_profile_id);
+            world.sdf.materials.get(mat_id).wall_stiffness
+        }
     }
 }
 
@@ -262,10 +362,13 @@ pub fn set_diff_param_value(
             }
             world.rebuild_beam_data();
         }
-        DiffParamKind::BeamDampingBeta => {
+        DiffParamKind::BeamDampingBeta | DiffParamKind::RayleighBeta => {
             let ids = resolve_targets(&spec.target_ids, world.graph.beams.len());
             for id in ids {
                 world.graph.beams[id].material.rayleigh_beta = val;
+            }
+            if spec.kind == DiffParamKind::RayleighBeta && spec.target_ids.is_empty() {
+                world.graph.solver_hints.rayleigh_beta = val;
             }
             world.rebuild_beam_data();
         }
@@ -342,6 +445,96 @@ pub fn set_diff_param_value(
             let ids = resolve_targets(&spec.target_ids, world.graph.bodies.len());
             for id in ids {
                 world.graph.bodies[id].mass = val;
+            }
+        }
+        DiffParamKind::ClutchDragNm => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.contact_sites.len());
+            for id in ids {
+                if let ContactMode::RatchetWheel {
+                    ref mut clutch_drag_nm,
+                    ..
+                } = world.graph.contact_sites[id].mode
+                {
+                    *clutch_drag_nm = val.max(0.0);
+                }
+            }
+        }
+        DiffParamKind::RollingResistance => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.contact_sites.len());
+            for id in ids {
+                if let ContactMode::RatchetWheel {
+                    ref mut rolling_resistance,
+                    ..
+                } = world.graph.contact_sites[id].mode
+                {
+                    *rolling_resistance = val.max(0.0);
+                }
+            }
+        }
+        DiffParamKind::JointKp => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.joints.len());
+            for id in ids {
+                if spec.target_ids.is_empty()
+                    && matches!(
+                        world.graph.joints[id].joint_type,
+                        fg_ir::JointType::AxialStopGap { .. } | fg_ir::JointType::CableSpring { .. }
+                    )
+                {
+                    continue;
+                }
+                world.graph.joints[id].kp = val.max(0.0);
+            }
+        }
+        DiffParamKind::JointKd => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.joints.len());
+            for id in ids {
+                if spec.target_ids.is_empty()
+                    && matches!(
+                        world.graph.joints[id].joint_type,
+                        fg_ir::JointType::AxialStopGap { .. } | fg_ir::JointType::CableSpring { .. }
+                    )
+                {
+                    continue;
+                }
+                world.graph.joints[id].kd = val.max(0.0);
+            }
+        }
+        DiffParamKind::RayleighAlpha => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.bodies.len());
+            for id in ids {
+                world.graph.bodies[id].rayleigh_alpha = val.max(0.0);
+            }
+            if spec.target_ids.is_empty() {
+                world.graph.solver_hints.rayleigh_alpha = val.max(0.0);
+                for b in &mut world.graph.beams {
+                    b.material.rayleigh_alpha = val.max(0.0);
+                }
+                world.rebuild_beam_data();
+            }
+        }
+        DiffParamKind::WallStiffness => {
+            let mat_ids: Vec<usize> = if spec.target_ids.is_empty() {
+                (0..world.sdf.materials.len()).collect()
+            } else {
+                let mut ms: Vec<usize> = spec
+                    .target_ids
+                    .iter()
+                    .filter_map(|&si| {
+                        world
+                            .graph
+                            .contact_sites
+                            .get(si)
+                            .map(|s| s.material_profile_id)
+                    })
+                    .collect();
+                ms.sort_unstable();
+                ms.dedup();
+                ms
+            };
+            for mid in mat_ids {
+                if let Some(mat) = world.sdf.materials.get_mut(mid) {
+                    mat.wall_stiffness = val.max(0.0);
+                }
             }
         }
     }
@@ -2139,7 +2332,7 @@ fn accumulate_param_grad_step(
             acc
         }
         // Exact analytical Rayleigh beta derivative: d(ck)/dbeta = dt => -dt * lam^T K v_next
-        DiffParamKind::BeamDampingBeta => {
+        DiffParamKind::BeamDampingBeta | DiffParamKind::RayleighBeta => {
             let ids = resolve_targets(&spec.target_ids, world.graph.beams.len());
             let mut acc = 0.0;
             for s in ids {
@@ -2587,6 +2780,260 @@ fn accumulate_param_grad_step(
             let pm = eval_sites(world, cur_val - eps);
             set_diff_param_value(world, spec, cur_val, false);
             (pp - pm) / (2.0 * eps)
+        }
+        DiffParamKind::ClutchDragNm | DiffParamKind::RollingResistance => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.contact_sites.len());
+            let mut acc = 0.0;
+            for si in ids {
+                let (nid, cur_val) = match (
+                    world.graph.contact_sites[si].attachment,
+                    world.graph.contact_sites[si].mode,
+                    spec.kind,
+                ) {
+                    (
+                        ContactAttachment::RigidBody { body_id },
+                        ContactMode::RatchetWheel { clutch_drag_nm, .. },
+                        DiffParamKind::ClutchDragNm,
+                    ) => (body_id, clutch_drag_nm),
+                    (
+                        ContactAttachment::RigidBody { body_id },
+                        ContactMode::RatchetWheel {
+                            rolling_resistance, ..
+                        },
+                        DiffParamKind::RollingResistance,
+                    ) => (body_id, rolling_resistance),
+                    _ => continue,
+                };
+                let eps = 1e-6 * cur_val.abs().max(1e-3);
+                let p_plus = cur_val + eps;
+                let p_minus = (cur_val - eps).max(0.0);
+                let denom = (p_plus - p_minus).max(1e-12);
+                let eval_one = |w: &mut FlexGraphWorld, v: f64| -> f64 {
+                    if let ContactMode::RatchetWheel {
+                        ref mut clutch_drag_nm,
+                        ref mut rolling_resistance,
+                        ..
+                    } = w.graph.contact_sites[si].mode
+                    {
+                        if spec.kind == DiffParamKind::ClutchDragNm {
+                            *clutch_drag_nm = v;
+                        } else {
+                            *rolling_resistance = v;
+                        }
+                    }
+                    site_psi(
+                        w,
+                        si,
+                        tape.poses_k[nid],
+                        tape.vels_k[nid],
+                        tape.con_before[si],
+                        dt,
+                        lambda[nid],
+                        tape.v_next[nid],
+                        bar_con_state[si],
+                    )
+                };
+                let fp = eval_one(world, p_plus);
+                let fm = eval_one(world, p_minus);
+                let _ = eval_one(world, cur_val);
+                acc += (fp - fm) / denom;
+            }
+            acc
+        }
+        DiffParamKind::JointKp | DiffParamKind::JointKd => {
+            let ids = resolve_targets(&spec.target_ids, world.graph.joints.len());
+            let bm = world.body_masses();
+            let mut acc = 0.0;
+            for ji in ids {
+                if spec.target_ids.is_empty()
+                    && matches!(
+                        world.graph.joints[ji].joint_type,
+                        fg_ir::JointType::AxialStopGap { .. } | fg_ir::JointType::CableSpring { .. }
+                    )
+                {
+                    continue;
+                }
+                let cur_val = if spec.kind == DiffParamKind::JointKp {
+                    world.graph.joints[ji].kp
+                } else {
+                    world.graph.joints[ji].kd
+                };
+                let eps = 1e-6 * cur_val.abs().max(1.0);
+                let p_plus = cur_val + eps;
+                let p_minus = (cur_val - eps).max(0.0);
+                let denom = (p_plus - p_minus).max(1e-12);
+                let eval_one = |w: &mut FlexGraphWorld, v: f64| -> f64 {
+                    if spec.kind == DiffParamKind::JointKp {
+                        w.graph.joints[ji].kp = v;
+                    } else {
+                        w.graph.joints[ji].kd = v;
+                    }
+                    let jspec = &w.graph.joints[ji];
+                    let ba = jspec.body_a;
+                    let bb = jspec.body_b;
+                    let mut act_tmp = tape.act_after_servo.clone();
+                    let ev = evaluate_actuation_with_masses(
+                        nb,
+                        &[],
+                        std::slice::from_ref(jspec),
+                        &w.rest_poses,
+                        &tape.poses_k,
+                        &tape.vels_k,
+                        &mut act_tmp,
+                        dt * dt,
+                        dt,
+                        false,
+                        false,
+                        w.config.joint_stribeck_friction,
+                        Some(&bm),
+                        dt,
+                    );
+                    let mut s = dt
+                        * (lambda[ba].dot(ev.body_wrenches[ba])
+                            + lambda[bb].dot(ev.body_wrenches[bb]));
+                    for &(u, bv, blk) in &ev.implicit_blocks {
+                        if w.analysis.body_to_free_slot[u].is_some()
+                            && w.analysis.body_to_free_slot[bv].is_some()
+                        {
+                            s -= lambda[u].dot(blk.mul_vec(tape.v_next[bv]));
+                        }
+                    }
+                    s
+                };
+                let fp = eval_one(world, p_plus);
+                let fm = eval_one(world, p_minus);
+                let _ = eval_one(world, cur_val);
+                acc += (fp - fm) / denom;
+            }
+            acc
+        }
+        DiffParamKind::RayleighAlpha => {
+            let ids = resolve_targets(&spec.target_ids, nb);
+            let mut acc = 0.0;
+            for bi in ids {
+                if world.graph.bodies[bi].is_fixed || lambda[bi].max_abs() == 0.0 {
+                    continue;
+                }
+                let pm = world.body_inertia_mat6(bi, tape.poses_k[bi].rot);
+                acc -= dt * lambda[bi].dot(pm.mul_vec(tape.v_next[bi]));
+            }
+            if spec.target_ids.is_empty() {
+                for (s, br) in world.beams.iter().enumerate() {
+                    let map = &world.analysis.indexing.beam_maps[s];
+                    match br {
+                        BeamRuntime::Corotational(data) => {
+                            for e in 0..data.n_elements {
+                                let n0 = map.chain_node_ids[e];
+                                let n1 = map.chain_node_ids[e + 1];
+                                let lam = Vec12::from_halves(lambda[n0], lambda[n1]);
+                                if lam.max_abs() == 0.0 {
+                                    continue;
+                                }
+                                let (_en, _f_el, _k_w, m_w) = data.evaluate_element(
+                                    e,
+                                    tape.poses_k[n0],
+                                    tape.poses_k[n1],
+                                    world.config.use_strain_jacobian,
+                                );
+                                let v_n = Vec12::from_halves(tape.v_next[n0], tape.v_next[n1]);
+                                acc -= dt * lam.dot(m_w.mul_vec(v_n));
+                            }
+                        }
+                        BeamRuntime::Der(data) => {
+                            let xa = tape.poses_k[data.body_a];
+                            let off_a = xa.rot.rotate(data.clamp_a.pos);
+                            let la_c = lambda[data.body_a].lin()
+                                + lambda[data.body_a].ang().cross(off_a);
+                            let va_c = tape.v_next[data.body_a].lin()
+                                + tape.v_next[data.body_a].ang().cross(off_a);
+                            acc -= dt * data.end_a_mass * la_c.dot(va_c);
+                            if let (Some(bb), Some(cb)) = (data.body_b, data.clamp_b) {
+                                let xb = tape.poses_k[bb];
+                                let off_b = xb.rot.rotate(cb.pos);
+                                let lb_c = lambda[bb].lin() + lambda[bb].ang().cross(off_b);
+                                let vb_c =
+                                    tape.v_next[bb].lin() + tape.v_next[bb].ang().cross(off_b);
+                                acc -= dt * data.end_b_mass * lb_c.dot(vb_c);
+                            }
+                            for (li, &nid) in map.free_node_ids.iter().enumerate() {
+                                acc -= dt
+                                    * data.free_vertex_mass[li]
+                                    * lambda[nid].lin().dot(tape.v_next[nid].lin());
+                            }
+                            if let (Some(dst_next), Some(lam_th)) = (
+                                tape.der_states_next[s].as_ref(),
+                                lambda_der_thetas[s].as_deref(),
+                            ) {
+                                for e in 0..data.n_elements {
+                                    acc -= dt
+                                        * data.edge_twist_inertia[e]
+                                        * lam_th[e]
+                                        * dst_next.theta_vel[e];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            acc
+        }
+        DiffParamKind::WallStiffness => {
+            let cur_val = get_diff_param_value(world, spec);
+            let eps = 1e-5 * cur_val.abs().max(1.0);
+            let p_plus = cur_val + eps;
+            let p_minus = (cur_val - eps).max(0.0);
+            let denom = (p_plus - p_minus).max(1e-12);
+            let site_ids = resolve_targets(&spec.target_ids, world.graph.contact_sites.len());
+            let eval_wall = |w: &mut FlexGraphWorld, val: f64| -> f64 {
+                set_diff_param_value(w, spec, val, false);
+                let mut sum = 0.0;
+                for &si in &site_ids {
+                    if let ContactAttachment::BeamInteriorNode {
+                        beam_id,
+                        node_local_idx,
+                    } = w.graph.contact_sites[si].attachment
+                    {
+                        let nid = w.analysis.indexing.beam_maps[beam_id].free_node_ids[node_local_idx];
+                        sum += site_psi(
+                            w,
+                            si,
+                            tape.poses_k[nid],
+                            tape.vels_k[nid],
+                            tape.con_before[si],
+                            dt,
+                            lambda[nid],
+                            tape.v_next[nid],
+                            bar_con_state[si],
+                        );
+                    }
+                }
+                for (s, bspec) in w.graph.beams.iter().enumerate() {
+                    let Some(radius) = bspec.interior_node_contact_radius else {
+                        continue;
+                    };
+                    let map = &w.analysis.indexing.beam_maps[s];
+                    for &nid in &map.free_node_ids {
+                        let lam_l = lambda[nid].lin();
+                        if lam_l.norm_sq() == 0.0 {
+                            continue;
+                        }
+                        sum += beam_interior_contact_psi(
+                            w,
+                            radius,
+                            tape.poses_k[nid].pos,
+                            tape.vels_k[nid].lin(),
+                            dt,
+                            lam_l,
+                            tape.v_next[nid].lin(),
+                        );
+                    }
+                }
+                sum
+            };
+            let fp = eval_wall(world, p_plus);
+            let fm = eval_wall(world, p_minus);
+            set_diff_param_value(world, spec, cur_val, false);
+            (fp - fm) / denom
         }
     }
 }

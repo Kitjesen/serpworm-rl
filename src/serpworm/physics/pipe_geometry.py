@@ -22,7 +22,9 @@ Single source of truth shared across:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import math
+import threading
 import numpy as np
 import torch
 
@@ -37,6 +39,7 @@ __all__ = [
     'PIPE_TYPE_Z_DUCT',
     'PIPE_TYPE_TRIPLE_WAVE',
     'PIPE_NAMES',
+    'capture_warmup_scope',
     'make_off_pipe',
     'make_straight_pipe',
     'make_bend90_pipe',
@@ -239,6 +242,7 @@ def _accumulate_surface_contact(
     f_acc: torch.Tensor,       # (B, M, 3) modified in-place
     k_acc: torch.Tensor,       # (B, M, 3, 3) modified in-place
     fn_acc: torch.Tensor,      # (B, M) modified in-place
+    cached_stiffness_comp: bool = False,
 ) -> None:
     """Exact C1 normal + Coulomb sliding friction + SPD implicit 3x3 tangent (mirrors CUDA)."""
     vn = (vel * normal).sum(-1)                       # velocity along inward normal
@@ -264,11 +268,27 @@ def _accumulate_surface_contact(
         nn = normal[..., :, None] * normal[..., None, :]
         eye3 = torch.eye(3, device=vel.device, dtype=vel.dtype)
         k_acc.add_(wn[..., None, None] * nn + wt[..., None, None] * (eye3 - nn))
+    elif cached_stiffness_comp:
+        f_acc.add_(-(dt * torch.where(hit, k_w.expand_as(fn), torch.zeros_like(fn)) * vn)[..., None] * normal)
+
+
+_CAPTURE_WARMUP_TLS = threading.local()
+
+
+@contextmanager
+def capture_warmup_scope(active: bool = True):
+    """Enable all analytical pipe branches during CUDA Graph side-stream warmup + capture."""
+    prev = getattr(_CAPTURE_WARMUP_TLS, 'active', False)
+    _CAPTURE_WARMUP_TLS.active = bool(active)
+    try:
+        yield
+    finally:
+        _CAPTURE_WARMUP_TLS.active = prev
 
 
 def _tensor_any(cond: torch.Tensor) -> bool:
-    """Stream-capture-safe equivalent of ``bool(cond.any())`` (zero D2H sync during CUDA graph capture)."""
-    if cond.is_cuda and torch.cuda.is_current_stream_capturing():
+    """Stream-capture-safe equivalent of ``bool(cond.any())`` (zero D2H sync during CUDA graph warmup/capture)."""
+    if cond.is_cuda and (getattr(_CAPTURE_WARMUP_TLS, 'active', False) or torch.cuda.is_current_stream_capturing()):
         return True
     return bool(cond.any())
 
@@ -282,6 +302,7 @@ def eval_pipe_contact_torch(
     implicit_contact: bool,
     k_scale: float = 1.0,
     c_wall: float = _C_WALL,
+    cached_stiffness_comp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Evaluate exact closed-form contact force, implicit 3x3 stiffness, and normal-force scalar.
 
@@ -502,7 +523,7 @@ def eval_pipe_contact_torch(
         inv_dr = 1.0 / dr.clamp_min(1e-12)
         n_cyl = torch.stack((-dx * inv_dr, -dy * inv_dr, -dz * inv_dr), dim=-1)
         pen_cyl = torch.where(active_c, (dr - r_eff_c).clamp_min(0.0), zeros)
-        _accumulate_surface_contact(vel, pen_cyl, n_cyl, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_cyl, n_cyl, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
     # --- Type 6: Smooth C1 Conical Taper / Reducer Pipe (wide r_in -> cosine cone L_taper -> narrow r_out) ---
     is_t6 = (ptype > 5.5) & (ptype < 6.5) & (pipe_cfg[:, 10] > 0.0)
@@ -524,7 +545,7 @@ def eval_pipe_contact_torch(
         inv_sl = 1.0 / torch.sqrt(1.0 + dr_dx * dr_dx)
         pen6 = torch.where(act6, ((rho6 - r_eff6) * inv_sl).clamp_min(0.0), zeros)
         n6 = torch.stack((dr_dx * inv_sl, -(dy6 * inv_rho6) * inv_sl, -(dz6 * inv_rho6) * inv_sl), dim=-1)
-        _accumulate_surface_contact(vel, pen6, n6, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen6, n6, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
     # --- Type 4: Sharp 90-deg Right-Angle Transparent Square L-Duct ---
     is_t4 = (ptype > 3.5) & (ptype < 4.5) & (pipe_cfg[:, 10] > 0.0)
@@ -539,12 +560,12 @@ def eval_pipe_contact_torch(
         # 1) Outer dead-end wall: lx < -hw_core -> inward normal (+1, 0, 0)
         pen_end = torch.where(act4, (-hw_core - lx).clamp_min(0.0), zeros)
         n_end = torch.stack((ones, zeros, zeros), dim=-1)
-        _accumulate_surface_contact(vel, pen_end, n_end, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_end, n_end, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
         # 2) Outer side wall along entry arm: ly < -hw -> inward normal (0, +sgn, 0)
         pen_out = torch.where(act4, (-hw - ly).clamp_min(0.0), zeros)
         n_out = torch.stack((zeros, sgn.expand_as(py), zeros), dim=-1)
-        _accumulate_surface_contact(vel, pen_out, n_out, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_out, n_out, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
         # 3) Inner walls + exact C1 Minkowski offset of sharp 90-deg inner corner fillet
         # Physical inner solid quadrant is {lx >= r_in, ly >= r_in} with fillet center (r_in + r_fil, r_in + r_fil).
@@ -569,12 +590,12 @@ def eval_pipe_contact_torch(
         nx_in = torch.where(in_ew, zeros, torch.where(in_xw, -ones, dfx / d_f.clamp_min(1e-12)))
         ny_in = torch.where(in_ew, -sgn.expand_as(py), torch.where(in_xw, zeros, sgn * (dfy / d_f.clamp_min(1e-12))))
         n_in = torch.stack((nx_in, ny_in, zeros), dim=-1)
-        _accumulate_surface_contact(vel, pen_in, n_in, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_in, n_in, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
         # 4) Duct ceiling: pz > H_duct - node_radius -> inward normal (0, 0, -1)
         pen_top = torch.where(act4, (pz - (z_c - float(node_radius))).clamp_min(0.0), zeros)
         n_top = torch.stack((zeros, zeros, -ones), dim=-1)
-        _accumulate_surface_contact(vel, pen_top, n_top, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_top, n_top, k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
     # --- Type 7: Z-Shaped Double 90-deg Sharp Square Chicane (Corner#1 -X->+sgn*Y, Corner#2 +sgn*Y->-X) ---
     is_t7 = (ptype > 6.5) & (ptype < 7.5) & (pipe_cfg[:, 10] > 0.0)
@@ -593,9 +614,9 @@ def eval_pipe_contact_torch(
         # Lower half (ly <= ly_half): Corner #1
         act7a = is_t7[:, None] & (ly <= ly_half) & (lx <= lx_en + _FUNNEL_LEN) & (lx >= -hw_core - 0.15) & (ly >= -hw_core - 0.15)
         pen_end1 = torch.where(act7a, (-hw_core - lx).clamp_min(0.0), zeros)
-        _accumulate_surface_contact(vel, pen_end1, torch.stack((ones, zeros, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_end1, torch.stack((ones, zeros, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
         pen_out1 = torch.where(act7a, (-hw - ly).clamp_min(0.0), zeros)
-        _accumulate_surface_contact(vel, pen_out1, torch.stack((zeros, sgn.expand_as(py), zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_out1, torch.stack((zeros, sgn.expand_as(py), zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
         in_ew1 = act7a & (lx > cx_f)
         in_xw1 = act7a & (ly > cy_f) & (lx <= cx_f)
         in_cf1 = act7a & (lx <= cx_f) & (ly <= cy_f) & (lx > r_in - float(node_radius) - r_fil) & (ly > r_in - float(node_radius) - r_fil)
@@ -604,16 +625,16 @@ def eval_pipe_contact_torch(
         pen_in1 = torch.where(in_ew1, (ly - hw).clamp_min(0.0), torch.where(in_xw1, (lx - hw_core).clamp_min(0.0), torch.where(in_cf1, (R_cf - df1).clamp_min(0.0), zeros)))
         nx_in1 = torch.where(in_ew1, zeros, torch.where(in_xw1, -ones, dfx1 / df1.clamp_min(1e-12)))
         ny_in1 = torch.where(in_ew1, -sgn.expand_as(py), torch.where(in_xw1, zeros, sgn * (dfy1 / df1.clamp_min(1e-12))))
-        _accumulate_surface_contact(vel, pen_in1, torch.stack((nx_in1, ny_in1, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_in1, torch.stack((nx_in1, ny_in1, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
         # Upper half (ly > ly_half): Corner #2 in reflected local frame (ux = -lx, uy = L_mid - ly)
         ux = -lx
         uy = L_mid - ly
         act7b = is_t7[:, None] & (ly > ly_half) & (ux <= L_ex) & (ux >= -hw_core - 0.15) & (uy >= -hw_core - 0.15)
         pen_end2 = torch.where(act7b, (-hw_core - uy).clamp_min(0.0), zeros)
-        _accumulate_surface_contact(vel, pen_end2, torch.stack((zeros, -sgn.expand_as(py), zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_end2, torch.stack((zeros, -sgn.expand_as(py), zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
         pen_out2 = torch.where(act7b, (-hw_core - ux).clamp_min(0.0), zeros)
-        _accumulate_surface_contact(vel, pen_out2, torch.stack((-ones, zeros, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_out2, torch.stack((-ones, zeros, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
         in_mw2 = act7b & (uy > cy_f)
         in_xw2 = act7b & (ux > cx_f) & (uy <= cy_f)
         in_cf2 = act7b & (ux <= cx_f) & (uy <= cy_f) & (ux > r_in - float(node_radius) - r_fil) & (uy > r_in - float(node_radius) - r_fil)
@@ -622,10 +643,10 @@ def eval_pipe_contact_torch(
         pen_in2 = torch.where(in_mw2, (ux - hw_core).clamp_min(0.0), torch.where(in_xw2, (uy - hw_core).clamp_min(0.0), torch.where(in_cf2, (R_cf - df2).clamp_min(0.0), zeros)))
         nx_in2 = torch.where(in_mw2, ones, torch.where(in_xw2, zeros, -dfu2 / df2.clamp_min(1e-12)))
         ny_in2 = torch.where(in_mw2, zeros, torch.where(in_xw2, sgn.expand_as(py), -sgn * (dfv2 / df2.clamp_min(1e-12))))
-        _accumulate_surface_contact(vel, pen_in2, torch.stack((nx_in2, ny_in2, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_in2, torch.stack((nx_in2, ny_in2, zeros), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
         pen_top7 = torch.where(act7a | act7b, (pz - (z_c - float(node_radius))).clamp_min(0.0), zeros)
-        _accumulate_surface_contact(vel, pen_top7, torch.stack((zeros, zeros, -ones), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc)
+        _accumulate_surface_contact(vel, pen_top7, torch.stack((zeros, zeros, -ones), dim=-1), k_w, c_wall, _MU_WALL, dt, implicit_contact, f_acc, k_acc, fn_acc, cached_stiffness_comp=cached_stiffness_comp)
 
     return f_acc, k_acc, fn_acc
 
@@ -1150,7 +1171,7 @@ def _pipe_centerline_at_s_torch(
     # Type 4: Sharp 90-deg L-duct (smooth rounded corner inside duct square, radius R_c = r_in)
     is_t4 = (ptype > 3.5) & (ptype < 4.5) & active_k & (s > 0.0)
     if bool(is_t4.any()):
-        R_c = r_in.clamp_min(0.08)
+        R_c = r_in.clamp_min(0.05)
         L_in = (x_en - x_b - R_c).clamp_min(0.0)
         L_arc = 0.5 * math.pi * R_c
         xb_eff = x_b + R_c
@@ -1188,7 +1209,7 @@ def _pipe_centerline_at_s_torch(
     # Type 7: Z-shaped double 90-deg chicane (two smooth rounded corners, radius R_c = r_in)
     is_t7 = (ptype > 6.5) & (ptype < 7.5) & active_k & (s > 0.0)
     if bool(is_t7.any()):
-        R_c = r_in.clamp_min(0.08)
+        R_c = r_in.clamp_min(0.05)
         L1 = (x_en - x_b - R_c).clamp_min(0.0)
         L_arc = 0.5 * math.pi * R_c
         L_mid = R_b.clamp_min(0.50)
@@ -1309,19 +1330,40 @@ def pipe_arc_progress_np(xy: np.ndarray, pipe_cfg: list[float] | np.ndarray) -> 
         a = max(0.0, min(0.5 * math.pi, math.atan2(-(x - x_b), -sgn * (y - cy))))
         return float(L_in + a * R_b), tot
     if pt == PIPE_TYPE_SCURVE:
+        phi = max(0.1, min(0.5 * math.pi, ang))
         L_in = max(0.0, x_en - x_b)
-        L_arc = ang * R_b
+        L_arc = phi * R_b
         tot = L_in + 2.0 * L_arc + L_ex
-        dx_a = R_b * math.sin(ang)
-        dy_a = R_b * (1.0 - math.cos(ang))
-        c2x = x_b - 2.0 * dx_a
-        if x > x_b:
-            return float(x_en - x), tot
-        if x < c2x:
-            return float(L_in + 2.0 * L_arc + (c2x - x)), tot
-        # Inside S arcs: project monotonically via x-span ratio
-        frac = max(0.0, min(1.0, (x_b - x) / max(2.0 * dx_a, 1e-6)))
-        return float(L_in + frac * 2.0 * L_arc), tot
+        dx_a = R_b * math.sin(phi)
+        dy_a = R_b * (1.0 - math.cos(phi))
+        sx1 = max(x_b, x)
+        d1 = (x - sx1) ** 2 + (y - y0) ** 2
+        s1 = x_en - sx1
+
+        c1x, c1y = x_b, y0 + sgn * R_b
+        a1 = max(0.0, min(phi, math.atan2(-(x - c1x), -sgn * (y - c1y))))
+        sx2 = c1x - R_b * math.sin(a1)
+        sy2 = c1y - sgn * R_b * math.cos(a1)
+        d2 = (x - sx2) ** 2 + (y - sy2) ** 2
+        s2 = L_in + a1 * R_b
+
+        c2x, c2y = x_b - 2.0 * dx_a, y0 + sgn * (2.0 * dy_a - R_b)
+        a2 = max(0.0, min(phi, math.atan2(x - c2x, sgn * (y - c2y))))
+        sx3 = c2x + R_b * math.sin(a2)
+        sy3 = c2y + sgn * R_b * math.cos(a2)
+        d3 = (x - sx3) ** 2 + (y - sy3) ** 2
+        s3 = L_in + L_arc + (phi - a2) * R_b
+
+        y_ex = y0 + sgn * 2.0 * dy_a
+        sx4 = min(c2x, x)
+        d4 = (x - sx4) ** 2 + (y - y_ex) ** 2
+        s4 = L_in + 2.0 * L_arc + (c2x - sx4)
+
+        best_s, best_d = s1, d1
+        for sc, dc in ((s2, d2), (s3, d3), (s4, d4)):
+            if dc < best_d:
+                best_s, best_d = sc, dc
+        return float(best_s), tot
     if pt == PIPE_TYPE_L_DUCT:
         L_in = max(0.0, x_en - x_b)
         tot = L_in + L_ex
@@ -1366,13 +1408,38 @@ def pipe_arc_progress_np(xy: np.ndarray, pipe_cfg: list[float] | np.ndarray) -> 
         L_arc = phi * R_b
         tot = L_in + 4.0 * L_arc + L_ex
         dx_a = R_b * math.sin(phi)
-        c3x = x_b - 4.0 * dx_a
-        if x > x_b:
-            return float(x_en - x), tot
-        if x < c3x:
-            return float(L_in + 4.0 * L_arc + (c3x - x)), tot
-        frac = max(0.0, min(1.0, (x_b - x) / max(4.0 * dx_a, 1e-6)))
-        return float(L_in + frac * 4.0 * L_arc), tot
+        dy_a = R_b * (1.0 - math.cos(phi))
+        sx1 = max(x_b, x)
+        d1 = (x - sx1) ** 2 + (y - y0) ** 2
+        s1 = x_en - sx1
+
+        c1x, c1y = x_b, y0 + sgn * R_b
+        a1 = max(0.0, min(phi, math.atan2(-(x - c1x), -sgn * (y - c1y))))
+        sx2, sy2 = c1x - R_b * math.sin(a1), c1y - sgn * R_b * math.cos(a1)
+        d2 = (x - sx2) ** 2 + (y - sy2) ** 2
+        s2 = L_in + a1 * R_b
+
+        c2x, c2y = x_b - 2.0 * dx_a, y0 + sgn * (2.0 * dy_a - R_b)
+        a2 = max(-phi, min(phi, math.atan2(x - c2x, sgn * (y - c2y))))
+        sx3, sy3 = c2x + R_b * math.sin(a2), c2y + sgn * R_b * math.cos(a2)
+        d3 = (x - sx3) ** 2 + (y - sy3) ** 2
+        s3 = L_in + L_arc + (phi - a2) * R_b
+
+        c3x, c3y = x_b - 4.0 * dx_a, y0 + sgn * R_b
+        a3 = max(-phi, min(0.0, math.atan2(-(x - c3x), -sgn * (y - c3y))))
+        sx4, sy4 = c3x - R_b * math.sin(a3), c3y - sgn * R_b * math.cos(a3)
+        d4 = (x - sx4) ** 2 + (y - sy4) ** 2
+        s4 = L_in + 3.0 * L_arc + (phi + a3) * R_b
+
+        sx5 = min(c3x, x)
+        d5 = (x - sx5) ** 2 + (y - y0) ** 2
+        s5 = L_in + 4.0 * L_arc + (c3x - sx5)
+
+        best_s, best_d = s1, d1
+        for sc, dc in ((s2, d2), (s3, d3), (s4, d4), (s5, d5)):
+            if dc < best_d:
+                best_s, best_d = sc, dc
+        return float(best_s), tot
     return float(-x), 1.0
 
 

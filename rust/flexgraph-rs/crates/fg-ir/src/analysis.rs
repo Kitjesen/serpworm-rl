@@ -70,6 +70,14 @@ pub struct SparseBlockPattern {
     pub fill_in_blocks: usize,
 }
 
+impl SparseBlockPattern {
+    /// Build a fill-reducing symbolic sparse block-$LDL^\top$ pattern from an undirected adjacency list.
+    pub fn from_adjacency(adj: &[Vec<usize>]) -> Self {
+        let base_perm = minimum_degree_ordering(adj);
+        build_sparse_pattern(adj, base_perm)
+    }
+}
+
 /// Complete compile-time topological analysis of a `RigidFlexGraph`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphTopologyAnalysis {

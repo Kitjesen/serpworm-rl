@@ -13,17 +13,23 @@ use fg_ir::{
 };
 use fg_math::{BeamMaterial, BeamSection, Mat3, Mat6, Quat, Se3, Vec3, Vec6};
 use fg_robots::{
-    build_euler_elastica_rod, build_rigid_flex_grid, build_rigid_flex_grid_4x4,
-    build_rigid_flex_grid_6x6, elastica_cantilever_tip, euler_buckling_critical_load,
-    FlexGridConfig,
+    build_archetype_by_name, build_archetype_default_world, build_euler_elastica_rod,
+    build_rigid_flex_grid, build_rigid_flex_grid_4x4, build_rigid_flex_grid_6x6,
+    elastica_cantilever_tip, euler_buckling_critical_load, FlexGridConfig,
 };
 use fg_sdf::{corrugated_pipe_mesh, MaterialLibrary, SdfField, WorldSdf, MAT_ACRYLIC_WALL, MAT_HARD_FLOOR};
 use fg_solver::{
-    compute_trajectory_adjoint, get_diff_param_value, set_diff_param_value, ContactBackend,
-    FaerSparseLdltFactor, FaerSparsePattern, FlexGraphWorld, IntegratorKind, PoseTrackingLoss,
-    RigidSchurMatrix, SolverConfig, SparseBackend, SparseBlockLdltFactor, TrajectoryLoss,
+    build_box_stack_tree_rs, build_go2_tree_rs, compute_rom_trajectory_adjoint,
+    compute_trajectory_adjoint, get_diff_param_value, get_rom_diff_param, rom_online_sysid,
+    set_diff_param_value, set_rom_diff_param, ContactBackend, FaerSparseLdltFactor,
+    FaerSparsePattern, FeatherstoneBatchPool, FeatherstoneBatchPoolF32, FeatherstoneConfig,
+    FeatherstoneSolver, FeatherstoneSolverF32, FlexGraphWorld, IntegratorKind, PoseTrackingLoss,
+    RigidSchurMatrix, RomBatchPool, RomDiffParamKind, RomDiffParamSpec, RomSerpWormConfig,
+    RomSerpWormWorld, RomSysIdConfig, SolverConfig, SparseBackend, SparseBlockLdltFactor,
+    SteelStripRom, TrajectoryLoss,
 };
 use rapier3d_f64::prelude as rapier;
+use rayon::prelude::*;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::Instant;
@@ -123,14 +129,81 @@ pub struct CorrugatedPipeBenchResult {
     pub ipc_ticcd_steps_per_sec: f64,
 }
 
-/// Complete v2 SOTA benchmark suite output.
+/// Benchmark 6: Pure-Rust FP64 6-DOF Steel-Strip ROM calibration, throughput & Differentiable ROM SysID.
+#[derive(Clone, Debug, Serialize)]
+pub struct RomBenchAndSysIdResult {
+    pub cal_samples: usize,
+    pub cal_ms: f64,
+    pub k0_min_eig: f64,
+    pub f_r2: f64,
+    pub f_rmse_n: f64,
+    pub m_r2: f64,
+    pub bow_mae_mm: f64,
+    pub bow_q_mae_mm: f64,
+    pub single_steps_per_sec: f64,
+    pub single_us_per_step: f64,
+    pub crawl_0p4s_mm: f64,
+    pub batch_size: usize,
+    pub batch_env_steps_per_sec: f64,
+    pub batch_us_per_env_step: f64,
+    pub adjoint_horizon: usize,
+    pub adjoint_total_vars: usize,
+    pub adjoint_fwd_ms: f64,
+    pub adjoint_bwd_ms: f64,
+    pub adjoint_speedup_vs_fd: f64,
+    pub sysid_iters: usize,
+    pub sysid_elapsed_ms: f64,
+    pub sysid_loss_ratio: f64,
+    pub sysid_strip_k_err_pct: f64,
+    pub sysid_clutch_drag_err_pct: f64,
+    pub sysid_rolling_err_pct: f64,
+}
+
+/// Benchmark 7: Head-to-head multi-body Featherstone (Go2 12-DoF) & 5-Box Rigid Stack vs `rapier3d-f64 0.36`.
+#[derive(Clone, Debug, Serialize)]
+pub struct MultiBodyRapierBenchResult {
+    pub batch_size: usize,
+    pub go2_dt_s: f64,
+    pub go2_steps: usize,
+    pub fg_go2_f64_single_sps: f64,
+    pub fg_go2_f64_single_us: f64,
+    pub fg_go2_f64_batch_env_sps: f64,
+    pub fg_go2_f64_z_final_m: f64,
+    pub fg_go2_f32_single_sps: f64,
+    pub fg_go2_f32_single_us: f64,
+    pub fg_go2_f32_batch_env_sps: f64,
+    pub rapier_go2_single_sps: f64,
+    pub rapier_go2_single_us: f64,
+    pub rapier_go2_batch_env_sps: f64,
+    pub rapier_go2_z_final_m: f64,
+    pub go2_f64_speedup_vs_rapier: f64,
+    pub go2_f32_speedup_vs_rapier: f64,
+    pub stack_dt_s: f64,
+    pub stack_steps: usize,
+    pub stack_nominal_z_top_m: f64,
+    pub fg_stack_single_sps: f64,
+    pub fg_stack_single_us: f64,
+    pub fg_stack_batch_env_sps: f64,
+    pub fg_stack_z_top_m: f64,
+    pub fg_stack_z_err_mm: f64,
+    pub rapier_stack_single_sps: f64,
+    pub rapier_stack_single_us: f64,
+    pub rapier_stack_batch_env_sps: f64,
+    pub rapier_stack_z_top_m: f64,
+    pub rapier_stack_z_err_mm: f64,
+    pub stack_speedup_vs_rapier: f64,
+}
+
+/// Complete v2+ SOTA benchmark suite output.
 #[derive(Clone, Debug, Serialize)]
 pub struct V2BenchSuiteReport {
     pub rapier_comparison: RapierComparisonResult,
+    pub multibody_rapier_comparison: MultiBodyRapierBenchResult,
     pub sparse_scaling: Vec<SparseBackendBenchRow>,
     pub elastica_buckling: ElasticaBucklingResult,
     pub adjoint_sysid: AdjointSysIdResult,
     pub corrugated_pipe: CorrugatedPipeBenchResult,
+    pub rom_and_sysid: RomBenchAndSysIdResult,
     pub total_elapsed_s: f64,
 }
 
@@ -1050,20 +1123,548 @@ pub fn bench_corrugated_pipe_trimesh_ticcd() -> CorrugatedPipeBenchResult {
     }
 }
 
-/// Run all 5 SOTA FlexGraph-RS v2 benchmarks (`< 5s` total in release mode).
+/// Benchmark 6: Pure-Rust FP64 6-DOF Steel-Strip ROM throughput & Differentiable ROM Online SysID.
+pub fn bench_rom_throughput_and_sysid() -> RomBenchAndSysIdResult {
+    let graph = build_archetype_by_name("serpworm_v9_needle").expect("build v9 needle");
+    let sdf = build_archetype_default_world("serpworm_v9_needle").expect("build v9 world");
+    let cal_samples = 48usize;
+    let t_cal = Instant::now();
+    let rom = Arc::new(SteelStripRom::fit_from_serpworm_graph(&graph, cal_samples).expect("rom fit"));
+    let cal_ms = t_cal.elapsed().as_secs_f64() * 1000.0;
+    let st = rom.fit_stats.clone();
+
+    let cfg = RomSerpWormConfig {
+        tangent_interval: 4,
+        ..RomSerpWormConfig::default()
+    };
+    let mut world = RomSerpWormWorld::new(graph, Arc::clone(&rom), sdf, cfg).expect("rom world");
+    let dt = 0.001;
+    let x0 = world.poses[0].pos.x();
+    let n_single = 400usize;
+    let t1 = Instant::now();
+    for k in 0..n_single {
+        let t = k as f64 * dt;
+        let mut cmd = [0.0; 14];
+        for seg in 0..5 {
+            let ph = 2.0 * std::f64::consts::PI * (1.2 * t - 0.22 * seg as f64);
+            let v = 1.15 * (1.0 - ph.cos());
+            cmd[2 * seg] = v;
+            cmd[2 * seg + 1] = v;
+        }
+        world.set_all_targets(&cmd);
+        let d = world.step(dt).expect("rom step");
+        assert!(!d.failed);
+    }
+    let s_el = t1.elapsed().as_secs_f64();
+    let single_sps = (n_single as f64) / s_el.max(1e-9);
+    let crawl_0p4s_mm = -(world.poses[0].pos.x() - x0) * 1000.0;
+
+    // Rayon parallel batch throughput
+    world.reset();
+    let batch_size = 16usize;
+    let mut pool = RomBatchPool::new(&world, batch_size, 0).expect("rom pool");
+    let acts = vec![0.8_f64; batch_size * pool.num_actuators()];
+    pool.step_batch_n(10, dt, Some(&acts)).expect("warmup");
+    let t2 = Instant::now();
+    pool.step_batch_n(200, dt, Some(&acts)).expect("batch");
+    let b_el = t2.elapsed().as_secs_f64();
+    let batch_sps = ((batch_size * 200) as f64) / b_el.max(1e-9);
+
+    // Differentiable ROM Adjoint & Online SysID
+    world.reset();
+    world.config.tangent_interval = 1;
+    world.config.strip_bow_contact = false;
+    for k in 0..60 {
+        let t = k as f64 * dt;
+        let mut cmd = [0.0; 14];
+        for seg in 0..5 {
+            let ph = 2.0 * std::f64::consts::PI * (2.5 * t - 0.25 * seg as f64);
+            let v = 1.2 * (1.0 - ph.cos());
+            cmd[2 * seg] = v;
+            cmd[2 * seg + 1] = v;
+        }
+        cmd[10] = 0.25;
+        cmd[11] = -0.20;
+        world.set_all_targets(&cmd);
+        world.step(dt).unwrap();
+    }
+    let settled = world.clone();
+    let n_steps = 12usize;
+    let mut controls = Vec::with_capacity(n_steps);
+    for k in 0..n_steps {
+        let t = (60 + k) as f64 * dt;
+        let mut u = vec![0.0; 14];
+        for seg in 0..5 {
+            let ph = 2.0 * std::f64::consts::PI * (2.5 * t - 0.25 * seg as f64);
+            let v = 1.2 * (1.0 - ph.cos());
+            u[2 * seg] = v;
+            u[2 * seg + 1] = v;
+        }
+        u[10] = 0.28;
+        u[11] = -0.22;
+        controls.push(u);
+    }
+
+    let mut w_true = settled.clone();
+    set_rom_diff_param(&mut w_true, RomDiffParamKind::StripStiffnessScale, 1.22);
+    set_rom_diff_param(&mut w_true, RomDiffParamKind::WheelRolling, 0.080);
+    set_rom_diff_param(&mut w_true, RomDiffParamKind::WheelClutchDragNm, 0.0034);
+    let mut obs_poses = Vec::with_capacity(n_steps + 1);
+    obs_poses.push(w_true.poses.clone());
+    for u in &controls {
+        w_true.set_all_targets(u);
+        w_true.step(dt).unwrap();
+        obs_poses.push(w_true.poses.clone());
+    }
+    let loss_fn = PoseTrackingLoss::new(obs_poses, 5000.0, 20.0);
+    let params = vec![
+        RomDiffParamSpec::new("strip_k", RomDiffParamKind::StripStiffnessScale, 0.5, 2.0),
+        RomDiffParamSpec::new("wheel_rolling", RomDiffParamKind::WheelRolling, 0.005, 0.25),
+        RomDiffParamSpec::new("clutch_drag", RomDiffParamKind::WheelClutchDragNm, 0.0002, 0.012),
+    ];
+
+    let mut w_est = settled.clone();
+    set_rom_diff_param(&mut w_est, RomDiffParamKind::StripStiffnessScale, 0.92);
+    set_rom_diff_param(&mut w_est, RomDiffParamKind::WheelRolling, 0.030);
+    set_rom_diff_param(&mut w_est, RomDiffParamKind::WheelClutchDragNm, 0.0014);
+    let mut w_adj = w_est.clone();
+    let adj = compute_rom_trajectory_adjoint(&mut w_adj, &controls, dt, &loss_fn, &params)
+        .expect("rom adjoint");
+    let total_vars = n_steps * 14 + params.len();
+    let fd_est_ms = (2 * total_vars) as f64 * adj.forward_ms;
+    let speedup_vs_fd = fd_est_ms / (adj.forward_ms + adj.backward_ms).max(1e-6);
+
+    let sysid = rom_online_sysid(
+        &mut w_est,
+        &controls,
+        dt,
+        &loss_fn,
+        &params,
+        &RomSysIdConfig {
+            max_iters: 40,
+            lr: 0.08,
+            ..RomSysIdConfig::default()
+        },
+    )
+    .expect("rom sysid");
+    let _ = get_rom_diff_param(&w_est, RomDiffParamKind::StripStiffnessScale);
+
+    RomBenchAndSysIdResult {
+        cal_samples: st.n_samples,
+        cal_ms,
+        k0_min_eig: st.k0_min_eig,
+        f_r2: st.f_r2,
+        f_rmse_n: st.f_rmse_n,
+        m_r2: st.m_r2,
+        bow_mae_mm: st.bow_mae_mm,
+        bow_q_mae_mm: st.bow_q_mae_mm,
+        single_steps_per_sec: single_sps,
+        single_us_per_step: 1e6 / single_sps,
+        crawl_0p4s_mm,
+        batch_size,
+        batch_env_steps_per_sec: batch_sps,
+        batch_us_per_env_step: 1e6 / batch_sps,
+        adjoint_horizon: n_steps,
+        adjoint_total_vars: total_vars,
+        adjoint_fwd_ms: adj.forward_ms,
+        adjoint_bwd_ms: adj.backward_ms,
+        adjoint_speedup_vs_fd: speedup_vs_fd,
+        sysid_iters: sysid.iterations,
+        sysid_elapsed_ms: sysid.elapsed_ms,
+        sysid_loss_ratio: sysid.final_loss / sysid.initial_loss.max(1e-18),
+        sysid_strip_k_err_pct: ((sysid.recovered_values[0] - 1.22).abs() / 1.22) * 100.0,
+        sysid_rolling_err_pct: ((sysid.recovered_values[1] - 0.080).abs() / 0.080) * 100.0,
+        sysid_clutch_drag_err_pct: ((sysid.recovered_values[2] - 0.0034).abs() / 0.0034) * 100.0,
+    }
+}
+
+#[allow(clippy::approx_constant)]
+fn build_rapier_go2_world(dt: f64) -> (rapier::PhysicsWorld, rapier::RigidBodyHandle) {
+    let mut rworld = rapier::PhysicsWorld::new();
+    rworld.gravity = rapier::Vector::new(0.0, 0.0, -9.81);
+    rworld.integration_parameters.dt = dt;
+
+    let (_ground, _) = rworld.insert(
+        rapier::RigidBodyBuilder::fixed().translation(rapier::Vector::new(0.0, 0.0, -0.5)),
+        rapier::ColliderBuilder::cuboid(20.0, 20.0, 0.5)
+            .friction(1.0)
+            .friction_combine_rule(rapier::CoefficientCombineRule::Min)
+            .restitution(0.0),
+    );
+
+    let half_wb = 0.1934;
+    let half_hip_y = 0.0465;
+    let abd_off_y = 0.0955;
+    let l_thigh = 0.213;
+    let l_calf = 0.213;
+    let r_foot = 0.022;
+    let thigh_def = 0.80_f64;
+    let calf_def = -1.50_f64;
+    let z_torso = l_thigh * thigh_def.cos() + l_calf * (thigh_def + calf_def).cos() + r_foot;
+
+    let torso_h = rworld.insert_body(
+        rapier::RigidBodyBuilder::dynamic()
+            .translation(rapier::Vector::new(0.0, 0.0, z_torso))
+            .additional_mass_properties(rapier::MassProperties::new(
+                rapier::Vector::ZERO,
+                6.92,
+                rapier::Vector::new(0.0244, 0.0981, 0.1077),
+            ))
+            .can_sleep(false),
+    );
+    rworld.insert_collider(
+        rapier::ColliderBuilder::capsule_x(0.15, 0.055)
+            .density(0.0)
+            .friction(0.6)
+            .restitution(0.0),
+        Some(torso_h),
+    );
+
+    let legs = [
+        (1.0_f64, 1.0_f64),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+        (-1.0, -1.0),
+    ];
+    for (x_sgn, y_sgn) in legs {
+        let hip_anc = rapier::Vector::new(x_sgn * half_wb, y_sgn * half_hip_y, 0.0);
+        let p_hip = rapier::Vector::new(0.0, 0.0, z_torso) + hip_anc;
+        let hip_h = rworld.insert_body(
+            rapier::RigidBodyBuilder::dynamic()
+                .translation(p_hip)
+                .additional_mass_properties(rapier::MassProperties::new(
+                    rapier::Vector::new(0.0, y_sgn * 0.02, 0.0),
+                    0.68,
+                    rapier::Vector::new(0.00048, 0.00088, 0.00048),
+                ))
+                .can_sleep(false),
+        );
+        let j_hip = rapier::RevoluteJointBuilder::new(rapier::Vector::X)
+            .local_anchor1(hip_anc)
+            .local_anchor2(rapier::Vector::ZERO)
+            .limits([-1.0472, 1.0472])
+            .motor_model(rapier::MotorModel::ForceBased)
+            .motor_position(0.0, 25.0, 0.5)
+            .motor_max_force(23.7)
+            .contacts_enabled(false)
+            .build();
+        rworld.insert_multibody_joint(torso_h, hip_h, j_hip);
+
+        let thigh_anc = rapier::Vector::new(0.0, y_sgn * abd_off_y, 0.0);
+        let p_thigh = p_hip + thigh_anc;
+        let rot_thigh = rapier::Vector::new(0.0, thigh_def, 0.0);
+        let thigh_h = rworld.insert_body(
+            rapier::RigidBodyBuilder::dynamic()
+                .translation(p_thigh)
+                .rotation(rot_thigh)
+                .additional_mass_properties(rapier::MassProperties::new(
+                    rapier::Vector::new(0.0, 0.0, -0.08),
+                    1.15,
+                    rapier::Vector::new(0.0058, 0.0058, 0.0012),
+                ))
+                .can_sleep(false),
+        );
+        let j_thigh = rapier::RevoluteJointBuilder::new(rapier::Vector::Y)
+            .local_anchor1(thigh_anc)
+            .local_anchor2(rapier::Vector::ZERO)
+            .limits([-1.57, 3.49])
+            .motor_model(rapier::MotorModel::ForceBased)
+            .motor_position(thigh_def, 25.0, 0.5)
+            .motor_max_force(23.7)
+            .contacts_enabled(false)
+            .build();
+        rworld.insert_multibody_joint(hip_h, thigh_h, j_thigh);
+
+        let calf_anc_local = rapier::Vector::new(0.0, 0.0, -l_thigh);
+        let p_calf = p_thigh
+            + rapier::Vector::new(
+                -l_thigh * thigh_def.sin(),
+                0.0,
+                -l_thigh * thigh_def.cos(),
+            );
+        let rot_calf = rapier::Vector::new(0.0, thigh_def + calf_def, 0.0);
+        let calf_h = rworld.insert_body(
+            rapier::RigidBodyBuilder::dynamic()
+                .translation(p_calf)
+                .rotation(rot_calf)
+                .additional_mass_properties(rapier::MassProperties::new(
+                    rapier::Vector::new(0.0, 0.0, -0.1065),
+                    0.154,
+                    rapier::Vector::new(0.0011, 0.0011, 0.00012),
+                ))
+                .can_sleep(false),
+        );
+        rworld.insert_collider(
+            rapier::ColliderBuilder::ball(r_foot)
+                .translation(rapier::Vector::new(0.0, 0.0, -l_calf))
+                .density(0.0)
+                .friction(1.0)
+                .friction_combine_rule(rapier::CoefficientCombineRule::Min)
+                .restitution(0.0),
+            Some(calf_h),
+        );
+        let j_calf = rapier::RevoluteJointBuilder::new(rapier::Vector::Y)
+            .local_anchor1(calf_anc_local)
+            .local_anchor2(rapier::Vector::ZERO)
+            .limits([-2.7227, -0.8377])
+            .motor_model(rapier::MotorModel::ForceBased)
+            .motor_position(calf_def, 25.0, 0.5)
+            .motor_max_force(35.5)
+            .contacts_enabled(false)
+            .build();
+        rworld.insert_multibody_joint(thigh_h, calf_h, j_calf);
+    }
+
+    (rworld, torso_h)
+}
+
+fn build_rapier_box_stack_world(
+    n_boxes: usize,
+    he: [f64; 3],
+    mass: f64,
+    mu: f64,
+    dt: f64,
+) -> (rapier::PhysicsWorld, rapier::RigidBodyHandle) {
+    let mut rworld = rapier::PhysicsWorld::new();
+    rworld.gravity = rapier::Vector::new(0.0, 0.0, -9.81);
+    rworld.integration_parameters.dt = dt;
+    let (_ground, _) = rworld.insert(
+        rapier::RigidBodyBuilder::fixed().translation(rapier::Vector::new(0.0, 0.0, -0.5)),
+        rapier::ColliderBuilder::cuboid(20.0, 20.0, 0.5)
+            .friction(mu)
+            .friction_combine_rule(rapier::CoefficientCombineRule::Min)
+            .restitution(0.0),
+    );
+    let mut top_h = rapier::RigidBodyHandle::invalid();
+    for i in 0..n_boxes {
+        let z_c = he[2] + (i as f64) * (2.0 * he[2]);
+        let (bh, _) = rworld.insert(
+            rapier::RigidBodyBuilder::dynamic()
+                .translation(rapier::Vector::new(0.0, 0.0, z_c))
+                .can_sleep(false),
+            rapier::ColliderBuilder::cuboid(he[0], he[1], he[2])
+                .mass(mass)
+                .friction(mu)
+                .friction_combine_rule(rapier::CoefficientCombineRule::Min)
+                .restitution(0.0),
+        );
+        top_h = bh;
+    }
+    (rworld, top_h)
+}
+
+/// Benchmark 7: Head-to-head multi-body Featherstone (Go2 12-DoF) & 5-Box Rigid Stack vs `rapier3d-f64 0.36`.
+pub fn bench_featherstone_vs_rapier_multibody() -> MultiBodyRapierBenchResult {
+    let batch_size = rayon::current_num_threads().clamp(8, 16);
+
+    // ---- Scene A: Unitree Go2 12-DoF Articulated Quadruped ----
+    let go2_dt = 0.005_f64;
+    let go2_steps = 400usize;
+    let go2_tree = Arc::new(build_go2_tree_rs(25.0, 0.5, 1.0));
+    let go2_cfg = FeatherstoneConfig {
+        dt: go2_dt,
+        pgs_iters: 8,
+        erp: 0.25,
+        split_impulse: true,
+        warm_start_factor: 0.8,
+        ..Default::default()
+    };
+
+    // FlexGraph-RS FP64 single + Rayon batch
+    let mut fg_go2_64 =
+        FeatherstoneSolver::with_flat_ground(Arc::clone(&go2_tree), go2_cfg.clone()).unwrap();
+    fg_go2_64.step_n(20).unwrap();
+    let t0 = Instant::now();
+    fg_go2_64.step_n(go2_steps).unwrap();
+    let el_fg64 = t0.elapsed().as_secs_f64().max(1e-9);
+    let fg_go2_f64_single_sps = (go2_steps as f64) / el_fg64;
+    let fg_go2_f64_z = fg_go2_64.q[2];
+
+    let mut fg_go2_64_pool = FeatherstoneBatchPool::new(
+        Arc::clone(&go2_tree),
+        Arc::new(WorldSdf::flat_ground()),
+        go2_cfg.clone(),
+        batch_size,
+    )
+    .unwrap();
+    fg_go2_64_pool.step_batch_parallel(None, 20).unwrap();
+    let t1 = Instant::now();
+    fg_go2_64_pool.step_batch_parallel(None, go2_steps).unwrap();
+    let el_fg64_b = t1.elapsed().as_secs_f64().max(1e-9);
+    let fg_go2_f64_batch_env_sps = ((batch_size * go2_steps) as f64) / el_fg64_b;
+
+    // FlexGraph-RS FP32 single + Rayon batch
+    let mut fg_go2_32 =
+        FeatherstoneSolverF32::with_flat_ground(Arc::clone(&go2_tree), go2_cfg.clone()).unwrap();
+    fg_go2_32.step_n(20).unwrap();
+    let t2 = Instant::now();
+    fg_go2_32.step_n(go2_steps).unwrap();
+    let el_fg32 = t2.elapsed().as_secs_f64().max(1e-9);
+    let fg_go2_f32_single_sps = (go2_steps as f64) / el_fg32;
+
+    let mut fg_go2_32_pool = FeatherstoneBatchPoolF32::new(
+        Arc::clone(&go2_tree),
+        Arc::new(WorldSdf::flat_ground()),
+        go2_cfg,
+        batch_size,
+    )
+    .unwrap();
+    fg_go2_32_pool.step_batch_parallel(None, 20).unwrap();
+    let t3 = Instant::now();
+    fg_go2_32_pool.step_batch_parallel(None, go2_steps).unwrap();
+    let el_fg32_b = t3.elapsed().as_secs_f64().max(1e-9);
+    let fg_go2_f32_batch_env_sps = ((batch_size * go2_steps) as f64) / el_fg32_b;
+
+    // Rapier3D-f64 0.36 Multibody Go2 single + Rayon batch
+    let (mut rapier_go2, rapier_torso) = build_rapier_go2_world(go2_dt);
+    for _ in 0..20 {
+        rapier_go2.step();
+    }
+    let t4 = Instant::now();
+    for _ in 0..go2_steps {
+        rapier_go2.step();
+    }
+    let el_rap_go2 = t4.elapsed().as_secs_f64().max(1e-9);
+    let rapier_go2_single_sps = (go2_steps as f64) / el_rap_go2;
+    let rapier_go2_z = rapier_go2.bodies[rapier_torso].translation().z;
+
+    let mut rapier_go2_pool: Vec<rapier::PhysicsWorld> = (0..batch_size)
+        .map(|_| build_rapier_go2_world(go2_dt).0)
+        .collect();
+    rapier_go2_pool.par_iter_mut().for_each(|w| {
+        for _ in 0..20 {
+            w.step();
+        }
+    });
+    let t5 = Instant::now();
+    rapier_go2_pool.par_iter_mut().for_each(|w| {
+        for _ in 0..go2_steps {
+            w.step();
+        }
+    });
+    let el_rap_go2_b = t5.elapsed().as_secs_f64().max(1e-9);
+    let rapier_go2_batch_env_sps = ((batch_size * go2_steps) as f64) / el_rap_go2_b;
+
+    // ---- Scene B: 5-Box Vertical Rigid Stack ----
+    let stack_dt = 0.002_f64;
+    let stack_steps = 400usize;
+    let he = [0.15, 0.15, 0.10];
+    let stack_nom_z = 0.90_f64;
+    let stack_tree = Arc::new(build_box_stack_tree_rs(5, he, 1.0, 0.8, 0.0));
+    let stack_cfg = FeatherstoneConfig {
+        dt: stack_dt,
+        pgs_iters: 20,
+        erp: 0.3,
+        max_contacts: 64,
+        split_impulse: true,
+        warm_start_factor: 0.85,
+        enable_body_body_contacts: true,
+        ..Default::default()
+    };
+
+    let mut fg_stack =
+        FeatherstoneSolver::with_flat_ground(Arc::clone(&stack_tree), stack_cfg.clone()).unwrap();
+    fg_stack.step_n(20).unwrap();
+    let t6 = Instant::now();
+    fg_stack.step_n(stack_steps).unwrap();
+    let el_fgs = t6.elapsed().as_secs_f64().max(1e-9);
+    let fg_stack_single_sps = (stack_steps as f64) / el_fgs;
+    let fg_stack_z_top = fg_stack.q[4 * 7 + 2];
+
+    let mut fg_stack_pool = FeatherstoneBatchPool::new(
+        Arc::clone(&stack_tree),
+        Arc::new(WorldSdf::flat_ground()),
+        stack_cfg,
+        batch_size,
+    )
+    .unwrap();
+    fg_stack_pool.step_batch_parallel(None, 20).unwrap();
+    let t7 = Instant::now();
+    fg_stack_pool.step_batch_parallel(None, stack_steps).unwrap();
+    let el_fgs_b = t7.elapsed().as_secs_f64().max(1e-9);
+    let fg_stack_batch_env_sps = ((batch_size * stack_steps) as f64) / el_fgs_b;
+
+    let (mut rapier_stack, rapier_top) = build_rapier_box_stack_world(5, he, 1.0, 0.8, stack_dt);
+    for _ in 0..20 {
+        rapier_stack.step();
+    }
+    let t8 = Instant::now();
+    for _ in 0..stack_steps {
+        rapier_stack.step();
+    }
+    let el_raps = t8.elapsed().as_secs_f64().max(1e-9);
+    let rapier_stack_single_sps = (stack_steps as f64) / el_raps;
+    let rapier_stack_z_top = rapier_stack.bodies[rapier_top].translation().z;
+
+    let mut rapier_stack_pool: Vec<rapier::PhysicsWorld> = (0..batch_size)
+        .map(|_| build_rapier_box_stack_world(5, he, 1.0, 0.8, stack_dt).0)
+        .collect();
+    rapier_stack_pool.par_iter_mut().for_each(|w| {
+        for _ in 0..20 {
+            w.step();
+        }
+    });
+    let t9 = Instant::now();
+    rapier_stack_pool.par_iter_mut().for_each(|w| {
+        for _ in 0..stack_steps {
+            w.step();
+        }
+    });
+    let el_raps_b = t9.elapsed().as_secs_f64().max(1e-9);
+    let rapier_stack_batch_env_sps = ((batch_size * stack_steps) as f64) / el_raps_b;
+
+    MultiBodyRapierBenchResult {
+        batch_size,
+        go2_dt_s: go2_dt,
+        go2_steps,
+        fg_go2_f64_single_sps,
+        fg_go2_f64_single_us: 1e6 / fg_go2_f64_single_sps,
+        fg_go2_f64_batch_env_sps,
+        fg_go2_f64_z_final_m: fg_go2_f64_z,
+        fg_go2_f32_single_sps,
+        fg_go2_f32_single_us: 1e6 / fg_go2_f32_single_sps,
+        fg_go2_f32_batch_env_sps,
+        rapier_go2_single_sps,
+        rapier_go2_single_us: 1e6 / rapier_go2_single_sps,
+        rapier_go2_batch_env_sps,
+        rapier_go2_z_final_m: rapier_go2_z,
+        go2_f64_speedup_vs_rapier: fg_go2_f64_single_sps / rapier_go2_single_sps.max(1e-9),
+        go2_f32_speedup_vs_rapier: fg_go2_f32_single_sps / rapier_go2_single_sps.max(1e-9),
+        stack_dt_s: stack_dt,
+        stack_steps,
+        stack_nominal_z_top_m: stack_nom_z,
+        fg_stack_single_sps,
+        fg_stack_single_us: 1e6 / fg_stack_single_sps,
+        fg_stack_batch_env_sps,
+        fg_stack_z_top_m: fg_stack_z_top,
+        fg_stack_z_err_mm: (fg_stack_z_top - stack_nom_z).abs() * 1e3,
+        rapier_stack_single_sps,
+        rapier_stack_single_us: 1e6 / rapier_stack_single_sps,
+        rapier_stack_batch_env_sps,
+        rapier_stack_z_top_m: rapier_stack_z_top,
+        rapier_stack_z_err_mm: (rapier_stack_z_top - stack_nom_z).abs() * 1e3,
+        stack_speedup_vs_rapier: fg_stack_single_sps / rapier_stack_single_sps.max(1e-9),
+    }
+}
+
+/// Run all SOTA FlexGraph-RS v2+ benchmarks (`< 8s` total in release mode).
 pub fn run_v2_sota_benchmarks() -> V2BenchSuiteReport {
     let t_start = Instant::now();
     let rapier_comparison = bench_rapier_rigid_contact();
+    let multibody_rapier_comparison = bench_featherstone_vs_rapier_multibody();
     let sparse_scaling = bench_sparse_faer_vs_custom();
     let elastica_buckling = bench_elastica_and_euler_buckling();
     let adjoint_sysid = bench_adjoint_vs_fd_and_sysid();
     let corrugated_pipe = bench_corrugated_pipe_trimesh_ticcd();
+    let rom_and_sysid = bench_rom_throughput_and_sysid();
     V2BenchSuiteReport {
         rapier_comparison,
+        multibody_rapier_comparison,
         sparse_scaling,
         elastica_buckling,
         adjoint_sysid,
         corrugated_pipe,
+        rom_and_sysid,
         total_elapsed_s: t_start.elapsed().as_secs_f64(),
     }
 }

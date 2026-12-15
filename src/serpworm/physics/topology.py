@@ -96,10 +96,23 @@ def build_topology(
     else:
         params = parameters
 
-    wheel_mounts = WHEEL_HOLES_M + WHEEL_DROP_M
-    z0 = -float(wheel_mounts[0, 0, 2]) + WHEEL_RADIUS_M + 0.001
+    if 'custom_wheel_mounts_m' in params:
+        wheel_mounts = np.asarray(params['custom_wheel_mounts_m'], dtype=np.float64).copy()
+    else:
+        wheel_mounts = (WHEEL_HOLES_M + WHEEL_DROP_M).copy()
+        wheel_track_scale = float(params.get('wheel_track_scale', 1.0))
+        if abs(wheel_track_scale - 1.0) > 1e-12:
+            wheel_mounts[:, :, 1] *= wheel_track_scale
+    strip_chord_m = float(params.get('strip_chord_m', 0.101))
+    intra_off_m = float(params.get('intra_plate_offset_m', 0.0165))
+    inter_gap_m = float(params.get('inter_gap_m', 0.058))
+    odd_z_off_m = float(params.get('odd_plate_z_offset_m', 0.0010452742534))
+    wheel_r_m = float(params.get('wheel_radius_m', WHEEL_RADIUS_M))
+    intra_spacing_m = intra_off_m + strip_chord_m
+    module_pitch_m = intra_spacing_m + inter_gap_m
+    z0 = -float(wheel_mounts[0, 0, 2]) + wheel_r_m + 0.001
     poses: list[list[float]] = [
-        [-i * 0.1755 - j * 0.1175, 0.0, z0 + j * 0.0010452742534, 0.0, 0.0, 0.0, 1.0]
+        [-i * module_pitch_m - j * intra_spacing_m, 0.0, z0 + j * odd_z_off_m, 0.0, 0.0, 0.0, 1.0]
         for i in range(count)
         for j in (0, 1)
     ]

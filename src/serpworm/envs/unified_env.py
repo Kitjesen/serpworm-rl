@@ -134,18 +134,39 @@ class UnifiedSerpWormEnv:
         self.servo_slew = self.hw.servo_slew_rad_s * self.sensor_dt
 
         # Fall back cleanly to segment_lu on CPU or if nvcc is absent
-        if device != 'cuda':
+        if plate_solver == 'rom_rust':
+            solver = 'rom_rust'
+        elif plate_solver == 'rom_torch':
+            solver = 'rom_torch'
+        elif device != 'cuda':
             solver = 'segment_lu'
+        elif plate_solver == 'rom_hyper':
+            from serpworm.physics.rom_hyper import is_hyper_available
+            solver = 'rom_hyper' if is_hyper_available() else 'rom_torch'
+        elif plate_solver == 'rom_cuda':
+            from serpworm.physics.rom_cuda import is_available as rom_ok
+            solver = 'rom_cuda' if rom_ok() else 'rom_torch'
         elif plate_solver == 'fused_cuda':
             from serpworm.physics.fused_cuda import is_available as fused_ok
             solver = 'fused_cuda' if fused_ok() else 'segment_lu'
         else:
             solver = plate_solver
-        t_int = self.tangent_interval if solver == 'segment_lu' else 1
+        t_int = self.tangent_interval if solver in ('segment_lu', 'rom_torch', 'rom_rust', 'rom_cuda', 'rom_hyper') else 1
 
         # Pick CUDA Graph capture length dividing substeps_per_sensor
         if solver == 'fused_cuda':
             graph_steps = self.substeps_per_sensor
+        elif solver == 'rom_torch':
+            t_int_rt = max(1, t_int)
+            graph_steps = min(self.substeps_per_sensor, t_int_rt)
+            for cand in (8, 5, 4, 2, 1):
+                if (
+                    cand <= self.substeps_per_sensor
+                    and self.substeps_per_sensor % cand == 0
+                    and (cand % t_int_rt == 0 or t_int_rt > cand)
+                ):
+                    graph_steps = cand
+                    break
         else:
             graph_steps = t_int
             for cand in (8, 5, 4, 2):
@@ -155,12 +176,30 @@ class UnifiedSerpWormEnv:
                     break
 
         # 1. Fast single-instance neutral settling, then broadcast to all n envs
-        settler = GPUCore(
-            5, 1, dt=self.physics_dt, device=device, plate_solver=solver,
-            hardware=self.hw, elements_per_strip=self.elements_per_strip, tangent_interval=t_int,
-        )
-        if device == 'cuda':
-            settler.capture(graph_steps)
+        if solver in ('rom_cuda', 'rom_hyper'):
+            from serpworm.physics.rom_core import RomCore
+            settler = RomCore(
+                5, 1, dt=self.physics_dt, device=device, hardware=self.hw, tangent_interval=max(1, t_int),
+            )
+        elif solver == 'rom_torch':
+            from serpworm.physics.rom_torch import RomTorchCore
+            settler = RomTorchCore(
+                5, 1, dt=self.physics_dt, device=device, hardware=self.hw, tangent_interval=max(1, t_int),
+            )
+            if device == 'cuda':
+                settler.capture(graph_steps)
+        elif solver == 'rom_rust':
+            from serpworm.physics.rom_rust_core import RomRustCore
+            settler = RomRustCore(
+                5, 1, dt=self.physics_dt, device=device, hardware=self.hw, tangent_interval=max(1, t_int),
+            )
+        else:
+            settler = GPUCore(
+                5, 1, dt=self.physics_dt, device=device, plate_solver=solver,
+                hardware=self.hw, elements_per_strip=self.elements_per_strip, tangent_interval=t_int,
+            )
+            if device == 'cuda':
+                settler.capture(graph_steps)
         for _ in range(20):
             settler.advance_steps(self.substeps_per_sensor)
         settler.target.fill_(self.hw.servo_neutral_rad)
@@ -169,15 +208,45 @@ class UnifiedSerpWormEnv:
         if bool(settler.failed) or not bool(torch.isfinite(settler.x).all()):
             raise RuntimeError('Neutral settling failed for HardwareConfig ' + self.hw.name)
         settled_single = {k: getattr(settler, k).clone() for k in STATE_KEYS}
+        rom_model = getattr(settler, 'rom', None) if solver in ('rom_torch', 'rom_cuda', 'rom_hyper') else None
+        rom_json = getattr(settler, 'rom_json', None) if solver == 'rom_rust' else None
         del settler
 
-        self.c = GPUCore(
-            5, self.n, dt=self.physics_dt, device=device, plate_solver=solver,
-            hardware=self.hw, elements_per_strip=self.elements_per_strip, tangent_interval=t_int,
-        )
-        for k, val in settled_single.items():
-            getattr(self.c, k).copy_(val.expand(self.n, *val.shape[1:]))
-        if device == 'cuda':
+        if solver == 'rom_hyper':
+            from serpworm.physics.rom_hyper import RomHyperCore
+            self.c = RomHyperCore(
+                5, self.n, dt=self.physics_dt, device=device, hardware=self.hw,
+                rom=rom_model, tangent_interval=max(1, t_int),
+            )
+        elif solver == 'rom_cuda':
+            from serpworm.physics.rom_core import RomCore
+            self.c = RomCore(
+                5, self.n, dt=self.physics_dt, device=device, hardware=self.hw,
+                rom=rom_model, tangent_interval=max(1, t_int),
+            )
+        elif solver == 'rom_torch':
+            from serpworm.physics.rom_torch import RomTorchCore
+            self.c = RomTorchCore(
+                5, self.n, dt=self.physics_dt, device=device, hardware=self.hw,
+                rom=rom_model, tangent_interval=max(1, t_int),
+            )
+        elif solver == 'rom_rust':
+            from serpworm.physics.rom_rust_core import RomRustCore
+            self.c = RomRustCore(
+                5, self.n, dt=self.physics_dt, device=device, hardware=self.hw,
+                rom_json=rom_json, tangent_interval=max(1, t_int),
+            )
+        else:
+            self.c = GPUCore(
+                5, self.n, dt=self.physics_dt, device=device, plate_solver=solver,
+                hardware=self.hw, elements_per_strip=self.elements_per_strip, tangent_interval=t_int,
+            )
+        if hasattr(self.c, 'sync_settled_state'):
+            self.c.sync_settled_state(settled_single)
+        elif solver != 'rom_rust':
+            for k, val in settled_single.items():
+                getattr(self.c, k).copy_(val.expand(self.n, *val.shape[1:]))
+        if device == 'cuda' and solver != 'rom_rust':
             self.c.capture(graph_steps)
         self.initial = {k: getattr(self.c, k).clone() for k in STATE_KEYS}
 
@@ -341,6 +410,8 @@ class UnifiedSerpWormEnv:
             self.gyro_bias.copy_(torch.where(mask[:, None], 0.0, self.gyro_bias))
             self.gravity_rot.copy_(torch.where(mask[:, None, None], eye3, self.gravity_rot))
             self.dr_params.copy_(torch.where(mask[:, None], 0.0, self.dr_params))
+            if hasattr(self.c, 'sync_env_params'):
+                self.c.sync_env_params(mask)
             return
 
         def _interp(lo: float, hi: float, nom: float) -> tuple[float, float]:
@@ -482,6 +553,8 @@ class UnifiedSerpWormEnv:
 
         dr_vec = torch.stack(((mu - self.hw.wheel_mu) / 0.3, (ms - 1.0) / 0.1, (ts - 1.0) / 0.15, (kps - 1.0) / 0.15), -1)
         self.dr_params.copy_(torch.where(mask[:, None], dr_vec, self.dr_params))
+        if hasattr(self.c, 'sync_env_params'):
+            self.c.sync_env_params(mask)
 
     def _apply_velocity_push(self) -> None:
         """Axis 5: Rigid-body-consistent planar + yaw velocity disturbance impulse on all nodes."""
@@ -508,6 +581,8 @@ class UnifiedSerpWormEnv:
         self.c.v[:, :, 0].add_(fm * (dvx[:, None] - dwz[:, None] * ry))
         self.c.v[:, :, 1].add_(fm * (dvy[:, None] + dwz[:, None] * rx))
         self.c.v[:, :, 5].add_(fm * dwz[:, None])
+        if hasattr(self.c, 'push_state'):
+            self.c.push_state(fire)
 
     def _geometry(self):
         x, v = self.c.x[:, :10], self.c.v[:, :10]
@@ -617,9 +692,12 @@ class UnifiedSerpWormEnv:
         return servo_des, yaw_des, physical
 
     def reset(self, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        for name in STATE_KEYS:
-            val = getattr(self.c, name)
-            val.copy_(torch.where(mask.reshape(self.n, *([1] * (val.ndim - 1))), self.initial[name], val))
+        if hasattr(self.c, 'reset_mask'):
+            self.c.reset_mask(mask)
+        else:
+            for name in STATE_KEYS:
+                val = getattr(self.c, name)
+                val.copy_(torch.where(mask.reshape(self.n, *([1] * (val.ndim - 1))), self.initial[name], val))
         self._apply_domain_rand(mask)
         self.c.align_pose_to_ground(mask)
         self.servo_targets.copy_(torch.where(mask[:, None], self.servo_neutral, self.servo_targets))
@@ -701,9 +779,19 @@ class UnifiedSerpWormEnv:
             x, v, R, q, packet = self._read_sensors(self.no_reset)
             rate = ((v[:, 2:10:2, 3:] - v[:, 1:9:2, 3:]) * R[:, 1:9:2, :, 2]).sum(-1)
             yaw_work = (c.last_yaw_torque * rate).abs().sum(-1) * self.sensor_dt
-            sv_load = c.tension.reshape(self.n, 10, 2).sum(-1) * 0.0235
+            radius = float(getattr(c, 'horn_radius', 0.0235))
+            guide = float(getattr(c, 'guide_dist', 0.0350))
+            chord = torch.sqrt(guide ** 2 + radius ** 2 - 2.0 * guide * radius * torch.cos(c.servo)).clamp_min(1e-9)
+            if getattr(c, 'tendon_crank_mode', False):
+                lever = (radius * guide * torch.sin(c.servo).abs() / chord).clamp_max(radius)
+            else:
+                alpha = math.acos(min(1.0, radius / max(guide, 1e-9)))
+                lever = torch.where(c.servo <= alpha, radius * guide * torch.sin(c.servo).abs() / chord, radius)
+            cap_mt = c.env_dynamics[:, 3:4].clamp(0.0, 0.6)
+            sv_load = c.tension.reshape(self.n, 10, 2).sum(-1) * lever * torch.exp(cap_mt)
             tendon_work = (sv_load * (c.servo - prev_sv).abs()).sum(-1)
-            work += yaw_work + tendon_work
+            joule_work = 2.5 * (c.last_yaw_torque.square().sum(-1) + sv_load.square().sum(-1)) * self.sensor_dt
+            work += yaw_work + tendon_work + joule_work
 
         self.step_count.add_(1)
         self.last_body_vel.copy_(self.body_velocity(x0, x, self.policy_dt))

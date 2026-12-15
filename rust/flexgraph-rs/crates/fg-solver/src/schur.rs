@@ -552,6 +552,57 @@ impl RigidSchurMatrix {
         }
         y
     }
+
+    /// Return `true` iff every non-zero off-diagonal coupling block lies within `pair_blocks`.
+    pub fn fits_pair_blocks(&self, pair_blocks: &[[usize; 2]]) -> bool {
+        for u in 0..self.n_free {
+            for &(v, _) in &self.off_diag[u] {
+                if u == v {
+                    continue;
+                }
+                if !pair_blocks
+                    .iter()
+                    .any(|&[a, b]| (a == u && b == v) || (a == v && b == u))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Return `true` iff every non-zero off-diagonal coupling block lies along `tree_parent` edges.
+    pub fn fits_tree_parent(&self, tree_parent: &[Option<usize>]) -> bool {
+        for u in 0..self.n_free {
+            for &(v, _) in &self.off_diag[u] {
+                if u == v {
+                    continue;
+                }
+                if tree_parent[u] != Some(v) && tree_parent[v] != Some(u) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Build a symmetric, sorted, deduplicated undirected adjacency list from active off-diagonal blocks.
+    pub fn build_dynamic_adjacency(&self) -> Vec<Vec<usize>> {
+        let mut adj = vec![Vec::new(); self.n_free];
+        for u in 0..self.n_free {
+            for &(v, _) in &self.off_diag[u] {
+                if u != v {
+                    adj[u].push(v);
+                    adj[v].push(u);
+                }
+            }
+        }
+        for nbrs in &mut adj {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+        adj
+    }
 }
 
 /// Cached factorization for `SchurRoute::BlockDiagonalPairs`.
@@ -838,6 +889,38 @@ impl SparseBlockLdltFactor {
             x[old_u] = y[p];
         }
         x
+    }
+
+    /// Factorize `mat` using `pattern`, dynamically rebuilding symbolic fill-in if active
+    /// off-diagonal couplings (such as rigid body-body collisions) exceed `pattern`.
+    pub fn factorize_or_rebuild(
+        mat: &RigidSchurMatrix,
+        pattern: &SparseBlockPattern,
+    ) -> Result<Self, LinearSolveError> {
+        if pattern.n_blocks == mat.n_free {
+            let mut covered = true;
+            'check: for u in 0..mat.n_free {
+                let pu = pattern.inv_perm[u];
+                for &(v, _) in &mat.off_diag[u] {
+                    if u == v {
+                        continue;
+                    }
+                    let pv = pattern.inv_perm[v];
+                    let (row, col) = if pu > pv { (pu, pv) } else { (pv, pu) };
+                    let start = pattern.col_ptr[col];
+                    let end = pattern.col_ptr[col + 1];
+                    if pattern.row_idx[start..end].binary_search(&row).is_err() {
+                        covered = false;
+                        break 'check;
+                    }
+                }
+            }
+            if covered {
+                return Self::factorize(mat, pattern);
+            }
+        }
+        let dyn_pat = SparseBlockPattern::from_adjacency(&mat.build_dynamic_adjacency());
+        Self::factorize(mat, &dyn_pat)
     }
 }
 
@@ -1142,7 +1225,7 @@ impl RigidSchurFactor {
         let factor_sparse = || -> Result<Self, LinearSolveError> {
             match backend {
                 SparseBackend::CustomBlockCsc => Ok(Self::Sparse(
-                    SparseBlockLdltFactor::factorize(mat, &analysis.sparse_pattern)?,
+                    SparseBlockLdltFactor::factorize_or_rebuild(mat, &analysis.sparse_pattern)?,
                 )),
                 SparseBackend::Auto | SparseBackend::FaerSupernodal => {
                     let fac = if let Some(pat) = faer_pattern {
@@ -1157,7 +1240,9 @@ impl RigidSchurFactor {
         match analysis.route {
             SchurRoute::BlockDiagonalPairs => {
                 let covered = analysis.single_blocks.len() + 2 * analysis.pair_blocks.len();
-                if covered == analysis.num_free_bodies {
+                if covered == analysis.num_free_bodies
+                    && mat.fits_pair_blocks(&analysis.pair_blocks)
+                {
                     Ok(Self::Pairs(PairBlocksFactor::factorize(
                         mat,
                         &analysis.single_blocks,
@@ -1168,7 +1253,9 @@ impl RigidSchurFactor {
                 }
             }
             SchurRoute::TreeChain => {
-                if analysis.cyclomatic_number == 0 {
+                if analysis.cyclomatic_number == 0
+                    && mat.fits_tree_parent(&analysis.tree_parent)
+                {
                     Ok(Self::Tree(TreeBlockLdltFactor::factorize(
                         mat,
                         &analysis.tree_postorder,
@@ -1195,34 +1282,38 @@ impl RigidSchurFactor {
         match analysis.route {
             SchurRoute::BlockDiagonalPairs => {
                 let covered = analysis.single_blocks.len() + 2 * analysis.pair_blocks.len();
-                if covered == analysis.num_free_bodies {
+                if covered == analysis.num_free_bodies
+                    && mat.fits_pair_blocks(&analysis.pair_blocks)
+                {
                     Ok(Self::Pairs(PairBlocksFactor::factorize(
                         mat,
                         &analysis.single_blocks,
                         &analysis.pair_blocks,
                     )?))
                 } else {
-                    Ok(Self::Sparse(SparseBlockLdltFactor::factorize(
+                    Ok(Self::Sparse(SparseBlockLdltFactor::factorize_or_rebuild(
                         mat,
                         &analysis.sparse_pattern,
                     )?))
                 }
             }
             SchurRoute::TreeChain => {
-                if analysis.cyclomatic_number == 0 {
+                if analysis.cyclomatic_number == 0
+                    && mat.fits_tree_parent(&analysis.tree_parent)
+                {
                     Ok(Self::Tree(TreeBlockLdltFactor::factorize(
                         mat,
                         &analysis.tree_postorder,
                         &analysis.tree_parent,
                     )?))
                 } else {
-                    Ok(Self::Sparse(SparseBlockLdltFactor::factorize(
+                    Ok(Self::Sparse(SparseBlockLdltFactor::factorize_or_rebuild(
                         mat,
                         &analysis.sparse_pattern,
                     )?))
                 }
             }
-            SchurRoute::SparseGeneral => Ok(Self::Sparse(SparseBlockLdltFactor::factorize(
+            SchurRoute::SparseGeneral => Ok(Self::Sparse(SparseBlockLdltFactor::factorize_or_rebuild(
                 mat,
                 &analysis.sparse_pattern,
             )?)),

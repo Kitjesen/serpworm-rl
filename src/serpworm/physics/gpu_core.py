@@ -18,7 +18,7 @@ from serpworm.physics.wheel_stiction import (
     arpc_tangential_contact,
     contact as implicit_wheel_contact,
 )
-from serpworm.physics.pipe_geometry import _tensor_any, eval_pipe_contact_torch, make_off_pipe
+from serpworm.physics.pipe_geometry import _tensor_any, capture_warmup_scope, eval_pipe_contact_torch, make_off_pipe
 
 _CONTACT_MODEL_IDS = {
     'kelvin': 0,
@@ -316,6 +316,12 @@ class GPUCore:
                 custom_topo=True
             if getattr(hardware,'stress_free_bow_m',None) is not None:
                 self.parameters['stress_free_bow_m']=float(hardware.stress_free_bow_m)
+                custom_topo=True
+            if getattr(hardware,'strip_chord_m',None) is not None:
+                self.parameters['strip_chord_m']=float(hardware.strip_chord_m)
+                custom_topo=True
+            if getattr(hardware,'wheel_track_scale',None) is not None:
+                self.parameters['wheel_track_scale']=float(hardware.wheel_track_scale)
                 custom_topo=True
         npz_path=data_dir/f'topology_{count}.npz'
         if (not custom_topo) and (elements_per_strip is None or int(elements_per_strip)==16) and npz_path.is_file():
@@ -1041,6 +1047,7 @@ class GPUCore:
             self.pipe_cfg,bool(self.strip_node_contact),
             self.last_strip_wall_force,self.last_strip_min_z,
             float(self.wheel_mass_kg),
+            float(self.gravity[0,0,2].item()),
         )
 
     def capture(self,steps=1):
@@ -1049,25 +1056,33 @@ class GPUCore:
         steps=int(steps)
         if self.tangent_interval>1 and steps%self.tangent_interval:
             raise ValueError('Captured step count must be a multiple of tangent_interval')
-        state_tensors=(self.x,self.v,self.servo,self.spin,self.angle,self.memory,self.ratchet_play,self.soil_sinkage,self.tension,self.support,self.failed)
+        state_tensors=(
+            self.x,self.v,self.servo,self.spin,self.angle,self.memory,
+            self.ratchet_play,self.soil_sinkage,self.tension,self.support,self.failed,
+            *(getattr(self,name) for name in (
+                'last_slip','last_yaw_torque','last_yaw_torque_cap','last_yaw_cap',
+                'last_wall_force','last_strip_wall_force','last_strip_min_z',
+            ) if hasattr(self,name)),
+        )
         saved=[a.clone() for a in state_tensors]
-        stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            if self._fused_ext is not None:
-                for _ in range(3):self._call_fused(steps)
-            else:
-                for k in range(3*steps):self.physics(reuse_tangent=(self.tangent_interval>1 and k%self.tangent_interval!=0))
-        torch.cuda.current_stream().wait_stream(stream)
-        self._capture_has_gpipe=bool((self.pipe_cfg[:,0]>0.5).any())
+        self._capture_has_gpipe=bool(((self.pipe_cfg[:,0]>0.5)&(self.pipe_cfg[:,10]>0.0)).any())
         self._capture_has_legacy_wall=bool((self.pipe_cfg[:,0]<=0.5).any())
         self._capturing_graph=True
         try:
-            self.graph=torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph):
-                if self._fused_ext is not None:
-                    self._call_fused(steps)
-                else:
-                    for k in range(steps):self.physics(reuse_tangent=(self.tangent_interval>1 and k%self.tangent_interval!=0))
+            with capture_warmup_scope(True):
+                stream=torch.cuda.Stream();stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    if self._fused_ext is not None:
+                        for _ in range(3):self._call_fused(steps)
+                    else:
+                        for k in range(3*steps):self.physics(reuse_tangent=(self.tangent_interval>1 and k%self.tangent_interval!=0))
+                torch.cuda.current_stream().wait_stream(stream)
+                self.graph=torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph):
+                    if self._fused_ext is not None:
+                        self._call_fused(steps)
+                    else:
+                        for k in range(steps):self.physics(reuse_tangent=(self.tangent_interval>1 and k%self.tangent_interval!=0))
         finally:
             self._capturing_graph=False
         for a,b in zip(state_tensors,saved):a.copy_(b)
@@ -1077,6 +1092,11 @@ class GPUCore:
     def advance_steps(self,steps):
         steps=int(steps)
         if self.graph is not None and steps%self.graph_steps==0:
+            if self._fused_ext is None:
+                has_pipe_now=bool(((self.pipe_cfg[:,0]>0.5)&(self.pipe_cfg[:,10]>0.0)).any())
+                has_leg_now=bool((self.pipe_cfg[:,0]<=0.5).any())
+                if has_pipe_now!=self._capture_has_gpipe or has_leg_now!=self._capture_has_legacy_wall:
+                    self.capture(self.graph_steps)
             for _ in range(steps//self.graph_steps):self.graph.replay()
             return
         if self._fused_ext is not None:

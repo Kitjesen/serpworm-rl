@@ -778,3 +778,101 @@ fn test_mjcf_importer_ant_swimmer_tendon_finger_and_flexcomp() {
     assert!((mcp.kp - 12.0).abs() < 1e-12);
     assert!((mcp.kd - 0.1).abs() < 1e-12);
 }
+
+#[test]
+fn test_serpworm_v9_needle_clutch_presets_and_terrains() {
+    use fg_ir::ContactMode;
+    use fg_sdf::{MAT_BEKKER_SOFT_SOIL, MAT_CARPET, MAT_GRAVEL, MAT_HARD_FLOOR};
+
+    let cases = [
+        ("serpworm_v9_needle", 0.030, 0.0018, 0.68, 1.00, 0.0045, MAT_HARD_FLOOR),
+        ("serpworm_v9_carpet", 0.110, 0.0018, 0.85, 1.15, 0.0080, MAT_CARPET),
+        ("serpworm_v9_soft_soil", 0.190, 0.0018, 0.65, 1.30, 0.0100, MAT_BEKKER_SOFT_SOIL),
+        ("serpworm_v9_gravel", 0.150, 0.0018, 0.72, 1.25, 0.0095, MAT_GRAVEL),
+    ];
+    for (name, roll, drag, mu, lat, patch, mat_id) in cases {
+        let g = build_archetype_by_name(name).expect("build v9 archetype");
+        let w = build_archetype_default_world(name).expect("build v9 world");
+        assert_eq!(g.bodies.len(), 10);
+        assert_eq!(g.contact_sites.len(), 20);
+        assert_eq!(g.contact_sites[0].material_profile_id, mat_id);
+        assert!((g.contact_sites[0].patch_radius - patch).abs() < 1e-12);
+        // Check asymmetric 2.76 kg hardware plate mass profile
+        let total_plate_mass: f64 = g.bodies.iter().map(|b| b.mass).sum();
+        assert!((total_plate_mass - 2.6045).abs() < 1e-4);
+        match g.contact_sites[0].mode {
+            ContactMode::RatchetWheel {
+                rolling_resistance,
+                clutch_drag_nm,
+                mu_fwd,
+                mu_lat_ratio,
+                static_mu_ratio,
+                backlash_rad,
+                ..
+            } => {
+                assert!((rolling_resistance - roll).abs() < 1e-12);
+                assert!((clutch_drag_nm - drag).abs() < 1e-12);
+                assert!((mu_fwd - mu).abs() < 1e-12);
+                assert!((mu_lat_ratio - lat).abs() < 1e-12);
+                assert!((static_mu_ratio - 1.15).abs() < 1e-12);
+                assert!((backlash_rad - 1.5_f64.to_radians()).abs() < 1e-12);
+            }
+            other => panic!("expected RatchetWheel on {name}, got {other:?}"),
+        }
+        let q = w.query(Vec3::new(0.0, 0.0, 0.001));
+        assert_eq!(q.mat_id, mat_id);
+    }
+}
+
+#[test]
+fn test_quadruped_flex_spine_and_tendon_soft_gripper_archetypes() {
+    use crate::{
+        build_quadruped_flex_spine, build_tendon_soft_gripper, GripperConfig, QuadrupedConfig,
+    };
+
+    let g_quad = build_archetype_by_name("quadruped_flex_spine").unwrap();
+    g_quad.validate().unwrap();
+    let t_quad = g_quad.analyze().unwrap();
+    assert_eq!(t_quad.route, SchurRoute::TreeChain);
+    assert_eq!(g_quad.beams.len(), 2);
+    assert_eq!(g_quad.joints.len(), 12);
+    assert_eq!(g_quad.contact_sites.len(), 10);
+    assert_eq!(g_quad.symmetry.kind, SymmetryGroupKind::Z2Bilateral);
+    assert_eq!(g_quad.symmetry.elements.len(), 2);
+    let w_quad = build_archetype_default_world("quadruped_flex_spine").unwrap();
+    assert!(w_quad.query(Vec3::new(0.0, 0.0, 0.01)).phi > 0.0);
+
+    let g_quad_8 = build_quadruped_flex_spine(&QuadrupedConfig {
+        include_abduction: false,
+        ..Default::default()
+    });
+    g_quad_8.validate().unwrap();
+    assert_eq!(g_quad_8.joints.len(), 8);
+    assert_eq!(g_quad_8.symmetry.elements.len(), 2);
+
+    let g_grip = build_archetype_by_name("tendon_soft_gripper").unwrap();
+    g_grip.validate().unwrap();
+    assert_eq!(g_grip.analyze().unwrap().route, SchurRoute::TreeChain);
+    assert_eq!(g_grip.bodies.len(), 8);
+    assert_eq!(g_grip.joints.len(), 1);
+    assert_eq!(g_grip.beams.len(), 6);
+    assert_eq!(g_grip.tendons.len(), 3);
+    assert_eq!(g_grip.contact_sites.len(), 6);
+    assert_eq!(g_grip.symmetry.elements.len(), 3);
+
+    let g_grip_dyn = build_archetype_by_name("tendon_soft_gripper_dynamic").unwrap();
+    g_grip_dyn.validate().unwrap();
+    assert_eq!(g_grip_dyn.analyze().unwrap().route, SchurRoute::TreeChain);
+    assert_eq!(g_grip_dyn.bodies.len(), 9);
+    assert_eq!(g_grip_dyn.contact_sites.len(), 7);
+    assert!(g_grip_dyn.bodies.iter().any(|b| b.name == "grasp_object"));
+    let w_grip = build_archetype_default_world("tendon_soft_gripper_dynamic").unwrap();
+    assert!(w_grip.query(Vec3::new(0.0, 0.0, 0.01)).phi > 0.0);
+
+    let g_grip_4 = build_tendon_soft_gripper(&GripperConfig {
+        n_fingers: 4,
+        ..Default::default()
+    });
+    g_grip_4.validate().unwrap();
+    assert_eq!(g_grip_4.tendons.len(), 4);
+}

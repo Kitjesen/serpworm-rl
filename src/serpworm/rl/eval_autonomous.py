@@ -102,9 +102,10 @@ def evaluate_autonomous_v6(
         task.curved_pipes = True
     tracks = EVAL_V8_DIVERSE_TRACKS if use_v8 else (EVAL_V7_CURVED_TRACKS if use_curved else EVAL_V6_TRACKS)
     n = len(tracks)
+    eff_solver = plate_solver if (device == 'cuda' or plate_solver in ('rom_torch', 'rom_rust', 'segment_lu')) else 'segment_lu'
     env = AutonomousPhaseEnv(
         n=n, hardware=hw, task=task, dr=DomainRandConfig(enabled=False),
-        device=device, plate_solver=plate_solver if device == 'cuda' else 'segment_lu',
+        device=device, plate_solver=eff_solver,
         noise=False, forced_regime=0, rom_tangent_interval=rom_tangent_interval,
     )
     model = build_autonomous_model_from_ckpt(ckpt, device=device)
@@ -203,6 +204,9 @@ def evaluate_autonomous_v6(
         env.regime_id[8] = 5
         env._apply_terrain_ids(m_carp, torch.full((n,), 1, device=device, dtype=torch.long))
         env.cmd[8] = torch.tensor([0.100, 0.0, 0.0], device=device, dtype=env.dtype)
+
+    if hasattr(env.c, 'sync_env_params'):
+        env.c.sync_env_params(torch.ones(n, device=device, dtype=torch.bool))
 
     if task.vx_max_mm_s < 175.0:
         env.cmd[:, 0].mul_(min(1.0, float(task.vx_max_mm_s) / 175.0))
@@ -436,8 +440,8 @@ def main(argv=None) -> None:
     p.add_argument('checkpoint', type=Path)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--seconds', type=float, default=28.0)
-    p.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu', 'rom_cuda'), default='fused_cuda')
-    p.add_argument('--rom-tangent-interval', type=int, default=4, help='Elastic stiffness reuse interval for plate_solver=rom_cuda')
+    p.add_argument('--plate-solver', choices=('fused_cuda', 'segment_lu', 'rom_cuda', 'rom_torch', 'rom_rust'), default='fused_cuda')
+    p.add_argument('--rom-tangent-interval', type=int, default=4, help='Elastic stiffness reuse interval for plate_solver=rom_cuda/rom_torch/rom_rust')
     p.add_argument('--save-traj', action='store_true')
     p.add_argument('--curved', action=argparse.BooleanOptionalAction, default=None)
     p.add_argument('--path-guided', action='store_true', default=False, help='Drive pipe tracks with centerline PathTracker')

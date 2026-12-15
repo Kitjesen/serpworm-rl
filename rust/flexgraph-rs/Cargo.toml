@@ -9,6 +9,7 @@ members = [
     "crates/fg-robots",
     "crates/fg-ffi",
     "crates/fg-bench",
+    "crates/fg-cli",
 ]
 
 [workspace.package]

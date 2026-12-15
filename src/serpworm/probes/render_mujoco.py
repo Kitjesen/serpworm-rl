@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import shutil
 import subprocess
 import numpy as np
 import mujoco
@@ -359,10 +360,15 @@ def render_mujoco_video(
 
     out_mp4 = Path(out_mp4)
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_exe = shutil.which('ffmpeg')
+    if ffmpeg_exe is None:
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [
-        'ffmpeg', '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
+        ffmpeg_exe, '-y', '-f', 'rawvideo', '-vcodec', 'rawvideo',
         '-s', f'{width}x{height}', '-pix_fmt', 'rgb24', '-r', str(fps),
-        '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18', '-preset', 'fast',
+        '-i', '-', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '18',
+        '-preset', 'fast', '-movflags', '+faststart',
         str(out_mp4),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -439,7 +445,7 @@ def main(argv=None) -> None:
     p.add_argument('--no-tags', action='store_true', help='Export completely raw 3D video without floating lane tags')
     args = p.parse_args(argv)
     out = render_mujoco_video(args.traj_npz, args.out, show_tags=not args.no_tags, preview_png=args.preview_png)
-    print(f'Rendered MuJoCo 3D video: {out} ({out.stat().st_size / 1024:.1f} KiB)')
+    print(f'Rendered MuJoCo {mujoco.__version__} 3D video: {out} ({out.stat().st_size / 1024:.1f} KiB)')
 
 
 if __name__ == '__main__':

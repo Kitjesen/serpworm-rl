@@ -10,10 +10,11 @@
 use crate::schur::{BeamSchurContribution, LinearSolveError, SymmetricBandedLdlt};
 use fg_ir::{BeamDofMap, BeamEdgeSpec, BeamFormulation};
 use fg_math::{
-    beam_frame_transform, beam_local_strain, beam_strain_jacobian, compute_bishop_frames,
-    der_bending_energy_grad_hess, der_stretching_energy_grad_hess, der_twisting_energy_grad_hess,
-    local_beam_matrices, material_curvature, material_frame, parallel_transport, reference_twist,
-    Mat12, Mat3, Mat6, Quat, Se3, Vec12, Vec3, Vec6,
+    beam_frame_transform, beam_local_strain, beam_strain_jacobian, beam_tangent_stiffness_exact,
+    compute_bishop_frames, der_bending_energy_grad_hess, der_stretching_energy_grad_hess,
+    der_twisting_energy_grad_hess, local_beam_matrices_with_span, material_curvature,
+    material_frame,
+    parallel_transport, reference_twist, Mat12, Mat3, Mat6, Quat, Se3, Vec12, Vec3, Vec6,
 };
 
 /// Precomputed rest-state data for a single corotational beam edge.
@@ -38,8 +39,12 @@ pub struct CorotationalBeamEval {
     pub energy: f64,
     /// Per-element `12x12` elastic wrenches `f_el = -T^T K (u - u_0)` (or `-J^T K (u - u_0)`).
     pub elem_elastic: Vec<Vec12>,
-    /// Per-element world stiffness `K_w = T^T K_loc T` (or `J^T K_loc J`).
+    /// Per-element world material stiffness `K_mat = T^T K_loc T` (or `J^T K_loc J`), strictly PSD
+    /// and always used for Rayleigh stiffness-proportional damping `beta * K_mat * v`.
     pub elem_k: Vec<Mat12>,
+    /// Per-element world tangent stiffness `K_tan = K_mat + K_geo` (equals `elem_k` when
+    /// `use_geometric_stiffness == false`; optionally PSD-projected onto the positive cone).
+    pub elem_k_tan: Vec<Mat12>,
     /// Per-element world consistent mass `M_w = T^T M_loc T`.
     pub elem_m: Vec<Mat12>,
 }
@@ -72,15 +77,22 @@ impl CorotationalBeamData {
         let mut m_local = Vec::with_capacity(n_el);
         let mut rest_local = Vec::with_capacity(n_el);
 
+        let total_span_raw: f64 = lengths.iter().sum();
+        let total_span = if total_span_raw.is_finite() && total_span_raw > 0.0 {
+            Some(total_span_raw)
+        } else {
+            None
+        };
         let pf = spec.prestress_frac.clamp(0.0, 1.0);
         for e in 0..n_el {
             let l = lengths[e];
-            let (k, m) = local_beam_matrices(
+            let (k, m) = local_beam_matrices_with_span(
                 l,
                 &spec.section,
                 &spec.material,
                 spec.thin_shell_compat,
                 timoshenko,
+                total_span,
             );
             k_local.push(k);
             m_local.push(m);
@@ -125,7 +137,7 @@ impl CorotationalBeamData {
     }
 
     /// Evaluate a single corotational element `e` at endpoint poses `(x0, x1)`, returning
-    /// `(energy_e, f_el_12, k_w_12x12, m_w_12x12)`.
+    /// `(energy_e, f_el_12, k_mat_12x12, m_w_12x12)`.
     pub fn evaluate_element(
         &self,
         e: usize,
@@ -133,6 +145,23 @@ impl CorotationalBeamData {
         x1: Se3,
         use_strain_jacobian: bool,
     ) -> (f64, Vec12, Mat12, Mat12) {
+        let (en, f_el, k_mat, _k_tan, m_w) =
+            self.evaluate_element_full(e, x0, x1, use_strain_jacobian, false, false);
+        (en, f_el, k_mat, m_w)
+    }
+
+    /// Evaluate a single corotational element `e` with optional exact geometric stiffness `K_geo`
+    /// and optional 12x12 PSD eigenvalue projection, returning
+    /// `(energy_e, f_el_12, k_mat_12x12, k_tan_12x12, m_w_12x12)`.
+    pub fn evaluate_element_full(
+        &self,
+        e: usize,
+        x0: Se3,
+        x1: Se3,
+        use_strain_jacobian: bool,
+        use_geometric_stiffness: bool,
+        project_spd: bool,
+    ) -> (f64, Vec12, Mat12, Mat12, Mat12) {
         let tf0 = self.elem_transforms[e][0];
         let tf1 = self.elem_transforms[e][1];
 
@@ -143,6 +172,36 @@ impl CorotationalBeamData {
         let p0 = x0.pos + offset0;
         let p1 = x1.pos + offset1;
         let l = self.lengths[e];
+
+        if use_strain_jacobian && use_geometric_stiffness {
+            let ev = beam_tangent_stiffness_exact(
+                p0,
+                q0,
+                offset0,
+                p1,
+                q1,
+                offset1,
+                l,
+                &self.k_local[e],
+                self.rest_local[e],
+            );
+            let t_mat = beam_frame_transform(ev.frame.rot, offset0, offset1);
+            let m_w = self.m_local[e].congruent_transform(&t_mat);
+            let k_tan = {
+                let k_full = ev.k_mat + ev.k_geo;
+                if project_spd {
+                    let (evals, _) = k_full.sym_eigen();
+                    if evals.iter().any(|&l| l < -1.0e-9) {
+                        ev.k_mat
+                    } else {
+                        k_full
+                    }
+                } else {
+                    k_full
+                }
+            };
+            return (ev.energy, ev.f_el, ev.k_mat, k_tan, m_w);
+        }
 
         let (u, frame) = beam_local_strain(p0, q0, p1, q1, l, use_strain_jacobian);
         let du = u - self.rest_local[e];
@@ -164,7 +223,7 @@ impl CorotationalBeamData {
                 self.k_local[e].congruent_transform(&t_mat),
             )
         };
-        (energy_e, f_el, k_w, m_w)
+        (energy_e, f_el, k_w, k_w, m_w)
     }
 
     /// Evaluate corotational beam elastic energy, element wrenches, and world `K`/`M` matrices.
@@ -178,19 +237,40 @@ impl CorotationalBeamData {
         poses: &[Se3],
         use_strain_jacobian: bool,
     ) -> CorotationalBeamEval {
+        self.evaluate_with_options(map, poses, use_strain_jacobian, false, false)
+    }
+
+    /// Evaluate corotational beam with full control over exact geometric stiffness `K_geo` and
+    /// optional 12x12 PSD projection.
+    pub fn evaluate_with_options(
+        &self,
+        map: &BeamDofMap,
+        poses: &[Se3],
+        use_strain_jacobian: bool,
+        use_geometric_stiffness: bool,
+        project_spd: bool,
+    ) -> CorotationalBeamEval {
         let mut energy = 0.0;
         let mut elem_elastic = Vec::with_capacity(self.n_elements);
         let mut elem_k = Vec::with_capacity(self.n_elements);
+        let mut elem_k_tan = Vec::with_capacity(self.n_elements);
         let mut elem_m = Vec::with_capacity(self.n_elements);
 
         for e in 0..self.n_elements {
             let n0 = map.chain_node_ids[e];
             let n1 = map.chain_node_ids[e + 1];
-            let (en_e, f_el, k_w, m_w) =
-                self.evaluate_element(e, poses[n0], poses[n1], use_strain_jacobian);
+            let (en_e, f_el, k_mat, k_tan, m_w) = self.evaluate_element_full(
+                e,
+                poses[n0],
+                poses[n1],
+                use_strain_jacobian,
+                use_geometric_stiffness,
+                project_spd,
+            );
             energy += en_e;
             elem_elastic.push(f_el);
-            elem_k.push(k_w);
+            elem_k.push(k_mat);
+            elem_k_tan.push(k_tan);
             elem_m.push(m_w);
         }
 
@@ -198,6 +278,7 @@ impl CorotationalBeamData {
             energy,
             elem_elastic,
             elem_k,
+            elem_k_tan,
             elem_m,
         }
     }
@@ -530,9 +611,15 @@ impl DerBeamData {
         } else {
             e_mod
         };
+        let total_len_raw: f64 = lengths.iter().sum();
+        let l_span = if total_len_raw.is_finite() && total_len_raw > 0.0 {
+            total_len_raw
+        } else {
+            0.145
+        };
         let j_eff = if spec.thin_shell_compat {
             match props.thin_width {
-                Some(w) => props.j_torsion * (1.0 + (w * w) / (12.0 * 0.145 * 0.145 * (1.0 - nu))),
+                Some(w) => props.j_torsion * (1.0 + (w * w) / (12.0 * l_span * l_span * (1.0 - nu))),
                 None => props.j_torsion,
             }
         } else {
@@ -540,9 +627,10 @@ impl DerBeamData {
         };
 
         let ea = e_mod * props.area;
-        // Material director m1 aligns with local Y (width), m2 with local Z (thickness normal).
-        // Bending around m1 deflects out-of-plane (Iy), bending around m2 deflects in-plane (Iz).
-        let ei = [e_y * props.iy, e_mod * props.iz];
+        // In Bergou et al. (2008) material_curvature():
+        //   kappa_1 =  0.5 * (m2_prev + m2_curr).dot(kb) -> curvature about m2 (local Z, stiffness E * Iz)
+        //   kappa_2 = -0.5 * (m1_prev + m1_curr).dot(kb) -> curvature about m1 (local Y, stiffness E_y * Iy)
+        let ei = [e_mod * props.iz, e_y * props.iy];
         let gj = g_mod * j_eff;
 
         let rest_pts: Vec<Vec3> = spec.centerline_rest_poses.iter().map(|s| s.pos).collect();
@@ -1209,7 +1297,7 @@ impl DerBeamData {
                 cur_t[0],
                 state.clamp_a_ref_twist,
             );
-            let vl_a = self.rest_lengths[0];
+            let vl_a = 0.5 * self.rest_lengths[0];
             let be_a = der_bending_energy_grad_hess(
                 x_m1,
                 pts[0],
@@ -1288,7 +1376,7 @@ impl DerBeamData {
                 tb_ghost,
                 state.clamp_b_ref_twist,
             );
-            let vl_b = self.rest_lengths[last];
+            let vl_b = 0.5 * self.rest_lengths[last];
             let be_b = der_bending_energy_grad_hess(
                 pts[last],
                 pts[n_el],
@@ -1757,7 +1845,7 @@ impl DerBeamData {
             let x_m1 = p0 - self.rest_lengths[0] * ta_ghost;
             let (t0, u0, m1_0, m2_0) = edge_frame(0);
             let rt_a = reference_twist(m1_a, ta_ghost, u0, t0, state.clamp_a_ref_twist);
-            let vl_a = self.rest_lengths[0];
+            let vl_a = 0.5 * self.rest_lengths[0];
             let be_a = der_bending_energy_grad_hess(
                 x_m1,
                 p0,
@@ -1825,7 +1913,7 @@ impl DerBeamData {
             let x_ep1 = p_end + self.rest_lengths[last] * tb_ghost;
             let (t_last, u_last, m1_last, m2_last) = edge_frame(last);
             let rt_b = reference_twist(u_last, t_last, m1_b, tb_ghost, state.clamp_b_ref_twist);
-            let vl_b = self.rest_lengths[last];
+            let vl_b = 0.5 * self.rest_lengths[last];
             let be_b = der_bending_energy_grad_hess(
                 p_last,
                 p_end,
@@ -2160,7 +2248,7 @@ impl DerBeamData {
             let x_m1 = p0 - self.rest_lengths[0] * ta_ghost;
             let (t0, u0, m1_0, m2_0) = edge_frame(0);
             let rt_a = reference_twist(m1_a, ta_ghost, u0, t0, state.clamp_a_ref_twist);
-            let vl_a = self.rest_lengths[0];
+            let vl_a = 0.5 * self.rest_lengths[0];
             let be_a = der_bending_energy_grad_hess(
                 x_m1,
                 p0,
@@ -2234,7 +2322,7 @@ impl DerBeamData {
             let x_ep1 = p_end + self.rest_lengths[last] * tb_ghost;
             let (t_last, u_last, m1_last, m2_last) = edge_frame(last);
             let rt_b = reference_twist(u_last, t_last, m1_b, tb_ghost, state.clamp_b_ref_twist);
-            let vl_b = self.rest_lengths[last];
+            let vl_b = 0.5 * self.rest_lengths[last];
             let be_b = der_bending_energy_grad_hess(
                 p_last,
                 p_end,

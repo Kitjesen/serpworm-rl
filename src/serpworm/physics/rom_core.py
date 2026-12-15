@@ -149,6 +149,12 @@ class RomCore:
             if getattr(hardware, 'stress_free_bow_m', None) is not None:
                 self.parameters['stress_free_bow_m'] = float(hardware.stress_free_bow_m)
                 custom_topo = True
+            if getattr(hardware, 'strip_chord_m', None) is not None:
+                self.parameters['strip_chord_m'] = float(hardware.strip_chord_m)
+                custom_topo = True
+            if getattr(hardware, 'wheel_track_scale', None) is not None:
+                self.parameters['wheel_track_scale'] = float(hardware.wheel_track_scale)
+                custom_topo = True
         npz_path = data_dir / 'topology_5.npz'
         if (not custom_topo) and npz_path.is_file():
             raw = dict(np.load(npz_path))
@@ -231,7 +237,12 @@ class RomCore:
             self.anchors = self.anchors.contiguous()
             self.guides = self.guides.contiguous()
         self.connector_arm = torch.tensor([-0.058, 0.0, -0.0010452742534], device=dev, dtype=torch.float32).contiguous()
-        self.plate_inertia_diag = (torch.tensor([0.0016, 0.0009, 0.0009], device=dev, dtype=torch.float32) * 0.28).contiguous()
+        w_scale = float(getattr(hardware, 'wheel_track_scale', None) or 1.0)
+        dI_w = 2.0 * float(self.wheel_mass_kg) * (0.0617601286221 ** 2) * (w_scale * w_scale - 1.0)
+        ixx0 = max(1e-6, 0.0016 * 0.28 + dI_w)
+        iyy0 = 0.0009 * 0.28
+        izz0 = max(1e-6, 0.0009 * 0.28 + dI_w)
+        self.plate_inertia_diag = torch.tensor([ixx0, iyy0, izz0], device=dev, dtype=torch.float32).contiguous()
         self.plate_inertia = torch.diag(self.plate_inertia_diag)
 
         # Dynamic state buffers (10 plates only — 61x fewer bodies than 610-node FEM!)
