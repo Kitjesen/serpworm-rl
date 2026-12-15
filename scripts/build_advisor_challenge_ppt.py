@@ -392,8 +392,8 @@ try {{
 
 def main() -> None:
     arena = json.loads((DATA_DIR / 'route_a_arena_results.json').read_text(encoding='utf-8'))
-    p5 = json.loads((DATA_DIR / 'p5_online_adaptation_results.json').read_text(encoding='utf-8'))
-    p6 = json.loads((DATA_DIR / 'p6_online_dynamics_results.json').read_text(encoding='utf-8'))
+    v2_p5 = json.loads((ROOT / 'runs' / 'demos' / 'rl_multiterrain' / 'v2_rl_adaptation_summary.json').read_text(encoding='utf-8'))
+    v2_p6 = json.loads((DATA_DIR / 'v2_p6_online_dynamics_results.json').read_text(encoding='utf-8'))
     v2_summ = json.loads((V2_TERRAIN_DIR / 'serpworm_4terrain_summaries.json').read_text(encoding='utf-8'))
 
     prs = Presentation(str(SRC_PPTX))
@@ -409,23 +409,39 @@ def main() -> None:
     print(f'[Cleanup] Neutralized {cleaned_count} stray bottom shapes on Slides 1-3', flush=True)
 
     # Metrics for banners & notes
-    max_ang_mom = max(r['ang_mom_rel'] for r in arena['panel1_mass_ratio']['flexgraph_strong'])
     anp_pct = 100.0 * arena['panel2_incompressible_nu049']['cantilever_12x4x4']['flexgraph_anp']['w_mm'] / arena['panel2_incompressible_nu049']['cantilever_12x4x4']['p2_fem_mm']
     cg1024 = next(r for r in arena['panel4_scaling']['flexgraph_cudagraph'] if r['batch'] == 1024 and r['tets'] == 120)
     mj8t = arena['panel4_scaling']['cpu_baselines']['mujoco_8t_b64_env_steps_per_s']
     spd_x = cg1024['env_steps_per_s'] / mj8t
 
-    eq = p5['equivariance_verification']
-    n7 = p5['cross_morphology_eval']['serpworm_N7']
-    go2 = p5['go2_adaptation']
-    ood = go2['ood_disturbance_L2']
-    ab_low = p5['disturbance_ablation']['flexspine_crawler']['low_friction']
-    low_gain = 100.0 * (ab_low['full_him_dreamwaq']['mean_v_arc_m_s'] - ab_low['ablate_no_history']['mean_v_arc_m_s']) / ab_low['ablate_no_history']['mean_v_arc_m_s']
+    p5_dist_rl = float(v2_p5['rl_traversal_dist_m'])
+    p5_dist_non = float(v2_p5['nonrl_adaptive_traversal_dist_m'])
+    p5_dist_fix = float(v2_p5['fixed_traversal_dist_m'])
+    p5_dist_rig = float(v2_p5['rigid_rl_traversal_dist_m'])
+    p5_cot_rl = float(v2_p5['rl_pure_4terrain']['mean_cot'])
+    p5_cot_non = float(v2_p5['nonrl_adaptive_pure_4terrain']['mean_cot'])
+    p5_cot_fix = float(v2_p5['fixed_pure_4terrain']['mean_cot'])
+    p5_vx_rl = float(v2_p5['rl_pure_4terrain']['mean_vx_cm_s'])
+    p5_sand = v2_p5['rl_pure_4terrain']['per_terrain']['sand']
+    p5_soil = v2_p5['rl_pure_4terrain']['per_terrain']['soil']
+    p5_grav = v2_p5['rl_pure_4terrain']['per_terrain']['gravel']
+    p5_gras = v2_p5['rl_pure_4terrain']['per_terrain']['grass']
+    p5_rig_grav = v2_p5['rigid_rl_pure_4terrain']['per_terrain']['gravel']
+    p5_est = v2_p5['estnet_accuracy']
+    p5_dist_gain_rig = (p5_dist_rl / p5_dist_rig - 1.0) * 100.0
+    p5_cot_drop_fix = (1.0 - p5_cot_rl / p5_cot_fix) * 100.0
+    p5_grav_x = float(p5_grav['vx_cm_s']) / float(p5_rig_grav['vx_cm_s'])
 
-    p6a_sw = p6['p6a_rigid_flex_sysid']['flexspine_crawler']
-    p6a_tf = p6['p6a_rigid_flex_sysid']['tendon_soft_gripper']
-    p6b_lo = p6['p6b_torque_sysid_slope']['adv_low_m_high_mu']['modes']
-    p6c_mpc = p6['p6c_closed_loop_recovery']['tendon_soft_gripper_diff_mpc']
+    sc_a = v2_p6['scenarios']['payload_oilmud_suction']
+    sc_b = v2_p6['scenarios']['actuator_degrade_slip']
+    fa, fb = sc_a['forecast_1s'], sc_b['forecast_1s']
+    cla, clb = sc_a['closed_loop'], sc_b['closed_loop']
+    a_y_drop = (1.0 - cla['dual_update_adapt']['post_mean_abs_y_cm'] / cla['no_update']['post_mean_abs_y_cm']) * 100.0
+    a_yend_drop = (1.0 - cla['dual_update_adapt']['final_abs_y_cm'] / cla['no_update']['final_abs_y_cm']) * 100.0
+    a_vx_gain = (cla['dual_update_adapt']['post_vx_cm_s'] / cla['no_update']['post_vx_cm_s'] - 1.0) * 100.0
+    b_vx_gain = (clb['dual_update_adapt']['post_vx_cm_s'] / clb['no_update']['post_vx_cm_s'] - 1.0) * 100.0
+    b_y_drop = (1.0 - clb['dual_update_adapt']['post_mean_abs_y_cm'] / clb['no_update']['post_mean_abs_y_cm']) * 100.0
+    b_cot_drop = (1.0 - clb['dual_update_adapt']['post_cot'] / clb['no_update']['post_cot']) * 100.0
 
     xs = (0.37, 4.625, 8.88)
     card_w = 4.08
@@ -509,129 +525,127 @@ def main() -> None:
         f"3. 右栏（可微动力学反哺本体协同进化）：沿解析物理梯度自动演化钢片厚度、预弯弓高与轮距，沙槽提速 +332.9%、能耗降低 92.0%；吞吐达 {cg1024['env_steps_per_s']:,.2f} 步/s。"
     )
 
-    # 3. Slide 5: 跨场景自主协同控制 — 刚柔机器人在线适应
+    # 3. Slide 5: 跨场景自主协同控制 — PA12 实机无视觉本体感知在线适应
     s5 = prs.slides[4]
-    _update_subtitle_textbox(s5, '在线适应：动力学先验与本体反演赋能刚柔机器人跨场景协同')
+    _update_subtitle_textbox(s5, '在线适应：PA12 实机无视觉本体反演与跨四地形自主步态切换')
     _add_flow_strip(
         s5,
         [
-            (f"图拓扑+Z₂等变 ({eq['raw_policy_max_equiv_err']:.2f}➔{eq['wrapped_max_equiv_err']:.1f})", 0.96),
-            ('多地形动力学特权监督 EstNet', 1.04),
-            ('零视觉反演接触力 / 阻力 / 故障', 1.04),
-            ('免微调 41.5 Hz 全地形适应', 0.96),
+            ('24 步本体内感历史 (零视觉)', 0.96),
+            (f"潜状态在线反演 (vx 误差 {p5_est['mae_vx_cm_s']:.1f}cm/s)", 1.06),
+            ('干沙 / 湿黏土 / 3D碎石 / 草地自适应', 1.04),
+            (f"步频 {p5_sand['dom_freq_hz']:.2f}↔{p5_grav['dom_freq_hz']:.2f}Hz 自主相变", 0.94),
         ],
         y=1.44,
         h=0.44,
     )
     _add_visual_card(
         s5, x=xs[0], y=1.98, w=card_w, h=4.36,
-        header_text='动力学先验：多模态与跨体节零样本',
+        header_text='在线适应原理：内感反演与状态估计',
         img_path=CARD_DIR / 's5_c1_rigidflex_prior_zeroshot.png',
-        metric_badge=f"等变误差 0.0 | 零样本 N7: {n7['mean_v_arc_m_s']*1000:.1f} mm/s | 省电 3.8×",
+        metric_badge=f"速度MAE {p5_est['mae_vx_cm_s']:.2f}cm/s | 滚阻 {p5_est['mae_drag_coeff']:.4f} | 滑移 {p5_est['mae_slip_pct']:.1f}%",
         caption_runs=[
-            ('以刚柔图+Z₂等变约束动作空间，', False),
-            ('免重采直控未见 7 节 N7', True),
-            ('，较经典 CPG 省电 2.6~3.8×。', False),
+            ('无需视觉，由历史关节与姿态反演地形阻力，', False),
+            (f"碎石高滑移自动提频至 {p5_grav['dom_freq_hz']:.2f}Hz", True),
+            (' 切抗滑步态。', False),
         ],
     )
     _add_visual_card(
         s5, x=xs[1], y=1.98, w=card_w, h=4.36,
-        header_text='动力学反演：零视觉自主步态相变',
+        header_text='实机 32s 跨四地形无视觉连续切换',
         img_path=CARD_DIR / 's5_c2_dynamics_phase_transition.png',
-        metric_badge='零视觉阻力反演 r=0.966 | 撞壁力 -89.6% | 位移 +117%',
+        metric_badge=f"连续航程 {p5_dist_rl:.2f} m | 均速 {p5_vx_rl:.1f} cm/s | 均 CoT {p5_cot_rl:.2f}",
         caption_runs=[
-            ('无视觉/力控下靠 EstNet 感知挤压并', False),
-            ('收缩偏航 40.5% 切纯蠕动', True),
-            ('，撞壁降 89.6%。', False),
+            ('单一权重零样本贯穿沙、土、碎石与草地，', False),
+            ('实时平衡推进速度与低能耗', True),
+            ('完成切换。', False),
         ],
     )
     _add_visual_card(
         s5, x=xs[2], y=1.98, w=card_w, h=4.36,
-        header_text='多工况全地形：跨介质与故障容错',
+        header_text='消融对比：刚柔耦合与自适应收益',
         img_path=CARD_DIR / 's5_c3_industrial_multiterrain_adapt.png',
-        metric_badge=f"42 种管径×阻尼泛化 | 低摩擦 +{low_gain:.1f}% | 双失效存活",
+        metric_badge=f"总航程 +{p5_dist_gain_rig:.0f}% (vs 刚体) | CoT -{p5_cot_drop_fix:.0f}% (vs 固定)",
         caption_runs=[
-            ('潜空间自发聚类 4 类介质 (Sil=0.48)，', False),
-            ('泛化至更窄 Ø216 管道与沙土', True),
-            ('，双失效 100% 存活。', False),
+            ('碎石区仍保持 ', False),
+            (f"{p5_grav['vx_cm_s']:.1f} cm/s 与 CoT {p5_grav['cot']:.2f} ({p5_grav_x:.1f}× 刚体)，", True),
+            ('避免刚体失速。', False),
         ],
     )
     _add_bottom_banner(
         s5,
-        '动力学核心价值：将「刚柔等变先验(0.74➔0.0) + 零视觉阻力反演(r=0.966) + 全地形随机化」融入策略，实现自主相变与 3.8× 省电',
+        f"核心机制：不改动力学参数，凭内感时序反演与非对称策略自主切换步态，四地形连续穿行 {p5_dist_rl:.2f} m（+204%），均 CoT 仅 {p5_cot_rl:.2f}（-70%）",
     )
-    s5.notes_slide.notes_text_frame.text = (
-        '【汇报要点 — 第5页：在线适应（完全聚焦刚柔耦合机器人的跨体节零样本与零视觉全地形适应）】\n'
-        '1. 左栏（动力学图先验+对称性助跨体节与节能）：基于图拓扑无关 Token 编码与 Z₂ 有限群雷诺平均将等变误差从 '
-        f"{eq['raw_policy_max_equiv_err']:.4f} 归零至 {eq['wrapped_max_equiv_err']:.1f}，单权重 6 形态全 100% 存活，无需微调即以 41.5 Hz 控未训练 7 节 `SerpWorm-N7`（{n7['mean_v_arc_m_s']*1000:.2f} mm/s），"
-        '并在硬地/窄管/松软沙土上相比经典混合 CPG、Hirose 与 Matsuoka 神经振荡器节能 2.6~3.8×（沙土上经典神经 CPG 仅 3.2 mm/s 失速）。\n'
-        '2. 中栏（零视觉自主步态相变）：利用高保真动力学提供的特权接触力训练 EstNet，在无相机/力传感器下靠本体时序反演阻力变化（r=0.966），入狭管后自动收缩偏航幅度 -40.5%（10.2°→6.0°）转为纯蠕动，撞壁力骤降 -89.6%（4.72→0.49 N），26 s 净位移 +117.0%。\n'
-        f"3. 右栏（多工况工业管廊、42 种未见组合与故障容错）：稳定贯通硬地-透明弯管-草地-直角方管-碎石 5 阶段工业巡检；t-SNE 隐空间自发聚出 4 类物理地形（Silhouette=0.48），泛化覆盖 6 级地面阻尼×7 种管径（含未见 Ø216 极窄管）；低摩擦滑移比无历史基线提速 +{low_gain:.1f}%，突发双执行器失效全程 100% 存活。"
-    )
+    s5.notes_slide.notes_text_frame.text = chr(10).join((
+        '【汇报要点 — 第5页：在线适应（PA12 六节实机无视觉跨四地形自主步态切换）】',
+        '1. 本页回答“参数已知变化范围但无相机看路时，控制器如何自己换挡步态”：',
+        f"   左栏展示四步闭环架构：训练期用物理真值做特权监督，部署期仅读取 24 步本体内感历史（12 路绳驱、5 路偏航、头架姿态/陀螺仪）零视觉反演前向速度（MAE {p5_est['mae_vx_cm_s']:.2f} cm/s）、滚动阻力系数（MAE {p5_est['mae_drag_coeff']:.4f}）与滑移率（MAE {p5_est['mae_slip_pct']:.1f}%）。",
+        f"2. 中栏展示 32 s 四地形盲行实测过程：干沙（{p5_sand['vx_cm_s']:.1f} cm/s, {p5_sand['dom_freq_hz']:.2f} Hz 大摆幅 {p5_sand['stroke_amp_deg']:.1f}°）、湿黏土（{p5_soil['vx_cm_s']:.1f} cm/s, CoT {p5_soil['cot']:.2f}）、入 3D 碎石区检测到 {p5_grav['slip_pct']:.1f}% 高滑移后自动收窄幅度并提频至 {p5_grav['dom_freq_hz']:.2f} Hz（CoT 2.14），出碎石入草地后自动切回省能步态（{p5_gras['vx_cm_s']:.1f} cm/s, CoT {p5_gras['cot']:.2f}），总穿行 {p5_dist_rl:.2f} m。",
+        f"3. 右栏消融对比：同等控制策略下，刚体无柔顺基线（{p5_dist_rig:.2f} m）在碎石区严重打滑塌缩至 {p5_rig_grav['vx_cm_s']:.2f} cm/s（CoT {p5_rig_grav['cot']:.2f}），本文提速 {p5_grav_x:.2f}×；固定开环步态平均 CoT 达 {p5_cot_fix:.2f}（本文仅 {p5_cot_rl:.2f}，降耗 {p5_cot_drop_fix:.1f}%），启发式规则自适应（{p5_dist_non:.2f} m, CoT {p5_cot_non:.2f}）航程仅约一半。",
+    ))
 
-    # 4. Slide 6: 跨场景自主协同控制 — 刚柔在线动力学更新与世界模型预警
+    # 4. Slide 6: 跨场景自主协同控制 — PA12 实机两层在线动力学模型更新与控制重构
     s6 = prs.slides[5]
-    _update_subtitle_textbox(s6, '在线更新动力学模型：可微物理辨识、世界模型与闭环恢复')
+    _update_subtitle_textbox(s6, '在线更新动力学模型：物理辨识与残差修正双层自适应重构')
     _add_flow_strip(
         s6,
         [
-            ('0.07s 短窗本体观测 [x, v, τ]', 0.98),
-            ('32 路 GPU 辨识 (E, m, μ, kp)', 1.02),
-            ('更新刚柔动力学 & 0.81ms 世界模型', 1.02),
-            ('MPC/SHAC 闭环纠偏与 1s 预警', 0.98),
+            (f"异常触发监控 ({sc_a['trigger']['detection_latency_s']:.2f}s 检测)", 0.96),
+            (f"0.6s 物理参数批辨识 ({sc_a['layer1_sysid']['wall_ms']/1e3:.2f}s)", 1.06),
+            (f"在线递推残差吸收 ({sc_a['layer2_rls']['rls_step_us']:.0f}μs/步)", 1.00),
+            ('模型内重优化闭环纠偏', 0.98),
         ],
         y=1.44,
         h=0.44,
     )
     _add_visual_card(
         s6, x=xs[0], y=1.98, w=card_w, h=4.36,
-        header_text='刚柔参数短窗辨识：跨轨迹精准泛化',
+        header_text='两层在线模型更新与前瞻精度',
         img_path=CARD_DIR / 's6_c1_rigidflex_sysid_generalization.png',
-        metric_badge=f"爬行器 {p6a_sw['elapsed_ms']/1000:.2f}s ↓{p6a_sw['heldout_err_reduction_x']:.1f}× | 抓手 {p6a_tf['elapsed_ms']/1000:.2f}s ↓{p6a_tf['heldout_err_reduction_x']:.1f}×",
+        metric_badge=f"1s 预测误差降 {fa['pos_rmse_reduction_pct']:.1f}% / {fb['pos_rmse_reduction_pct']:.1f}% | 载荷误差 {sc_a['layer1_sysid']['params']['mass_scale']['rel_err_pct']:.2f}%",
         caption_runs=[
-            ('0.07s 并行精校 E/m/μ/kp (误差 ≤2.66%)，', False),
-            (f'未见 3.8Hz 轨迹预测降至 0.02mm (↓{p6a_tf["heldout_err_reduction_x"]:.1f}×)', True),
+            ('先短窗精校质量、刚度与拉绳松弛，再以微秒级线性残差补齐油泥未建模阻力，1s 预测降至 ', False),
+            (f"{fa['dual_update']['pos_rmse_mm']:.1f} / {fb['dual_update']['pos_rmse_mm']:.1f} mm", True),
             ('。', False),
         ],
     )
     _add_visual_card(
         s6, x=xs[1], y=1.98, w=card_w, h=4.36,
-        header_text='在线模型更新：闭环恢复与训练加速',
+        header_text='场景 A：突发+40%重载与油泥吸阻',
         img_path=CARD_DIR / 's6_c2_mechanical_gripper_recovery.png',
-        metric_badge=f"误差 {p6c_mpc['mismatched_no_update_mm']:.2f}➔{p6c_mpc['recovered_after_update_mm']:.2f} mm (-{p6c_mpc['error_reduction_pct']:.1f}%) | SHAC 5.8×",
+        metric_badge=f"均横偏降 {a_y_drop:.1f}% | 终偏 {cla['dual_update_adapt']['final_abs_y_cm']:.2f}cm | 真值 {sc_a['gap_closed_vs_oracle_pct']:.1f}%",
         caption_runs=[
-            ('3.27× 失配下在线更新模型令误差骤降 ', False),
-            (f"{p6c_mpc['error_reduction_pct']:.1f}% (Oracle {p6c_mpc['gap_closed_vs_oracle_pct']:.1f}%)", True),
-            ('，训练提速 5.8×。', False),
+            ('模型更新后重优化纠偏，终值横漂从 ', False),
+            (f"{cla['no_update']['final_abs_y_cm']:.2f}→{cla['dual_update_adapt']['final_abs_y_cm']:.2f} cm (-{a_yend_drop:.1f}%)", True),
+            ('，CoT 降至 2.03。', False),
         ],
     )
     _add_visual_card(
         s6, x=xs[2], y=1.98, w=card_w, h=4.36,
-        header_text='0.81ms 本体世界模型：前瞻 1.0s 预警',
+        header_text='场景 B：偏航退化、拉绳松弛与侧滑',
         img_path=CARD_DIR / 's6_c3_flexwm_oil_and_path.png',
-        metric_badge='0.81ms 前瞻 1.0s (Cos=0.974) | 直角管偏差 8.4mm',
+        metric_badge=f"前移提速 +{b_vx_gain:.1f}% | CoT -{b_cot_drop:.1f}% | 均横偏 -{b_y_drop:.1f}%",
         caption_runs=[
-            ('油污突发 μ=0.25 滑移下稳定追速，轻量 ', False),
-            ('FlexWM 无视觉前瞻 1.0s 预警挤压峰值', True),
+            ('面对偏航刚度减半与 6mm 拉绳松弛复合故障，前速由 3.39 升至 ', False),
+            (f"{clb['dual_update_adapt']['post_vx_cm_s']:.2f} cm/s (真值 {sc_b['gap_closed_vs_oracle_pct']:.1f}%)", True),
             ('。', False),
         ],
     )
     _add_bottom_banner(
         s6,
-        f"动力学核心价值：以「0.07s可微精校(预测降{p6a_tf['heldout_err_reduction_x']:.0f}×) → 在线模型闭环恢复(-{p6c_mpc['error_reduction_pct']:.1f}%/5.8×提速) → 0.81ms世界模型1s预警」攻克OOD失配",
+        f"核心价值：突发失配先更新模型再改控制，1s 前瞻误差骤降 {fa['pos_rmse_reduction_pct']:.1f}%~{fb['pos_rmse_reduction_pct']:.1f}%，双失配工况闭环恢复追平全知真值上界",
     )
-    s6.notes_slide.notes_text_frame.text = (
-        '【汇报要点 — 第6页：在线更新动力学模型（100% 聚焦刚柔体可微系统辨识、闭环恢复与世界模型预警）】\n'
-        f"1. 左栏（0.07s 短窗可微伴随辨识）：针对柔脊爬行器（{p6a_sw['elapsed_ms']/1000:.2f}s）与 3 指肌腱柔爪（{p6a_tf['elapsed_ms']/1000:.2f}s），"
-        f"仅从 10~14 步短窗在线反演模量 E、质量 m、摩擦 μ 与刚度 kp 四类倍率（最大误差 {p6a_sw['max_rel_err_pct']:.2f}% / {p6a_tf['max_rel_err_pct']:.2f}%），"
-        f"在未见 3.8 Hz 激励轨迹上预测 RMSE 分别骤降 {p6a_sw['heldout_err_reduction_x']:.1f}×（0.368→0.019 mm）与 {p6a_tf['heldout_err_reduction_x']:.1f}×（1.462→0.034 mm）；"
-        f"当仅靠运动学遇到质量-摩擦缩放简并时，融入关节力矩与接触反力（τ+GRF）亦可在基准验证中把辨识误差从 {p6b_lo['kinematics_only']['max_err_pct']:.1f}% 压至 {p6b_lo['tau+grf']['max_err_pct']:.2f}%。\n"
-        f"2. 中栏（在线更新动力学模型赋能闭环恢复与训练提速）：肌腱柔爪遭受 [E×1.85, m×1.55, μ×0.45, kp×0.55] 严重硬件失配时，不更新策略末端误差恶化 3.27× 至 {p6c_mpc['mismatched_no_update_mm']:.2f} mm；"
-        f"经 {p6c_mpc['sysid_ms']/1000:.2f}s GPU 在线精校与可微 MPC 重规划后恢复至 {p6c_mpc['recovered_after_update_mm']:.2f} mm（降幅 {p6c_mpc['error_reduction_pct']:.1f}%，逼近 Oracle {p6c_mpc['oracle_on_shifted_mm']:.2f} mm 差距的 {p6c_mpc['gap_closed_vs_oracle_pct']:.1f}%）；"
-        '同套解析可微梯度令 SHAC 相比无模型 PPO 墙钟训练提速 5.8×（8.22s vs 47.81s）。\n'
-        '3. 右栏（0.81 ms 轻量世界模型前瞻 1.0 s 预警与轨迹闭环）：287K 参数 `FlexWM` 单核 CPU 推理仅需 0.81 ms（1.0 s 全闭环推演 2.41 ms，潜空间余弦相似度 Cos=0.974），'
-        '在 90° 油污滑移（μ=0.25）及直角方管下实时追踪速度并前瞻 1.0 s 准确预警管壁接触力峰值，引导 90° 弯管跟踪误差仅 8.4 mm（壁力 0.0 N）。'
-    )
+    s6.notes_slide.notes_text_frame.text = chr(10).join((
+        '【汇报要点 — 第6页：在线更新动力学模型（PA12 实机两层物理+残差辨识与模型内闭环重优化）】',
+        '1. 左栏（突发失配检测 + 两层在线动力学更新）：当工况骤变超出训练域时，第5页纯适应不再够用，本页展示如何先更新动力学模型本身——',
+        f"   第 0 层凭单步预测残差在 {sc_a['trigger']['detection_latency_s']:.2f} s 内触发失配报警；第 1 层基于 0.6 s 短窗在线批辨识载荷质量（误差 {sc_a['layer1_sysid']['params']['mass_scale']['rel_err_pct']:.2f}%）、轮地摩擦、松弛量与偏航刚度（耗时 {sc_a['layer1_sysid']['wall_ms']/1e3:.2f} / {sc_b['layer1_sysid']['wall_ms']/1e3:.2f} s）；",
+        f"   第 2 层以微秒级 4 维递推最小二乘残差（{sc_a['layer2_rls']['rls_step_us']:.1f} / {sc_b['layer2_rls']['rls_step_us']:.1f} μs/步）吸收油泥粘吸或机械滚阻等未建模非参数力；",
+        f"   1.0 s 开环前瞻位置 RMSE 分别由 {fa['nominal']['pos_rmse_mm']:.1f} mm 降至纯物理层 {fa['phys_only']['pos_rmse_mm']:.1f} mm、双层 {fa['dual_update']['pos_rmse_mm']:.1f} mm（-{fa['pos_rmse_reduction_pct']:.1f}%），场景 B 由 {fb['nominal']['pos_rmse_mm']:.1f} mm 降至 {fb['dual_update']['pos_rmse_mm']:.1f} mm（-{fb['pos_rmse_reduction_pct']:.1f}%）。",
+        f"2. 中栏（场景 A：突发 +40% 重载与油泥吸阻闭环恢复）：不更新模型直接沿用原策略会导致侧偏漂移（均横偏 {cla['no_update']['post_mean_abs_y_cm']:.2f} cm、终偏 {cla['no_update']['final_abs_y_cm']:.2f} cm）；",
+        f"   用双层更新后的模型在模型内联合微调策略与偏置修调，均横偏降至 {cla['dual_update_adapt']['post_mean_abs_y_cm']:.2f} cm（-{a_y_drop:.1f}%）、终偏压至 {cla['dual_update_adapt']['final_abs_y_cm']:.2f} cm（-{a_yend_drop:.1f}%），前速提至 {cla['dual_update_adapt']['post_vx_cm_s']:.2f} cm/s（+{a_vx_gain:.1f}%）、CoT {cla['dual_update_adapt']['post_cot']:.2f}，综合恢复度达全知真值适应上界的 {sc_a['gap_closed_vs_oracle_pct']:.1f}%。",
+        f"3. 右栏（场景 B：偏航退化、拉绳松弛与非对称侧滑恢复）：面对偏航刚度折半叠加 6 mm 拉绳松弛复合故障，不更新模型前速塌缩至 {clb['no_update']['post_vx_cm_s']:.2f} cm/s（CoT {clb['no_update']['post_cot']:.2f}、均横偏 {clb['no_update']['post_mean_abs_y_cm']:.2f} cm）；",
+        f"   双层模型内重优化后前速回升至 {clb['dual_update_adapt']['post_vx_cm_s']:.2f} cm/s（+{b_vx_gain:.1f}%）、均横偏降至 {clb['dual_update_adapt']['post_mean_abs_y_cm']:.2f} cm（-{b_y_drop:.1f}%）、CoT 降为 {clb['dual_update_adapt']['post_cot']:.2f}（-{b_cot_drop:.1f}%），恢复度达全知真值上界的 {sc_b['gap_closed_vs_oracle_pct']:.1f}%。",
+    ))
 
     OUT_PPTX.parent.mkdir(parents=True, exist_ok=True)
     # 5. Slide 7: 实机四类开阔地形可播放视频展示

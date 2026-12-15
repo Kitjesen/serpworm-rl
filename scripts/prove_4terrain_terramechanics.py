@@ -795,7 +795,7 @@ def plot_four_terrain_physics_proof(
     ax.spines['right'].set_visible(False)
 
     fig.suptitle(
-        f'刚柔耦合机器人{len(keys)}类地形真实物理动力学验证与定量标定 ({data.get("gpu", "RTX GPU")})',
+        f'刚柔耦合机器人{len(keys)}类地形真实物理动力学验证与定量标定',
         fontsize=12.4, fontweight='bold',
     )
 
