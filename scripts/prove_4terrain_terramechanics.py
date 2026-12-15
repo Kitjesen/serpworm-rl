@@ -556,16 +556,20 @@ def _load_or_run_4terrain_summaries(traj_dir: Path, *, force_rerun: bool = False
     files = {
         'sand': traj_dir / 'serpworm_dry_sand_traj.npz',
         'soil': traj_dir / 'serpworm_cohesive_soil_traj.npz',
+        'mud': traj_dir / 'serpworm_mud_traj.npz',
         'gravel': traj_dir / 'serpworm_gravel_dem_traj.npz',
         'grass': traj_dir / 'serpworm_grass_turf_traj.npz',
     }
-    if force_rerun or not all(p.is_file() for p in files.values()):
+    core4 = ('sand', 'soil', 'gravel', 'grass')
+    if force_rerun or not all(files[k].is_file() for k in core4):
         summ_all = run_serpworm_4terrain_demos(traj_dir, duration_s=5.0, fps=30.0)
         (traj_dir / 'serpworm_4terrain_summaries.json').write_text(
             json.dumps(summ_all, indent=2), encoding='utf-8',
         )
     out: dict[str, Any] = {}
     for k, p in files.items():
+        if not p.is_file():
+            continue
         d = np.load(p)
         summ = json.loads(str(np.asarray(d['summary_json']).item()))
         fz_tr = np.asarray(d['total_fz_trace'], dtype=np.float64)
@@ -739,11 +743,18 @@ def plot_four_terrain_physics_proof(
     # Panel (e): SerpWorm Cross-Terrain Vertical Bearing Traces Fz(t) (ground_contact=False)
     ax = axes[1, 1]
     terr_st = data['proof5_serpworm_4terrain']
-    colors = {'sand': '#D97706', 'soil': '#7C2D12', 'gravel': '#2563EB', 'grass': '#059669'}
-    names = {'sand': '沙地 (MPM)', 'soil': '黏土 (MPM)', 'gravel': '石子 (DEM)', 'grass': '草地 (Cosserat)'}
-    w_n = float(terr_st['sand']['robot_weight_n'])
+    colors = {
+        'sand': '#D97706', 'soil': '#7C2D12', 'mud': '#4A3222',
+        'gravel': '#2563EB', 'grass': '#059669',
+    }
+    names = {
+        'sand': '沙地 (MPM)', 'soil': '黏土 (MPM)', 'mud': '泥巴地 (MPM)',
+        'gravel': '石子 (DEM)', 'grass': '草地 (Cosserat)',
+    }
+    keys = [k for k in ('sand', 'soil', 'mud', 'gravel', 'grass') if k in terr_st]
+    w_n = float(terr_st[keys[0]]['robot_weight_n'])
     ax.axhline(w_n, color='#0F172A', ls='--', lw=1.6, label=f'机器体总重 $mg={w_n:.2f}$ N')
-    for k in ('sand', 'soil', 'gravel', 'grass'):
+    for k in keys:
         s = terr_st[k]
         t_v = np.asarray(s['t_trace'], dtype=np.float64)
         fz_v = np.asarray(s['fz_trace'], dtype=np.float64)
@@ -753,37 +764,38 @@ def plot_four_terrain_physics_proof(
     ax.set_ylim(0.0, w_n * 1.65)
     ax.set_xlabel('全地形蠕动时间 $t$ (s)')
     ax.set_ylabel('地面总反力 $F_z$ (N, ground_contact=False)')
-    ax.set_title('(e) 刚柔机器人四种地面全支撑力平衡曲线 ($F_z\\approx mg$)')
+    ax.set_title(f'(e) 刚柔机器人 {len(keys)} 类地面全支撑力平衡曲线 ($F_z\\approx mg$)')
     ax.grid(True, alpha=0.8)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
-    ax.legend(loc='upper right', fontsize=7.5, frameon=True)
+    ax.legend(loc='upper right', fontsize=7.0, frameon=True)
 
     # Panel (f): Cross-Terrain Locomotion Metrics Comparison
     ax = axes[1, 2]
-    keys = ['sand', 'soil', 'gravel', 'grass']
     x_idx = np.arange(len(keys))
     dists_cm = [float(terr_st[k]['forward_distance_m']) * 100.0 for k in keys]
     fz_errs = [float(terr_st[k]['fz_rel_err']) * 100.0 for k in keys]
-    bars = ax.bar(x_idx, dists_cm, width=0.52, color=[colors[k] for k in keys], edgecolor='#0F172A', lw=0.9)
+    bars = ax.bar(x_idx, dists_cm, width=0.56, color=[colors[k] for k in keys], edgecolor='#0F172A', lw=0.9)
     for b, k, d_cm, e_pct in zip(bars, keys, dists_cm, fz_errs):
+        cot_v = terr_st[k].get('cot', None)
+        lbl = f'+{d_cm:.1f} cm\nCoT {float(cot_v):.2f}' if cot_v is not None else f'+{d_cm:.1f} cm\n(|ΔFz| {e_pct:.2f}%)'
         ax.text(
             b.get_x() + 0.5 * b.get_width(),
             d_cm + 0.8,
-            f'+{d_cm:.1f} cm\n(|ΔFz| {e_pct:.2f}%)',
-            ha='center', va='bottom', fontsize=8.0, fontweight='bold', color='#0F172A',
+            lbl,
+            ha='center', va='bottom', fontsize=7.7, fontweight='bold', color='#0F172A',
         )
     ax.set_xticks(x_idx)
-    ax.set_xticklabels([names[k] for k in keys], fontsize=8.6)
-    ax.set_ylim(0.0, max(dists_cm) * 1.28)
+    ax.set_xticklabels([names[k] for k in keys], fontsize=8.0)
+    ax.set_ylim(0.0, max(dists_cm) * 1.30)
     ax.set_ylabel('5.0 s 蠕动前移距离 (cm)')
-    ax.set_title('(f) PA12 一体头架 48 簧片六节实机四地形运动响应与稳态性')
+    ax.set_title(f'(f) PA12 一体头架 ±29° 最小 CoT {len(keys)} 地形响应')
     ax.grid(True, axis='y', alpha=0.8)
     ax.spines['top'].set_visible(False)
     ax.spines['right'].set_visible(False)
 
     fig.suptitle(
-        f'刚柔耦合机器人四类地形真实物理动力学验证与定量标定 ({data.get("gpu", "RTX GPU")})',
+        f'刚柔耦合机器人{len(keys)}类地形真实物理动力学验证与定量标定 ({data.get("gpu", "RTX GPU")})',
         fontsize=12.4, fontweight='bold',
     )
 

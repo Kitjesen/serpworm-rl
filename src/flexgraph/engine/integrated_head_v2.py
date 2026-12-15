@@ -37,7 +37,8 @@ from flexgraph.engine.terramechanics import _compute_clean_sand_hf, _make_sculpt
 from flexgraph.math3d import quat_rotate, quat_to_mat
 from flexgraph.sdf_world import BoxObstacleSDF, ComposableSDFWorld, HeightFieldSDF
 from serpworm.config import HardwareConfig
-from serpworm.physics.gpu_core import GPUCore
+from serpworm.physics.gpu_core import GPUCore, matrix
+from serpworm.rl.models import ProprioceptiveEstimatorActorCritic
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 V2_MESH_DIR = REPO_ROOT / 'assets' / 'cad' / 'meshes' / 'integrated_head_v2'
@@ -46,6 +47,7 @@ __all__ = [
     'V2_MESH_DIR',
     'V2SandCfg',
     'V2CohesiveSoilCfg',
+    'V2MudCfg',
     'V2GravelCfg',
     'V2GrassCfg',
     'V2SandSoilTask',
@@ -525,8 +527,200 @@ def _compute_actuation_metrics(
         'servo_span_deg': float(np.degrees(sv_arr.max() - sv_arr.min())),
         'max_cmd_yaw_deg': float(np.degrees(np.abs(yw_arr).max())),
         'max_actual_yaw_deg': float(np.abs(actual_yaw_deg).max()),
+        'yaw_rms_deg': float(np.sqrt(np.mean(actual_yaw_deg * actual_yaw_deg))),
     }
     return x_arr, sv_arr, yw_arr, metrics
+
+
+class _V2RLPolicyController:
+    """Closed-loop 17-DOF proprioceptive EstNet+PPO controller for integrated_head_v2."""
+
+    def __init__(self, ckpt_path: Path, device: torch.device, hw: HardwareConfig) -> None:
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+        self.device = device
+        self.dtype = torch.float64
+        self.model = ProprioceptiveEstimatorActorCritic(
+            frame_size=int(ckpt['frame_size']),
+            history_len=int(ckpt['history_len']),
+            privileged_size=int(ckpt['privileged_size']),
+            est_size=int(ckpt['est_size']),
+            action_size=int(ckpt['action_size']),
+            mean_bound=float(ckpt.get('mean_bound', 2.5)),
+        ).to(device)
+        self.model.load_state_dict(ckpt['model_state_dict'])
+        self.model.eval()
+
+        self.history_len = int(ckpt['history_len'])
+        self.frame_size = int(ckpt['frame_size'])
+        self.action_size = int(ckpt['action_size'])
+        self.action_mode = str(ckpt.get('action_mode', 'delta'))
+        self.delta_step_scale = float(ckpt.get('delta_step_scale', 0.45))
+        self.policy_dt_s = float(ckpt.get('policy_dt_s', 0.06))
+        self.sensor_dt_s = 0.02
+
+        yaw_lim_deg = float(ckpt.get('yaw_action_limit_deg', 29.0))
+        self.ten_neutral = math.radians(float(hw.servo_neutral_deg))
+        self.ten_span = math.radians(64.0)
+        self.ten_lo = math.radians(max(float(hw.servo_min_deg) + 4.0, 4.0))
+        self.ten_hi = math.radians(min(float(hw.servo_max_deg) - 4.0, 176.0))
+        self.yaw_span = math.radians(yaw_lim_deg)
+
+        self.servo_gain = 1.0 - math.exp(-self.sensor_dt_s / 0.025)
+        self.servo_slew = 10.5 * self.sensor_dt_s
+        self.yaw_gain = 1.0 - math.exp(-self.sensor_dt_s / 0.035)
+        self.yaw_slew = 7.5 * self.sensor_dt_s
+
+        self.prev_action = torch.zeros((1, self.action_size), device=device, dtype=self.dtype)
+        self.servo_des = torch.full((1, 12), self.ten_neutral, device=device, dtype=self.dtype)
+        self.yaw_des = torch.zeros((1, 5), device=device, dtype=self.dtype)
+        self.prev_ten = torch.full((1, 12), self.ten_neutral, device=device, dtype=self.dtype)
+        self.prev_yaw = torch.zeros((1, 5), device=device, dtype=self.dtype)
+        self.dq_ten = torch.zeros((1, 12), device=device, dtype=self.dtype)
+        self.dq_yaw = torch.zeros((1, 5), device=device, dtype=self.dtype)
+        self.history = torch.zeros((1, self.history_len, self.frame_size), device=device, dtype=torch.float32)
+        self.v_cmd = torch.tensor([0.22], device=device, dtype=self.dtype)
+        self._sensor_acc = 0.0
+        self._policy_acc = 0.0
+        self._active_started = False
+
+    def _build_frame(self, core: GPUCore, *, update_dq: bool) -> torch.Tensor:
+        R = matrix(core.x[:, :12, 3:7])
+        rel = R[:, 1:10:2].transpose(-1, -2) @ R[:, 2:11:2]
+        q_yaw = torch.atan2(rel[..., 1, 0], rel[..., 0, 0])
+        q_ten = core.servo
+
+        if update_dq:
+            self.dq_ten.mul_(0.65).add_(0.35 * (q_ten - self.prev_ten) / self.sensor_dt_s)
+            self.dq_yaw.mul_(0.65).add_(0.35 * (q_yaw - self.prev_yaw) / self.sensor_dt_s)
+            self.prev_ten.copy_(q_ten)
+            self.prev_yaw.copy_(q_yaw)
+
+        R_h = R[:, 11]
+        gyro = torch.einsum('bij,bj->bi', R_h.transpose(-1, -2), core.v[:, 11, 3:6])
+        proj_g = -R_h[:, 2, :]
+
+        q_ten_norm = (q_ten - self.ten_neutral) / self.ten_span
+        dq_ten_norm = (self.dq_ten / 3.5).clamp(-3.0, 3.0)
+        q_err = ((self.servo_des - q_ten) / self.ten_span).clamp(-2.0, 2.0)
+        q_yaw_norm = (q_yaw / self.yaw_span).clamp(-2.0, 2.0)
+        dq_yaw_norm = (self.dq_yaw / 2.5).clamp(-3.0, 3.0)
+
+        com = core.x[:, :12, :3].mean(dim=1)
+        y_err = (-com[:, 1] / 0.15).clamp(-2.0, 2.0)
+        cmd = torch.stack((self.v_cmd / 0.25, y_err), dim=-1)
+        return torch.cat(
+            (q_ten_norm, dq_ten_norm, q_err, q_yaw_norm, dq_yaw_norm, gyro, proj_g, self.prev_action, cmd),
+            dim=-1,
+        ).float()
+
+    def reset(self, core: GPUCore) -> None:
+        self.prev_action.zero_()
+        self.servo_des.fill_(self.ten_neutral)
+        self.yaw_des.zero_()
+        self.prev_ten.copy_(core.servo)
+        R = matrix(core.x[:, :12, 3:7])
+        rel = R[:, 1:10:2].transpose(-1, -2) @ R[:, 2:11:2]
+        self.prev_yaw.copy_(torch.atan2(rel[..., 1, 0], rel[..., 0, 0]))
+        self.dq_ten.zero_()
+        self.dq_yaw.zero_()
+        frame0 = self._build_frame(core, update_dq=False)
+        self.history.copy_(frame0[:, None, :].expand(-1, self.history_len, -1))
+        self._sensor_acc = 0.0
+        self._policy_acc = 0.0
+        self._active_started = False
+
+    def _select_action(self) -> None:
+        with torch.no_grad():
+            a = self.model.action(self.history).to(device=self.device, dtype=self.dtype).clamp(-1.0, 1.0)
+        if self.action_mode == 'delta':
+            u = (self.prev_action + a * self.delta_step_scale).clamp(-1.0, 1.0)
+        else:
+            u = a
+        self.servo_des.copy_((self.ten_neutral + u[:, :12] * self.ten_span).clamp(self.ten_lo, self.ten_hi))
+        self.yaw_des.copy_((u[:, 12:17] * self.yaw_span).clamp(-self.yaw_span, self.yaw_span))
+        self.prev_action.copy_(u)
+
+    def _step_actuator(self, core: GPUCore) -> None:
+        d_t = (self.servo_gain * (self.servo_des - core.target)).clamp(-self.servo_slew, self.servo_slew)
+        core.target.add_(d_t).clamp_(self.ten_lo, self.ten_hi)
+        d_y = (self.yaw_gain * (self.yaw_des - core.yaw)).clamp(-self.yaw_slew, self.yaw_slew)
+        core.yaw.add_(d_y).clamp_(-self.yaw_span, self.yaw_span)
+
+    def step_tick(self, core: GPUCore, dt_tick: float, sim_time_s: float, settle_s: float) -> None:
+        if sim_time_s < settle_s:
+            core.target.fill_(self.ten_neutral)
+            core.yaw.zero_()
+            return
+
+        if not self._active_started:
+            self._active_started = True
+            self.prev_ten.copy_(core.servo)
+            R = matrix(core.x[:, :12, 3:7])
+            rel = R[:, 1:10:2].transpose(-1, -2) @ R[:, 2:11:2]
+            self.prev_yaw.copy_(torch.atan2(rel[..., 1, 0], rel[..., 0, 0]))
+            frame0 = self._build_frame(core, update_dq=False)
+            self.history.copy_(frame0[:, None, :].expand(-1, self.history_len, -1))
+            self._select_action()
+            self._step_actuator(core)
+            self._sensor_acc = 0.0
+            self._policy_acc = 0.0
+            return
+
+        self._sensor_acc += float(dt_tick)
+        if self._sensor_acc >= self.sensor_dt_s - 1e-9:
+            self._sensor_acc -= self.sensor_dt_s
+            self._step_actuator(core)
+            frame = self._build_frame(core, update_dq=True)
+
+            self._policy_acc += self.sensor_dt_s
+            if self._policy_acc >= self.policy_dt_s - 1e-9:
+                self._policy_acc -= self.policy_dt_s
+                self.history[:, :-1].copy_(self.history[:, 1:].clone())
+                self.history[:, -1].copy_(frame)
+                self._select_action()
+
+
+class _WorkTracker:
+    """Shared mechanical work, CoT, power & posture balance accumulator across terrain tasks."""
+
+    def __init__(self, core: GPUCore) -> None:
+        self.prev_sv = core.servo[0].clone()
+        self.prev_yw = core.yaw[0].clone()
+        self.work_tendon_j = 0.0
+        self.work_yaw_j = 0.0
+        self.active_s = 0.0
+
+    def reset(self, core: GPUCore) -> None:
+        self.prev_sv.copy_(core.servo[0])
+        self.prev_yw.copy_(core.yaw[0])
+        self.work_tendon_j = 0.0
+        self.work_yaw_j = 0.0
+        self.active_s = 0.0
+
+    def accumulate(self, core: GPUCore, dt_tick: float, active: bool) -> None:
+        if active:
+            d_sv = (core.servo[0] - self.prev_sv).abs()
+            d_yw = (core.yaw[0] - self.prev_yw).abs()
+            ten_mean = core.tension[0].reshape(12, 2).mean(dim=-1)
+            self.work_tendon_j += float((ten_mean * d_sv * 0.0235).sum().item())
+            self.work_yaw_j += float((core.last_yaw_torque[0].abs() * d_yw).sum().item())
+            self.active_s += float(dt_tick)
+        self.prev_sv.copy_(core.servo[0])
+        self.prev_yw.copy_(core.yaw[0])
+
+    def metrics(self, weight_n: float, dist_m: float, control_mode: str) -> dict[str, Any]:
+        work_tot = self.work_tendon_j + self.work_yaw_j
+        denom = max(float(weight_n) * max(float(dist_m), 0.05), 1e-4)
+        return {
+            'control_mode': str(control_mode),
+            'work_tendon_j': float(self.work_tendon_j),
+            'work_yaw_j': float(self.work_yaw_j),
+            'work_total_j': float(work_tot),
+            'mean_power_w': float(work_tot / max(self.active_s, 1e-4)),
+            'cot': float(work_tot / denom),
+            'cot_tendon': float(self.work_tendon_j / denom),
+            'cot_yaw': float(self.work_yaw_j / denom),
+        }
 
 
 def _export_pack_dict(task: Any, summ: dict[str, Any], traj: dict[str, Any]) -> dict[str, Any]:
@@ -570,8 +764,8 @@ class V2SandCfg:
     rom_dt: float = 0.0005
     coupling_dt: float = 0.002
     mpm_substeps: int = 12
-    bed_x_range: tuple[float, float] = (-1.95, 0.30)
-    bed_y_range: tuple[float, float] = (-0.38, 0.38)
+    bed_x_range: tuple[float, float] = (-2.55, 0.30)
+    bed_y_range: tuple[float, float] = (-0.42, 0.42)
     z_bottom: float = -0.068
     z_top: float = 0.002
     dx: float = 0.0125
@@ -583,7 +777,7 @@ class V2SandCfg:
     cohesion: float = 0.0002
     grid_damp: float = 5.5
     sdf_mu: float = 0.90
-    wheel_half_extents: tuple[float, float, float] = (0.0165, 0.0120, 0.0340)
+    wheel_half_extents: tuple[float, float, float] = (0.0205, 0.0145, 0.0340)
     aniso_mu: tuple[float, float, float] = (0.005, 1.0, 0.95)
     strip_capsule_radius_m: float = 0.004
     strip_mu: float = 0.025
@@ -595,8 +789,8 @@ class V2SandCfg:
     rope_phase_deg: float = 60.0
     settle_s: float = 0.14
     ramp_s: float = 0.28
-    mesh_hf_nx: int = 260
-    mesh_hf_ny: int = 112
+    mesh_hf_nx: int = 320
+    mesh_hf_ny: int = 124
     loose_grain_count: int = 16000
     settle_mpm_ticks: int = 32
     device: str = 'cuda'
@@ -622,16 +816,44 @@ class V2CohesiveSoilCfg(V2SandCfg):
     cohesion: float = 0.0
     grid_damp: float = 5.2
     sdf_mu: float = 0.95
+    wheel_half_extents: tuple[float, float, float] = (0.0165, 0.0120, 0.0340)
     aniso_mu: tuple[float, float, float] = (0.006, 1.0, 0.95)
     strip_mu: float = 0.03
     settle_mpm_ticks: int = 42
 
 
+@dataclass
+class V2MudCfg(V2SandCfg):
+    """Viscoplastic saturated mud MLS-MPM configuration for 6-segment integrated_head_v2."""
+
+    terrain_kind: str = 'mud'
+    mpm_substeps: int = 14
+    density: float = 1720.0
+    youngs_modulus: float = 7.8e4
+    poisson_ratio: float = 0.40
+    friction_angle_deg: float = 14.0
+    cohesion_pa: float = 680.0
+    cohesion: float = 0.0
+    grid_damp: float = 8.8
+    sdf_mu: float = 0.85
+    wheel_half_extents: tuple[float, float, float] = (0.0185, 0.0135, 0.0340)
+    aniso_mu: tuple[float, float, float] = (0.015, 0.70, 0.64)
+    strip_mu: float = 0.055
+    settle_mpm_ticks: int = 44
+
+
 class V2SandSoilTask:
     """6-segment 48-strip integrated_head_v2 coupled two-way with 3D Drucker-Prager MLS-MPM."""
 
-    def __init__(self, cfg: V2SandCfg | None = None) -> None:
+    def __init__(
+        self,
+        cfg: V2SandCfg | None = None,
+        *,
+        policy_ctrl: _V2RLPolicyController | None = None,
+        policy_ckpt: str | Path | None = None,
+    ) -> None:
         self.cfg = cfg if cfg is not None else V2SandCfg()
+        self.policy_ctrl = policy_ctrl
         c = self.cfg
         self.device = torch.device(c.device)
         self.batch = int(c.batch)
@@ -643,6 +865,8 @@ class V2SandSoilTask:
         self._rig = rig
         self.core: GPUCore = rig['core']
         self.hardware: HardwareConfig = rig['hw']
+        if self.policy_ctrl is None and policy_ckpt is not None:
+            self.policy_ctrl = _V2RLPolicyController(Path(policy_ckpt), self.device, self.hardware)
         self._dt_tick: float = rig['dt_tick']
         self.robot_weight_n: float = rig['weight_n']
 
@@ -694,12 +918,12 @@ class V2SandSoilTask:
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
         self._clamp_stats: dict[str, float] = {}
+        self._work_tracker = _WorkTracker(self.core)
         self.reset()
 
     def reset(self) -> None:
         c = self.cfg
         _zero_core_state(self.core)
-        # Position tail plate p=0 at x=+0.08 (tail battery +0.15 < +0.30, head MID-360 -0.99 -> ~-1.65 > -1.95)
         self.core.x[:, :, 0] += (0.08 - float(self.core.x[0, 0, 0].item()))
 
         self.mpm.reset()
@@ -723,6 +947,9 @@ class V2SandSoilTask:
         self._init_tail_x.copy_(self.core.x[:, 0, 0])
         self._init_hf, self._hf_x, self._hf_y, _ = self.compute_surface_hf()
         self._init_hf = self._init_hf.clone()
+        if self.policy_ctrl is not None:
+            self.policy_ctrl.reset(self.core)
+        self._work_tracker.reset(self.core)
 
         self._fz_trace = []
         self._up_z_sum = 0.0
@@ -749,14 +976,17 @@ class V2SandSoilTask:
         rig = self._rig
         for _ in range(int(ticks)):
             w_poses, w_vel, boxes = _compute_wheel_poses_and_boxes(self.core, rig)
-            tgt, yw = _compute_v2_gait_with_heading(
-                self.core, self.hardware, w_poses[:, :, :3],
-                self.sim_time_s, c.settle_s, c.ramp_s,
-                c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
-                c.heading_kp_y, c.heading_kp_psi,
-            )
-            self.core.target.copy_(tgt)
-            self.core.yaw.copy_(yw)
+            if self.policy_ctrl is not None:
+                self.policy_ctrl.step_tick(self.core, self._dt_tick, self.sim_time_s, float(c.settle_s))
+            else:
+                tgt, yw = _compute_v2_gait_with_heading(
+                    self.core, self.hardware, w_poses[:, :, :3],
+                    self.sim_time_s, c.settle_s, c.ramp_s,
+                    c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
+                    c.heading_kp_y, c.heading_kp_psi,
+                )
+                self.core.target.copy_(tgt)
+                self.core.yaw.copy_(yw)
 
             bx = torch.cat((self.core.x[:, :12, :3].to(torch.float32), w_poses[:, :, :3]), dim=1).contiguous()
             bv = torch.cat((self.core.v[:, :12, :].to(torch.float32), w_vel), dim=1).contiguous()
@@ -782,6 +1012,7 @@ class V2SandSoilTask:
             _apply_overhang_gravity_torques(self.core, self._dt_tick)
             self.core.advance_steps(rig['core_steps'])
             self.sim_time_s += self._dt_tick
+            self._work_tracker.accumulate(self.core, self._dt_tick, self.sim_time_s >= float(c.settle_s))
 
             if self.sim_time_s >= float(c.settle_s):
                 self._fz_trace.append(float(self.last_wrench[0, :, 2].sum().item()))
@@ -844,6 +1075,11 @@ class V2SandSoilTask:
             'min_tail_clearance_mm': float(self._min_tail_clr_mm),
             'clamp_stats': dict(self._clamp_stats),
             'finite': bool(self.mpm.check_finite() and torch.isfinite(self.core.x).all().item()),
+            **self._work_tracker.metrics(
+                self.robot_weight_n,
+                dist_m,
+                'rl_min_cot' if self.policy_ctrl is not None else 'open_loop',
+            ),
         }
 
 
@@ -853,9 +1089,10 @@ def run_v2_sand_or_soil_demo(
     *,
     duration_s: float = 5.0,
     fps: float = 30.0,
+    policy_ckpt: str | Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    task = V2SandSoilTask(cfg)
+    task = V2SandSoilTask(cfg, policy_ckpt=policy_ckpt)
     c = task.cfg
     n_frames = max(2, int(round(float(duration_s) * float(fps))))
     dt_frame = 1.0 / float(fps)
@@ -927,8 +1164,8 @@ class V2GravelCfg:
     rom_dt: float = 0.0005
     coupling_dt: float = 0.002
     dem_substeps: int = 18
-    bed_x_range: tuple[float, float] = (-1.95, 0.30)
-    bed_y_range: tuple[float, float] = (-0.38, 0.38)
+    bed_x_range: tuple[float, float] = (-2.55, 0.30)
+    bed_y_range: tuple[float, float] = (-0.42, 0.42)
     bed_z_bottom: float = -0.023
     n_layers: int = 2
     xy_spacing_m: float = 0.0168
@@ -989,8 +1226,15 @@ def _make_v2_gravel_bed(c: V2GravelCfg) -> tuple[torch.Tensor, torch.Tensor]:
 class V2GravelTask:
     """6-segment 48-strip integrated_head_v2 coupled two-way with 3D DEM movable cobbles."""
 
-    def __init__(self, cfg: V2GravelCfg | None = None) -> None:
+    def __init__(
+        self,
+        cfg: V2GravelCfg | None = None,
+        *,
+        policy_ctrl: _V2RLPolicyController | None = None,
+        policy_ckpt: str | Path | None = None,
+    ) -> None:
         self.cfg = cfg if cfg is not None else V2GravelCfg()
+        self.policy_ctrl = policy_ctrl
         c = self.cfg
         self.device = torch.device(c.device)
         self.batch = int(c.batch)
@@ -1002,6 +1246,8 @@ class V2GravelTask:
         self._rig = rig
         self.core: GPUCore = rig['core']
         self.hardware: HardwareConfig = rig['hw']
+        if self.policy_ctrl is None and policy_ckpt is not None:
+            self.policy_ctrl = _V2RLPolicyController(Path(policy_ckpt), self.device, self.hardware)
         self._dt_tick: float = rig['dt_tick']
         self.robot_weight_n: float = rig['weight_n']
 
@@ -1029,6 +1275,7 @@ class V2GravelTask:
         self._min_tail_clr_mm = float('inf')
         self._top_z0 = 0.0
         self._clamp_stats: dict[str, float] = {}
+        self._work_tracker = _WorkTracker(self.core)
         self.reset()
 
     def reset(self) -> None:
@@ -1058,6 +1305,9 @@ class V2GravelTask:
         self.last_wheel_poses.copy_(w_poses)
         self.sim_time_s = 0.0
         self._init_mean_x.copy_(self.core.x[:, :12, 0].mean(dim=1))
+        if self.policy_ctrl is not None:
+            self.policy_ctrl.reset(self.core)
+        self._work_tracker.reset(self.core)
         self._fz_trace = []
         self._up_z_sum = 0.0
         self._up_z_count = 0
@@ -1089,14 +1339,17 @@ class V2GravelTask:
         rig = self._rig
         for _ in range(int(ticks)):
             w_poses, w_vel, boxes = _compute_wheel_poses_and_boxes(self.core, rig)
-            tgt, yw = _compute_v2_gait_with_heading(
-                self.core, self.hardware, w_poses[:, :, :3],
-                self.sim_time_s, c.settle_s, c.ramp_s,
-                c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
-                c.heading_kp_y, c.heading_kp_psi,
-            )
-            self.core.target.copy_(tgt)
-            self.core.yaw.copy_(yw)
+            if self.policy_ctrl is not None:
+                self.policy_ctrl.step_tick(self.core, self._dt_tick, self.sim_time_s, float(c.settle_s))
+            else:
+                tgt, yw = _compute_v2_gait_with_heading(
+                    self.core, self.hardware, w_poses[:, :, :3],
+                    self.sim_time_s, c.settle_s, c.ramp_s,
+                    c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
+                    c.heading_kp_y, c.heading_kp_psi,
+                )
+                self.core.target.copy_(tgt)
+                self.core.yaw.copy_(yw)
 
             bx = torch.cat((self.core.x[:, :12, :3].to(torch.float32), w_poses[:, :, :3]), dim=1).contiguous()
             bv = torch.cat((self.core.v[:, :12, :].to(torch.float32), w_vel), dim=1).contiguous()
@@ -1121,6 +1374,7 @@ class V2GravelTask:
             _apply_overhang_gravity_torques(self.core, self._dt_tick)
             self.core.advance_steps(rig['core_steps'])
             self.sim_time_s += self._dt_tick
+            self._work_tracker.accumulate(self.core, self._dt_tick, self.sim_time_s >= float(c.settle_s))
 
             if self.sim_time_s >= float(c.settle_s):
                 self._fz_trace.append(float(self.last_wrench[0, :, 2].sum().item()))
@@ -1159,6 +1413,11 @@ class V2GravelTask:
             'min_tail_clearance_mm': float(self._min_tail_clr_mm),
             'clamp_stats': dict(self._clamp_stats),
             'finite': bool(self.dem.check_finite() and torch.isfinite(self.core.x).all().item()),
+            **self._work_tracker.metrics(
+                self.robot_weight_n,
+                dist_m,
+                'rl_min_cot' if self.policy_ctrl is not None else 'open_loop',
+            ),
         }
 
 
@@ -1168,9 +1427,10 @@ def run_v2_gravel_demo(
     *,
     duration_s: float = 5.0,
     fps: float = 30.0,
+    policy_ckpt: str | Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    task = V2GravelTask(cfg)
+    task = V2GravelTask(cfg, policy_ckpt=policy_ckpt)
     c = task.cfg
     n_frames = max(2, int(round(float(duration_s) * float(fps))))
     dt_frame = 1.0 / float(fps)
@@ -1238,14 +1498,14 @@ class V2GrassCfg:
     rom_dt: float = 0.0005
     coupling_dt: float = 0.002
     turf_substeps: int = 8
-    bed_x_range: tuple[float, float] = (-1.95, 0.30)
-    bed_y_range: tuple[float, float] = (-0.38, 0.38)
-    num_blades: int = 7200
+    bed_x_range: tuple[float, float] = (-2.75, 0.30)
+    bed_y_range: tuple[float, float] = (-0.42, 0.42)
+    num_blades: int = 10200
     num_segments: int = 4
     blade_length_range_m: tuple[float, float] = (0.056, 0.092)
     blade_width_range_m: tuple[float, float] = (0.0035, 0.0050)
     blade_ei_range_nm2: tuple[float, float] = (3.0e-6, 6.0e-6)
-    soil_grid_dims: tuple[int, int] = (260, 104)
+    soil_grid_dims: tuple[int, int] = (340, 114)
     soil_z0: float = 0.0
     bw_k: float = 1.6e6
     bw_n: float = 0.85
@@ -1268,10 +1528,17 @@ class V2GrassCfg:
 
 
 class V2GrassTask:
-    """6-segment 48-strip integrated_head_v2 coupled two-way with 7,200 Cosserat grass blades."""
+    """6-segment 48-strip integrated_head_v2 coupled two-way with 10,200 Cosserat grass blades."""
 
-    def __init__(self, cfg: V2GrassCfg | None = None) -> None:
+    def __init__(
+        self,
+        cfg: V2GrassCfg | None = None,
+        *,
+        policy_ctrl: _V2RLPolicyController | None = None,
+        policy_ckpt: str | Path | None = None,
+    ) -> None:
         self.cfg = cfg if cfg is not None else V2GrassCfg()
+        self.policy_ctrl = policy_ctrl
         c = self.cfg
         self.device = torch.device(c.device)
         self.batch = int(c.batch)
@@ -1283,6 +1550,8 @@ class V2GrassTask:
         self._rig = rig
         self.core: GPUCore = rig['core']
         self.hardware: HardwareConfig = rig['hw']
+        if self.policy_ctrl is None and policy_ckpt is not None:
+            self.policy_ctrl = _V2RLPolicyController(Path(policy_ckpt), self.device, self.hardware)
         self._dt_tick: float = rig['dt_tick']
         self.robot_weight_n: float = rig['weight_n']
 
@@ -1315,6 +1584,7 @@ class V2GrassTask:
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
         self._clamp_stats: dict[str, float] = {}
+        self._work_tracker = _WorkTracker(self.core)
         self.reset()
 
     def reset(self) -> None:
@@ -1331,6 +1601,9 @@ class V2GrassTask:
         self.sim_time_s = 0.0
         self._init_mean_x.copy_(self.core.x[:, :12, 0].mean(dim=1))
         self._init_tail_x.copy_(self.core.x[:, 0, 0])
+        if self.policy_ctrl is not None:
+            self.policy_ctrl.reset(self.core)
+        self._work_tracker.reset(self.core)
         self._fz_trace = []
         self._up_z_sum = 0.0
         self._up_z_count = 0
@@ -1359,14 +1632,17 @@ class V2GrassTask:
         rig = self._rig
         for _ in range(int(ticks)):
             w_poses, w_vel, boxes = _compute_wheel_poses_and_boxes(self.core, rig)
-            tgt, yw = _compute_v2_gait_with_heading(
-                self.core, self.hardware, w_poses[:, :, :3],
-                self.sim_time_s, c.settle_s, c.ramp_s,
-                c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
-                c.heading_kp_y, c.heading_kp_psi,
-            )
-            self.core.target.copy_(tgt)
-            self.core.yaw.copy_(yw)
+            if self.policy_ctrl is not None:
+                self.policy_ctrl.step_tick(self.core, self._dt_tick, self.sim_time_s, float(c.settle_s))
+            else:
+                tgt, yw = _compute_v2_gait_with_heading(
+                    self.core, self.hardware, w_poses[:, :, :3],
+                    self.sim_time_s, c.settle_s, c.ramp_s,
+                    c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
+                    c.heading_kp_y, c.heading_kp_psi,
+                )
+                self.core.target.copy_(tgt)
+                self.core.yaw.copy_(yw)
 
             bx = torch.cat((self.core.x[:, :12, :3].to(torch.float32), w_poses[:, :, :3]), dim=1).contiguous()
             bv = torch.cat((self.core.v[:, :12, :].to(torch.float32), w_vel), dim=1).contiguous()
@@ -1391,6 +1667,7 @@ class V2GrassTask:
             _apply_overhang_gravity_torques(self.core, self._dt_tick)
             self.core.advance_steps(rig['core_steps'])
             self.sim_time_s += self._dt_tick
+            self._work_tracker.accumulate(self.core, self._dt_tick, self.sim_time_s >= float(c.settle_s))
 
             if self.sim_time_s >= float(c.settle_s):
                 self._fz_trace.append(float(self.last_wrench[0, :, 2].sum().item()))
@@ -1444,6 +1721,11 @@ class V2GrassTask:
             'min_tail_clearance_mm': float(self._min_tail_clr_mm),
             'clamp_stats': dict(self._clamp_stats),
             'finite': bool(self.grass.check_finite() and torch.isfinite(self.core.x).all().item()),
+            **self._work_tracker.metrics(
+                self.robot_weight_n,
+                dist_m,
+                'rl_min_cot' if self.policy_ctrl is not None else 'open_loop',
+            ),
         }
 
 
@@ -1453,9 +1735,10 @@ def run_v2_grass_demo(
     *,
     duration_s: float = 5.0,
     fps: float = 30.0,
+    policy_ckpt: str | Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    task = V2GrassTask(cfg)
+    task = V2GrassTask(cfg, policy_ckpt=policy_ckpt)
     c = task.cfg
     n_frames = max(2, int(round(float(duration_s) * float(fps))))
     dt_frame = 1.0 / float(fps)
@@ -1527,7 +1810,8 @@ def run_v2_4terrain_demos(
     *,
     duration_s: float = 5.0,
     fps: float = 30.0,
-    terrains: tuple[str, ...] = ('sand', 'soil', 'gravel', 'grass'),
+    terrains: tuple[str, ...] = ('sand', 'soil', 'mud', 'gravel', 'grass'),
+    policy_ckpt: str | Path | None = None,
 ) -> dict[str, Any]:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1535,28 +1819,40 @@ def run_v2_4terrain_demos(
     if 'sand' in terrains:
         print('[v2 Physics] Running Dry Loose Sand (6-seg GPUCore + MLS-MPM)...', flush=True)
         res['sand'] = run_v2_sand_or_soil_demo(
-            out / 'serpworm_dry_sand_traj.npz', V2SandCfg(), duration_s=duration_s, fps=fps,
+            out / 'serpworm_dry_sand_traj.npz', V2SandCfg(),
+            duration_s=duration_s, fps=fps, policy_ckpt=policy_ckpt,
         )
         print('  -> sand:', json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in res['sand'].items() if k != 'clamp_stats'}), flush=True)
         torch.cuda.empty_cache()
     if 'soil' in terrains:
         print('[v2 Physics] Running Cohesive Wet Loam Soil (6-seg GPUCore + Cohesive MLS-MPM)...', flush=True)
         res['soil'] = run_v2_sand_or_soil_demo(
-            out / 'serpworm_cohesive_soil_traj.npz', V2CohesiveSoilCfg(), duration_s=duration_s, fps=fps,
+            out / 'serpworm_cohesive_soil_traj.npz', V2CohesiveSoilCfg(),
+            duration_s=duration_s, fps=fps, policy_ckpt=policy_ckpt,
         )
         print('  -> soil:', json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in res['soil'].items() if k != 'clamp_stats'}), flush=True)
+        torch.cuda.empty_cache()
+    if 'mud' in terrains:
+        print('[v2 Physics] Running Viscoplastic Saturated Mud (6-seg GPUCore + Viscoplastic MLS-MPM)...', flush=True)
+        res['mud'] = run_v2_sand_or_soil_demo(
+            out / 'serpworm_mud_traj.npz', V2MudCfg(),
+            duration_s=duration_s, fps=fps, policy_ckpt=policy_ckpt,
+        )
+        print('  -> mud:', json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in res['mud'].items() if k != 'clamp_stats'}), flush=True)
         torch.cuda.empty_cache()
     if 'gravel' in terrains:
         print('[v2 Physics] Running Discrete 3D DEM Gravel (6-seg GPUCore + DEM)...', flush=True)
         res['gravel'] = run_v2_gravel_demo(
-            out / 'serpworm_gravel_dem_traj.npz', V2GravelCfg(), duration_s=duration_s, fps=fps,
+            out / 'serpworm_gravel_dem_traj.npz', V2GravelCfg(),
+            duration_s=duration_s, fps=fps, policy_ckpt=policy_ckpt,
         )
         print('  -> gravel:', json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in res['gravel'].items() if k != 'clamp_stats'}), flush=True)
         torch.cuda.empty_cache()
     if 'grass' in terrains:
         print('[v2 Physics] Running Living Cosserat Grass + Root-Mat Turf (6-seg GPUCore + GrassTurf)...', flush=True)
         res['grass'] = run_v2_grass_demo(
-            out / 'serpworm_grass_turf_traj.npz', V2GrassCfg(), duration_s=duration_s, fps=fps,
+            out / 'serpworm_grass_turf_traj.npz', V2GrassCfg(),
+            duration_s=duration_s, fps=fps, policy_ckpt=policy_ckpt,
         )
         print('  -> grass:', json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in res['grass'].items() if k != 'clamp_stats'}), flush=True)
         torch.cuda.empty_cache()
@@ -1570,14 +1866,17 @@ def run_v2_4terrain_demos(
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description='Run 6-segment integrated_head_v2 4-terrain physics suite.')
+    ap = argparse.ArgumentParser(description='Run 6-segment integrated_head_v2 5-terrain physics suite.')
     ap.add_argument('--out-dir', type=Path, default=REPO_ROOT / 'runs' / 'demos' / 'four_terrains_v2')
     ap.add_argument('--duration', type=float, default=5.0)
     ap.add_argument('--fps', type=float, default=30.0)
-    ap.add_argument('--terrains', type=str, default='sand,soil,gravel,grass')
+    ap.add_argument('--terrains', type=str, default='sand,soil,mud,gravel,grass')
+    ap.add_argument('--policy-ckpt', type=Path, default=None)
     args = ap.parse_args(argv)
     t_list = tuple(t.strip().lower() for t in args.terrains.split(',') if t.strip())
-    run_v2_4terrain_demos(args.out_dir, duration_s=args.duration, fps=args.fps, terrains=t_list)
+    run_v2_4terrain_demos(
+        args.out_dir, duration_s=args.duration, fps=args.fps, terrains=t_list, policy_ckpt=args.policy_ckpt,
+    )
 
 
 if __name__ == '__main__':

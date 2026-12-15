@@ -353,6 +353,10 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     } else if (ly <= EPS_SAFE) {
         jy = R(0.0);
         jx = r_clamp(jx_des, -lx, lx);
+    } else if (lx < R(0.25) * ly) {
+        // Free-rolling wheel: decouple axle rolling drag from orthogonal lateral tire traction
+        jx = r_clamp(jx_des, -lx, lx);
+        jy = r_clamp(jy_des, -ly, ly);
     } else {
         real_t rx = jx_des / lx;
         real_t ry = jy_des / ly;
