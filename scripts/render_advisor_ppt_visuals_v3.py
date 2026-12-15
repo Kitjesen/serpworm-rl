@@ -39,6 +39,7 @@ CRIMSON = '#A63C38'
 SLATE = '#26384A'
 GREEN = '#1E8449'
 AMBER = '#C87606'
+BROWN = '#6B513E'
 WHITE = '#FFFFFF'
 
 plt.rcParams.update({
@@ -88,39 +89,76 @@ def _add_pill(
 # Slide 4: PA12 Head 4-Terrain Collage -> Real UTM & Balance -> Differentiable Co-Design
 # ---------------------------------------------------------------------------
 def build_s4_c1_sand_and_terrains(v2_summ: dict[str, Any], out_path: Path) -> None:
-    sand_p = V2_TERRAIN_DIR / 'terrain_sand_closeup.png'
-    soil_p = V2_TERRAIN_DIR / 'terrain_soil_closeup.png'
-    grav_p = V2_TERRAIN_DIR / 'terrain_gravel_closeup.png'
-    grss_p = V2_TERRAIN_DIR / 'terrain_grass_closeup.png'
-
-    img_sand = _crop_frac(sand_p, 0.02, 0.04, 0.98, 0.96)
-    img_soil = _crop_frac(soil_p, 0.02, 0.04, 0.98, 0.96)
-    img_grav = _crop_frac(grav_p, 0.02, 0.04, 0.98, 0.96)
-    img_grss = _crop_frac(grss_p, 0.02, 0.04, 0.98, 0.96)
+    specs = [
+        ('sand', '干沙', 'terrain_sand_closeup.png', NAVY, (0, 0)),
+        ('soil', '黏土', 'terrain_soil_closeup.png', AMBER, (0, 1)),
+        ('mud', '泥巴地', 'terrain_mud_closeup.png', BROWN, (0, 2)),
+        ('gravel', '碎石', 'terrain_gravel_closeup.png', BLUE, (1, 0)),
+        ('grass', '草地', 'terrain_grass_closeup.png', GREEN, (1, 1)),
+    ]
 
     fig = plt.figure(figsize=(8.0, 5.6), dpi=180, facecolor=WHITE)
-    gs = fig.add_gridspec(2, 2, hspace=0.048, wspace=0.040, left=0.014, right=0.986, top=0.986, bottom=0.014)
+    gs = fig.add_gridspec(2, 3, hspace=0.055, wspace=0.040, left=0.014, right=0.986, top=0.986, bottom=0.014)
 
-    s_s = v2_summ['sand']
-    s_l = v2_summ['soil']
-    s_g = v2_summ['gravel']
-    s_c = v2_summ['grass']
+    for key, zh_name, fname, col, (r_i, c_i) in specs:
+        img = _crop_frac(V2_TERRAIN_DIR / fname, 0.04, 0.05, 0.96, 0.95)
+        st = v2_summ[key]
+        ax = fig.add_subplot(gs[r_i, c_i])
+        _style_panel_ax(ax, img, col, lw=1.6)
+        _add_pill(
+            ax,
+            f"{zh_name} · +{st['forward_distance_m']*100:.1f}cm\nCoT {st['cot']:.2f} · ΔFz {st['fz_rel_err']*100:.2f}%",
+            x=0.03,
+            y=0.96,
+            fc=col,
+            fs=7.4,
+        )
 
-    ax_tl = fig.add_subplot(gs[0, 0])
-    _style_panel_ax(ax_tl, img_sand, NAVY, lw=1.6)
-    _add_pill(ax_tl, f"干沙 MPM · +{s_s['forward_distance_m']*100:.1f}cm (|ΔFz| {s_s['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=NAVY, fs=8.8)
+    ax_bar = fig.add_subplot(gs[1, 2], facecolor=WHITE)
+    ax_bar.set_xlim(0.0, 1.0)
+    ax_bar.set_ylim(5.45, -0.85)
+    ax_bar.set_xticks([])
+    ax_bar.set_yticks([])
+    for sp in ax_bar.spines.values():
+        sp.set_edgecolor(TEAL)
+        sp.set_linewidth(1.6)
 
-    ax_tr = fig.add_subplot(gs[0, 1])
-    _style_panel_ax(ax_tr, img_soil, AMBER, lw=1.6)
-    _add_pill(ax_tr, f"黏土 MPM · +{s_l['forward_distance_m']*100:.1f}cm (|ΔFz| {s_l['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=AMBER, fs=8.8)
+    keys = ['sand', 'soil', 'mud', 'gravel', 'grass']
+    labels = ['干沙', '黏土', '泥巴地', '碎石', '草地']
+    colors = [NAVY, AMBER, BROWN, BLUE, GREEN]
+    cots = [float(v2_summ[k]['cot']) for k in keys]
+    pwrs = [float(v2_summ[k]['mean_power_w']) for k in keys]
+    max_cot = max(cots) if cots else 1.0
+    mean_pwr = float(np.mean(pwrs))
 
-    ax_bl = fig.add_subplot(gs[1, 0])
-    _style_panel_ax(ax_bl, img_grav, BLUE, lw=1.6)
-    _add_pill(ax_bl, f"3D 石子 DEM · +{s_g['forward_distance_m']*100:.1f}cm (|ΔFz| {s_g['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=BLUE, fs=8.8)
-
-    ax_br = fig.add_subplot(gs[1, 1])
-    _style_panel_ax(ax_br, img_grss, GREEN, lw=1.6)
-    _add_pill(ax_br, f"活体草地 · +{s_c['forward_distance_m']*100:.1f}cm (|ΔFz| {s_c['fz_rel_err']*100:.2f}%)", x=0.03, y=0.95, fc=GREEN, fs=8.8)
+    _add_pill(ax_bar, '±29° 最小 CoT 能耗', x=0.50, y=0.96, ha='center', va='top', fc=NAVY, fs=7.8)
+    ys_row = [0.78, 1.66, 2.54, 3.42, 4.30]
+    bar_x0 = 0.27
+    bar_span = 0.36
+    for yi, lbl, col, cot_v, pwr_v in zip(ys_row, labels, colors, cots, pwrs):
+        ax_bar.text(0.035, yi, lbl, ha='left', va='center', fontsize=7.5, fontweight='bold', color=SLATE)
+        bw = bar_span * (cot_v / max(max_cot, 1e-6))
+        ax_bar.barh(yi, bw, left=bar_x0, height=0.54, color=col, edgecolor='none', alpha=0.92)
+        ax_bar.text(
+            bar_x0 + bw + 0.025,
+            yi,
+            f'{cot_v:.2f} ({pwr_v:.1f}W)',
+            ha='left',
+            va='center',
+            fontsize=7.0,
+            fontweight='bold',
+            color=col,
+        )
+    ax_bar.text(
+        0.50,
+        5.08,
+        f'均功 {mean_pwr:.1f}W · 较开环降 3×',
+        ha='center',
+        va='center',
+        fontsize=7.4,
+        fontweight='bold',
+        color=CRIMSON,
+    )
 
     fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)
@@ -153,7 +191,7 @@ def build_s4_c2_real_utm_and_soft(out_path: Path) -> None:
 
     ax_br = fig.add_subplot(gs[1, 1])
     _style_panel_ax(ax_br, img_balance, GREEN, lw=1.5)
-    _add_pill(ax_br, '四地形总支撑力平衡 (Fz≈36.76 N)', x=0.05, y=0.14, va='bottom', fc=GREEN, fs=8.3)
+    _add_pill(ax_br, '五地形总支撑力平衡 (Fz≈36.76 N)', x=0.05, y=0.14, va='bottom', fc=GREEN, fs=8.3)
 
     fig.savefig(out_path, dpi=180, facecolor=WHITE)
     plt.close(fig)

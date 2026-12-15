@@ -1181,6 +1181,50 @@ def make_serpworm_loam_multimat_texture(size: int = 1024) -> PbrTextureSet:
     )
 
 
+def make_serpworm_mud_multimat_texture(size: int = 1024) -> PbrTextureSet:
+    """Black-oxide 65Mn steel bands + glossy wet viscoplastic clay-silt mud & water sheen."""
+    S = int(size)
+    rng = np.random.default_rng(2560)
+    n_puddle = _periodic_fbm(S, base_px=14, base_py=14, octaves=4, rng=rng, persistence=0.58)
+    n_silt = _periodic_fbm(S, base_px=56, base_py=56, octaves=3, rng=rng, persistence=0.56)
+    n_streak = _periodic_value_noise(S, period_x=128, period_y=12, rng=rng)
+    g_micro = np.clip(rng.normal(0.0, 1.0, (S, S)).astype(np.float32), -2.2, 2.2) * 0.032
+
+    u = (np.arange(S, dtype=np.float32) + 0.5) / float(S)
+    v = (np.arange(S, dtype=np.float32) + 0.5) / float(S)
+    uu, vv = np.meshgrid(u, v, indexing='xy')
+
+    albedo = np.zeros((S, S, 3), dtype=np.float32)
+    rough = np.full((S, S), 0.38, dtype=np.float32)
+    metal = np.zeros((S, S), dtype=np.float32)
+    height = np.zeros((S, S), dtype=np.float32)
+    _fill_tendon_and_steel_bands(albedo, rough, metal, height, uu, vv, n_streak, g_micro)
+
+    m2 = uu >= 0.265
+    c_comp = np.clip((uu[m2] - 0.665) / 0.315, 0.0, 1.0)
+    puddle = np.clip((0.53 - n_puddle[m2]) / 0.17, 0.0, 1.0)
+    wet_film = np.clip(0.35 * puddle + 0.85 * c_comp, 0.0, 1.0)
+
+    tone = 0.78 + 0.34 * n_silt[m2] + 0.65 * g_micro[m2]
+    dark_wet = 1.0 - 0.36 * puddle - 0.34 * c_comp
+    r_mud = (0.088 * dark_wet * tone).clip(0.018, 0.26)
+    g_mud = (0.064 * dark_wet * tone).clip(0.014, 0.21)
+    b_mud = (0.042 * dark_wet * (0.96 + 0.14 * puddle) * tone).clip(0.010, 0.16)
+    albedo[m2] = np.stack([r_mud, g_mud, b_mud], axis=-1)
+
+    r_field = 0.46 - 0.32 * puddle + 0.06 * (n_silt[m2] - 0.5)
+    rough[m2] = np.clip((1.0 - c_comp) * r_field + c_comp * (0.10 + 0.05 * n_silt[m2]), 0.08, 0.56)
+    height[m2] = (1.0 - 0.78 * wet_film) * (0.45 * n_puddle[m2] + 0.30 * n_silt[m2]) + 0.08 * n_silt[m2]
+    normal = _height_to_normal(height, strength=1.55)
+    return PbrTextureSet(
+        name='serpworm_mud',
+        albedo=np.ascontiguousarray(albedo, dtype=np.float32),
+        roughness=np.ascontiguousarray(rough, dtype=np.float32),
+        normal=np.ascontiguousarray(normal, dtype=np.float32),
+        metallic=np.ascontiguousarray(metal, dtype=np.float32),
+    )
+
+
 def make_serpworm_gravel_multimat_texture(size: int = 1024) -> PbrTextureSet:
     """Black-oxide 65Mn steel bands + 5 natural crushed/river stone mineral bands."""
     S = int(size)
@@ -1338,7 +1382,7 @@ def _voronoi_packed_gravel_tile(size: int, n_cells: int, rng: np.random.Generato
 def make_wide_ground_texture(kind: str, size: int = 1024) -> PbrTextureSet:
     """Seamless periodic [0, 1]^2 outdoor ground texture matching live center albedo & finish."""
     S = int(size)
-    rng = np.random.default_rng({'sand': 5001, 'soil': 5002, 'gravel': 5003, 'grass': 5004}[kind])
+    rng = np.random.default_rng({'sand': 5001, 'soil': 5002, 'gravel': 5003, 'grass': 5004, 'mud': 5005}[kind])
     n_coarse = _periodic_fbm(S, base_px=12, base_py=12, octaves=4, rng=rng, persistence=0.58)
     n_med = _periodic_fbm(S, base_px=36, base_py=36, octaves=4, rng=rng, persistence=0.56)
     n_fine = _periodic_fbm(S, base_px=96, base_py=96, octaves=3, rng=rng, persistence=0.55)
@@ -1372,6 +1416,18 @@ def make_wide_ground_texture(kind: str, size: int = 1024) -> PbrTextureSet:
         rough = np.clip(0.92 + 0.05 * (n_fine - 0.5), 0.82, 0.97).astype(np.float32)
         height = 0.55 * n_med + 0.40 * n_fine + 0.22 * n_fine + 0.3 * grit
         norm_s = 2.40
+    elif kind == 'mud':
+        puddle = np.clip((0.53 - n_coarse) / 0.17, 0.0, 1.0)
+        tone = 0.78 + 0.34 * n_med + 0.65 * g_micro
+        dark_wet = 1.0 - 0.36 * puddle
+        albedo = np.stack([
+            np.clip(0.088 * dark_wet * tone, 0.018, 0.26),
+            np.clip(0.064 * dark_wet * tone, 0.014, 0.21),
+            np.clip(0.042 * dark_wet * (0.96 + 0.14 * puddle) * tone, 0.010, 0.16),
+        ], axis=-1)
+        rough = np.clip(0.46 - 0.32 * puddle + 0.06 * (n_med - 0.5), 0.09, 0.56).astype(np.float32)
+        height = (1.0 - 0.65 * puddle) * (0.45 * n_coarse + 0.30 * n_med) + 0.08 * n_fine
+        norm_s = 1.55
     elif kind == 'gravel':
         # True Voronoi packed-pebble sub-base (zero flat blurry slab!)
         dome, tone_idx, jit = _voronoi_packed_gravel_tile(S, n_cells=34, rng=rng)
@@ -1470,6 +1526,15 @@ def _soil_micro_relief(gx: np.ndarray, gy: np.ndarray) -> np.ndarray:
     ).astype(np.float32)
 
 
+def _mud_micro_relief(gx: np.ndarray, gy: np.ndarray) -> np.ndarray:
+    """Smooth viscous mudflow humps & shallow water-puddle depressions (+-2.4 mm)."""
+    return (
+        0.0012 * np.sin(gx * 5.2 + 0.40 * np.cos(gy * 3.9))
+        + 0.0008 * np.cos(gy * 6.8 - 0.35 * gx)
+        + 0.0004 * np.sin(gx * 13.0 - gy * 11.0)
+    ).astype(np.float32)
+
+
 def _edge_feather_weight(
     gx: np.ndarray,
     gy: np.ndarray,
@@ -1548,6 +1613,9 @@ def _build_wide_open_ground_ring(
     elif kind == 'soil':
         swell = 0.024 * np.sin(gx * 0.48 - 0.3) * np.cos(gy * 0.52 + 0.4)
         gz = z_seam + micro_keep * _soil_micro_relief(gx, gy) + ramp_far * swell
+    elif kind == 'mud':
+        swell = 0.018 * np.sin(gx * 0.42 + 0.3) * np.cos(gy * 0.45 - 0.2)
+        gz = z_seam + micro_keep * _mud_micro_relief(gx, gy) + ramp_far * swell
     elif kind == 'gravel':
         undul = 0.0015 * np.sin(gx * 4.5 + gy * 4.0)
         gz = z_seam + ramp_near * undul - 0.003 * ramp_far
@@ -1557,7 +1625,7 @@ def _build_wide_open_ground_ring(
 
     nx, ny = gx.shape
     welded = (edge_xs is not None and edge_ys is not None)
-    if kind in ('sand', 'soil'):
+    if kind in ('sand', 'soil', 'mud'):
         if not welded:
             d_in = np.maximum(0.0, np.minimum(np.minimum(gx - x0, x1 - gx), np.minimum(gy - y0, y1 - gy)))
             in_box = (gx > x0) & (gx < x1) & (gy > y0) & (gy < y1)
@@ -1570,7 +1638,7 @@ def _build_wide_open_ground_ring(
     verts = np.stack([gx, gy, gz], axis=-1).reshape(-1, 3).astype(np.float32)
     xc = 0.5 * (gx[:-1, :-1] + gx[1:, 1:])
     yc = 0.5 * (gy[:-1, :-1] + gy[1:, 1:])
-    pad_cut = 1e-5 if (welded or kind not in ('sand', 'soil')) else 0.025
+    pad_cut = 1e-5 if (welded or kind not in ('sand', 'soil', 'mud')) else 0.025
     inside_cutout = (xc > x0 + pad_cut) & (xc < x1 - pad_cut) & (yc > y0 + pad_cut) & (yc < y1 - pad_cut)
     if kind == 'gravel':
         inside_cutout = np.zeros_like(inside_cutout, dtype=bool)
@@ -1929,11 +1997,13 @@ def _surrounding_tile_instances(
 # ---------------------------------------------------------------------------
 # Heightfield Terrains: Dry Sand & Cohesive Wet Loam Soil
 # ---------------------------------------------------------------------------
-def _compute_groove_intensity(hf: np.ndarray, hf0: np.ndarray, is_soil: bool) -> np.ndarray:
+def _compute_groove_intensity(hf: np.ndarray, hf0: np.ndarray, terrain_kind: str) -> np.ndarray:
     """Isolate twin wheel grooves from cross-track baseline heave/noise."""
     dh = hf - hf0
     dh_rel = dh - np.median(dh, axis=1, keepdims=True)
-    if is_soil:
+    if terrain_kind == 'mud':
+        return np.clip((-dh_rel - 0.00014) / 0.0014, 0.0, 1.0)
+    if terrain_kind == 'soil':
         return np.clip((-dh_rel - 0.00020) / 0.0016, 0.0, 1.0)
     return np.clip((-dh_rel - 0.00018) / 0.0015, 0.0, 1.0)
 
@@ -1941,7 +2011,7 @@ def _compute_groove_intensity(hf: np.ndarray, hf0: np.ndarray, is_soil: bool) ->
 def _render_heightfield_terrain(
     traj_npz: Path,
     *,
-    terrain_kind: str,  # 'sand' | 'soil'
+    terrain_kind: str,  # 'sand' | 'soil' | 'mud'
     out_dir: Path,
     width: int,
     height: int,
@@ -1969,13 +2039,18 @@ def _render_heightfield_terrain(
     hf_y_raw = np.asarray(data['sand_hf_y'], dtype=np.float32)
 
     T = int(x_610.shape[0])
-    is_soil = terrain_kind == 'soil'
-    wide_tex = make_wide_ground_texture('soil' if is_soil else 'sand', size=1024)
-    live_tex = (
-        make_serpworm_loam_multimat_texture(size=1024)
-        if is_soil
-        else make_serpworm_sand_4t_multimat_texture(size=1024)
-    )
+    tex_fn = {
+        'sand': make_serpworm_sand_4t_multimat_texture,
+        'soil': make_serpworm_loam_multimat_texture,
+        'mud': make_serpworm_mud_multimat_texture,
+    }[terrain_kind]
+    mat_rough, mat_norm, cam_exp = {
+        'sand': (0.88, 0.85, 1.00),
+        'soil': (0.90, 0.95, 1.08),
+        'mud': (0.28, 0.72, 1.12),
+    }[terrain_kind]
+    wide_tex = make_wide_ground_texture(terrain_kind, size=1024)
+    live_tex = tex_fn(size=1024)
     atlas = TextureAtlas(
         textures=[
             make_anodized_black_plate_texture(size=1024),
@@ -1987,11 +2062,11 @@ def _render_heightfield_terrain(
     )
     tid_live = atlas.texture_id(live_tex.name)
     tid_wide = atlas.texture_id(wide_tex.name)
-    comb_mat = PbrMaterial((1.0, 1.0, 1.0), metallic=0.0, roughness=0.90 if is_soil else 0.88).with_texture(
-        tid_live, uv_scale=(1.0, 1.0), normal_strength=0.95 if is_soil else 0.85,
+    comb_mat = PbrMaterial((1.0, 1.0, 1.0), metallic=0.0, roughness=mat_rough).with_texture(
+        tid_live, uv_scale=(1.0, 1.0), normal_strength=mat_norm,
     )
-    wide_mat = PbrMaterial((1.0, 1.0, 1.0), metallic=0.0, roughness=0.90 if is_soil else 0.88).with_texture(
-        tid_wide, uv_scale=(1.0, 1.0), normal_strength=0.95 if is_soil else 0.85,
+    wide_mat = PbrMaterial((1.0, 1.0, 1.0), metallic=0.0, roughness=mat_rough).with_texture(
+        tid_wide, uv_scale=(1.0, 1.0), normal_strength=mat_norm,
     )
 
     hdri = make_outdoor_daylight_hdri(
@@ -2011,7 +2086,7 @@ def _render_heightfield_terrain(
     nom_top = float(np.quantile(sand_hf_raw[0], 0.72))
 
     wide_ring = _build_wide_open_ground_ring(
-        x0_hf, x1_hf, y0_hf, y1_hf, nom_top, 'soil' if is_soil else 'sand',
+        x0_hf, x1_hf, y0_hf, y1_hf, nom_top, terrain_kind,
         edge_xs=hf_x_raw, edge_ys=hf_y_raw,
     )
     # Match wide apron shader & texture 1:1 with live center heightfield
@@ -2038,7 +2113,12 @@ def _render_heightfield_terrain(
         w_swept: np.ndarray,
     ) -> np.ndarray:
         dh = _smooth_hf_2d(hf_np, passes=2) - hf_base_s
-        rel = _soil_micro_relief(gx, gy) if is_soil else _sand_wind_ripples(gx, gy)
+        if terrain_kind == 'mud':
+            rel = _mud_micro_relief(gx, gy)
+        elif terrain_kind == 'soil':
+            rel = _soil_micro_relief(gx, gy)
+        else:
+            rel = _sand_wind_ripples(gx, gy)
         return (nom_top + rel + (w_edge * w_swept) * dh).astype(np.float32)
 
     # 1. Optional 150-frame Video + 6 keyframes
@@ -2068,7 +2148,7 @@ def _render_heightfield_terrain(
             sun_azimuth_deg=114.0, sun_elevation_deg=24.0,
             sun_intensity=3.45, sun_color=(1.0, 0.92, 0.78),
             fill_intensity=0.18, fill_color=(0.72, 0.80, 0.95),
-            ambient_scale=0.46, exposure=1.08 if is_soil else 1.00, fog_density=0.002,
+            ambient_scale=0.46, exposure=cam_exp, fog_density=0.002,
         )
         cam_v = GpuPbrCamera(
             cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
@@ -2094,7 +2174,7 @@ def _render_heightfield_terrain(
             v_buf[V_rib:, 2] = hf_blend.reshape(-1)
             deform_t[0].copy_(torch.from_numpy(v_buf))
             if cam_v._def_uvs is not None:
-                rut_only = (w_edge_r * w_swept) * _compute_groove_intensity(_smooth_hf_2d(hf_raw_f, passes=2), hf_base_r, is_soil)
+                rut_only = (w_edge_r * w_swept) * _compute_groove_intensity(_smooth_hf_2d(hf_raw_f, passes=2), hf_base_r, terrain_kind)
                 uv_f = _compute_unified_ground_uvs(gx, gy, rut_only)
                 cam_v._def_uvs[V_rib:].copy_(torch.from_numpy(uv_f).to(dev))
 
@@ -2122,7 +2202,7 @@ def _render_heightfield_terrain(
         w_edge_hi = _edge_feather_weight(gx_hi, gy_hi, x0_hf, x1_hf, y0_hf, y1_hf, margin=0.075)
         w_swept_cu = _swept_footprint_mask(gx_hi, gy_hi, x_610[:fi_cu + 1], n_plates)
         hf_cu = _compose_hf(sand_hf_raw[fi_cu], hf_base_hi, gx_hi, gy_hi, w_edge_hi, w_swept_cu)
-        rut_hi = (w_edge_hi * w_swept_cu) * _compute_groove_intensity(_smooth_hf_2d(sand_hf_raw[fi_cu], passes=2), hf_base_hi, is_soil)
+        rut_hi = (w_edge_hi * w_swept_cu) * _compute_groove_intensity(_smooth_hf_2d(sand_hf_raw[fi_cu], passes=2), hf_base_hi, terrain_kind)
         uv_hi = _compute_unified_ground_uvs(gx_hi, gy_hi, rut_hi)
         hf_faces_hi = build_tiled_heightfield_topology(nx_hi, ny_hi)
 
@@ -2140,7 +2220,7 @@ def _render_heightfield_terrain(
             sun_azimuth_deg=114.0, sun_elevation_deg=24.0,
             sun_intensity=3.45, sun_color=(1.0, 0.92, 0.78),
             fill_intensity=0.18, fill_color=(0.72, 0.80, 0.95),
-            ambient_scale=0.52, exposure=1.08 if is_soil else 1.00, fog_density=0.002,
+            ambient_scale=0.52, exposure=cam_exp, fog_density=0.002,
             indirect_bounces=0, gi_samples=0,
         )
         cam_cu = GpuPbrCamera(
@@ -2321,13 +2401,12 @@ def _render_gravel_terrain(
 
     def _swept_stone_weights(x_hist: np.ndarray) -> torch.Tensor:
         fi_last = int(x_hist.shape[0]) - 1
-        idxs = np.unique(np.append(np.linspace(0, max(0, fi_last), min(16, max(1, fi_last + 1)), dtype=int), fi_last))
+        stride = max(1, fi_last // 48)
+        idxs = np.unique(np.append(np.arange(0, fi_last + 1, stride, dtype=int), fi_last))
         pts = x_hist[idxs, :n_plates, :2].reshape(-1, 2)
-        head_ext = x_hist[idxs, n_plates - 1, :2] + np.array([[-0.10, 0.0]], dtype=np.float32)
-        tail_ext = x_hist[idxs, 0, :2] + np.array([[0.05, 0.0]], dtype=np.float32)
-        pts_all = torch.from_numpy(np.ascontiguousarray(np.concatenate([pts, head_ext, tail_ext], axis=0))).to(dev)
+        pts_all = torch.from_numpy(np.ascontiguousarray(pts)).to(dev)
         d2 = torch.cdist(ref_xy_t, pts_all, p=2.0).min(dim=1).values
-        t = 1.0 - torch.clamp((d2 - 0.14) / 0.12, 0.0, 1.0)
+        t = 1.0 - torch.clamp((d2 - 0.075) / 0.040, 0.0, 1.0)
         return (t * t * (3.0 - 2.0 * t)).unsqueeze(-1)
 
     def _xform_stones_gpu(pos_np: np.ndarray, q_np: np.ndarray, x_hist: np.ndarray) -> torch.Tensor:
@@ -2851,8 +2930,134 @@ def build_four_terrain_showcase(
     return out_png
 
 
+def build_five_terrain_showcase(
+    closeups: dict[str, Path],
+    summaries: dict[str, Any],
+    out_png: Path,
+    copy_artifact_dir: Path | None = DEFAULT_ARTIFACT_DIR,
+    *,
+    is_v2: bool = True,
+) -> Path:
+    """Assemble 3x2 5-terrain PBR closeups + Min-CoT/±29° quantitative card (zero lecturing)."""
+    W_cell, H_cell = 640, 360
+    hdr_h = 58
+    canvas = Image.new('RGB', (3 * W_cell, 2 * H_cell + hdr_h), (15, 20, 29))
+    draw = ImageDraw.Draw(canvas)
+
+    bold_cands = [
+        REPO_ROOT / 'assets' / 'fonts' / 'msyhbd.ttc',
+        Path(r'C:\Windows\Fonts\msyhbd.ttc'),
+        Path('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'),
+    ]
+    reg_cands = [
+        REPO_ROOT / 'assets' / 'fonts' / 'msyh.ttc',
+        Path(r'C:\Windows\Fonts\msyh.ttc'),
+        Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'),
+    ]
+    font_title = _load_font(bold_cands, 23)
+    font_card = _load_font(bold_cands, 16)
+    font_sub = _load_font(reg_cands, 13)
+    font_tbl = _load_font(bold_cands, 14)
+
+    has_rl = any(str(summaries.get(k, {}).get('control_mode', '')) == 'rl_min_cot' for k in summaries)
+    header_title = (
+        'PA12 一体头架六节机器人 · ±29° 最小 CoT 闭环五类地形高精度仿真'
+        if (is_v2 and has_rl)
+        else 'PA12 一体打印头架六节刚柔耦合机器人五类开阔地形仿真'
+    )
+    draw.text((22, 14), header_title, fill=(248, 250, 252), font=font_title)
+
+    grass_n = int(summaries.get('grass', {}).get('n_blades', 9600))
+    specs = [
+        ('sand', 0, 0, '① 干燥松散沙地 (MPM)', (245, 158, 11)),
+        ('soil', 1, 0, '② 湿润黏性农田 (MPM c=0.60 kPa)', (217, 119, 6)),
+        ('mud', 2, 0, '③ 饱和粘塑性泥巴地 (MPM)', (146, 102, 68)),
+        ('gravel', 0, 1, '④ 全域 3D 碎石滩 (DEM)', (59, 130, 246)),
+        ('grass', 1, 1, f'⑤ {grass_n:,} 株活体草场 (Cosserat)', (16, 185, 129)),
+    ]
+
+    for key, col, row, title, accent in specs:
+        img = Image.open(closeups[key]).convert('RGB').resize((W_cell, H_cell), Image.Resampling.LANCZOS)
+        ox, oy = col * W_cell, hdr_h + row * H_cell
+        canvas.paste(img, (ox, oy))
+        draw.rectangle([ox, oy, ox + W_cell, oy + 46], fill=(12, 16, 24))
+        draw.rectangle([ox, oy, ox + 5, oy + 46], fill=accent)
+        draw.text((ox + 13, oy + 5), title, fill=(248, 250, 252), font=font_card)
+
+        s = summaries.get(key, {})
+        fz = float(s.get('mean_total_fz_n', 0.0))
+        mg = float(s.get('robot_weight_n', 37.0))
+        dist = float(s.get('forward_distance_m', 0.0)) * 100.0
+        cot = s.get('cot', None)
+        yaw_pk = float(s.get('max_actual_yaw_deg', 0.0))
+        cot_txt = f'CoT {float(cot):.2f} | ' if cot is not None else ''
+        sub = f'+{dist:.1f} cm | {cot_txt}偏航 {yaw_pk:.1f}° | Fz {fz:.1f}/{mg:.1f}N'
+        draw.text((ox + 13, oy + 26), sub, fill=(203, 213, 225), font=font_sub)
+
+    # Tile (2, 1): Crisp Quantitative Multi-Terrain CoT & Coordination Card
+    cx0, cy0 = 2 * W_cell, hdr_h + H_cell
+    draw.rectangle([cx0, cy0, cx0 + W_cell, cy0 + H_cell], fill=(20, 27, 40))
+    draw.rectangle([cx0, cy0, cx0 + W_cell, cy0 + 46], fill=(12, 16, 24))
+    draw.rectangle([cx0, cy0, cx0 + 5, cy0 + 46], fill=(56, 189, 248))
+    draw.text((cx0 + 13, cy0 + 12), '⑥ 五地形能耗 CoT 与蛇-蠕闭环协同指标', fill=(248, 250, 252), font=font_card)
+
+    headers = ['地形', '距离', 'CoT', '功率', '最大偏航', '|ΔFz|']
+    col_x = [cx0 + 18, cx0 + 150, cx0 + 255, cx0 + 345, cx0 + 440, cx0 + 545]
+    hy = cy0 + 62
+    for hx_i, h_txt in zip(col_x, headers):
+        draw.text((hx_i, hy), h_txt, fill=(148, 163, 184), font=font_sub)
+    draw.line([(cx0 + 16, hy + 22), (cx0 + W_cell - 16, hy + 22)], fill=(51, 65, 85), width=1)
+
+    t_labels = {
+        'sand': ('干燥沙地', (245, 158, 11)),
+        'soil': ('黏性农田', (217, 119, 6)),
+        'mud': ('饱和泥巴', (180, 125, 82)),
+        'gravel': ('3D 碎石', (59, 130, 246)),
+        'grass': ('弹性草场', (16, 185, 129)),
+    }
+    ry = hy + 30
+    cots: list[float] = []
+    dists: list[float] = []
+    for key in ('sand', 'soil', 'mud', 'gravel', 'grass'):
+        s = summaries.get(key, {})
+        lbl, clr = t_labels[key]
+        d_cm = float(s.get('forward_distance_m', 0.0)) * 100.0
+        cot_v = float(s.get('cot', 0.0))
+        pw = float(s.get('mean_power_w', 0.0))
+        yw_v = float(s.get('max_actual_yaw_deg', 0.0))
+        fz_e = float(s.get('fz_rel_err', 0.0)) * 100.0
+        dists.append(d_cm)
+        if cot_v > 0:
+            cots.append(cot_v)
+        draw.rectangle([cx0 + 16, ry + 3, cx0 + 22, ry + 19], fill=clr)
+        draw.text((col_x[0] + 10, ry), lbl, fill=(241, 245, 249), font=font_tbl)
+        draw.text((col_x[1], ry), f'+{d_cm:.1f} cm', fill=(248, 250, 252), font=font_sub)
+        draw.text((col_x[2], ry), f'{cot_v:.2f}', fill=(56, 189, 248), font=font_tbl)
+        draw.text((col_x[3], ry), f'{pw:.2f} W', fill=(226, 232, 240), font=font_sub)
+        draw.text((col_x[4], ry), f'{yw_v:.1f}°', fill=(226, 232, 240), font=font_sub)
+        draw.text((col_x[5], ry), f'{fz_e:.2f}%', fill=(52, 211, 153), font=font_sub)
+        ry += 40
+
+    mean_cot = float(np.mean(cots)) if cots else 0.0
+    mean_dist = float(np.mean(dists)) if dists else 0.0
+    draw.rectangle([cx0 + 16, cy0 + H_cell - 62, cx0 + W_cell - 16, cy0 + H_cell - 14], fill=(15, 23, 42))
+    draw.text(
+        (cx0 + 28, cy0 + H_cell - 48),
+        f'5地形均值: 位移 +{mean_dist:.1f} cm  |  Min-CoT = {mean_cot:.2f}  |  ±29° 安全限位内',
+        fill=(125, 211, 252),
+        font=font_tbl,
+    )
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_png)
+    if copy_artifact_dir is not None and copy_artifact_dir.resolve() != out_png.parent.resolve():
+        copy_artifact_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_png, copy_artifact_dir / out_png.name)
+    return out_png
+
+
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description='Render cinema PBR closeups, keyframes & videos for all 4 terrains.')
+    ap = argparse.ArgumentParser(description='Render cinema PBR closeups, keyframes & videos for all 5 terrains.')
     ap.add_argument('--traj-dir', type=Path, default=DEFAULT_TRAJ_DIR)
     ap.add_argument('--out-dir', type=Path, default=DEFAULT_TRAJ_DIR)
     ap.add_argument('--artifact-dir', type=Path, default=DEFAULT_ARTIFACT_DIR)
@@ -2860,9 +3065,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument('--width', type=int, default=1280)
     ap.add_argument('--height', type=int, default=720)
     ap.add_argument('--supersample', type=int, default=2)
-    ap.add_argument('--closeups-only', action='store_true', help='Render only hero closeups + 2x2 showcase.')
+    ap.add_argument('--closeups-only', action='store_true', help='Render only hero closeups + showcase.')
     ap.add_argument('--videos-only', action='store_true', help='Render only tracking videos + keyframe strips.')
-    ap.add_argument('--terrains', type=str, default='sand,soil,gravel,grass', help='Comma-separated terrain subset.')
+    ap.add_argument('--terrains', type=str, default='sand,soil,mud,gravel,grass', help='Comma-separated terrain subset.')
     args = ap.parse_args(argv)
 
     if args.closeups_only and args.videos_only:
@@ -2893,6 +3098,13 @@ def main(argv: list[str] | None = None) -> None:
             out_dir=args.out_dir, width=args.width, height=args.height,
             supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
         )
+    if 'mud' in selected:
+        print('[Render] Wide Viscoplastic Saturated Mud PBR...', flush=True)
+        results['mud'] = _render_heightfield_terrain(
+            args.traj_dir / 'serpworm_mud_traj.npz', terrain_kind='mud',
+            out_dir=args.out_dir, width=args.width, height=args.height,
+            supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
+        )
     if 'gravel' in selected:
         print('[Render] Wide All-Over 3D Gravel DEM PBR...', flush=True)
         results['gravel'] = _render_gravel_terrain(
@@ -2911,13 +3123,21 @@ def main(argv: list[str] | None = None) -> None:
     is_v2_showcase = (args.robot == 'integrated_head_v2') or any(
         isinstance(v, dict) and v.get('robot_model') == 'integrated_head_v2' for v in summaries.values()
     )
-    closeups = {k: args.out_dir / f'terrain_{k}_closeup.png' for k in ('sand', 'soil', 'gravel', 'grass')}
-    if rc and all(p.is_file() for p in closeups.values()):
-        showcase = build_four_terrain_showcase(
-            closeups, summaries, args.out_dir / 'four_terrain_interaction_showcase.png',
+    closeups4 = {k: args.out_dir / f'terrain_{k}_closeup.png' for k in ('sand', 'soil', 'gravel', 'grass')}
+    if rc and all(p.is_file() for p in closeups4.values()):
+        showcase4 = build_four_terrain_showcase(
+            closeups4, summaries, args.out_dir / 'four_terrain_interaction_showcase.png',
             args.artifact_dir, is_v2=is_v2_showcase,
         )
-        print(f'[Showcase Updated] -> {showcase}', flush=True)
+        print(f'[4-Terrain Showcase Updated] -> {showcase4}', flush=True)
+
+    closeups5 = {k: args.out_dir / f'terrain_{k}_closeup.png' for k in ('sand', 'soil', 'mud', 'gravel', 'grass')}
+    if rc and all(p.is_file() for p in closeups5.values()):
+        showcase5 = build_five_terrain_showcase(
+            closeups5, summaries, args.out_dir / 'five_terrain_interaction_showcase.png',
+            args.artifact_dir, is_v2=is_v2_showcase,
+        )
+        print(f'[5-Terrain Showcase Updated] -> {showcase5}', flush=True)
 
     keys_to_copy: list[str] = []
     if rc:

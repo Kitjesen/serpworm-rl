@@ -477,6 +477,9 @@ extern "C" __global__ void grass_rootmat_soil_kernel(
             }} else if (ly <= EPS_SAFE) {{
                 fy_t = R(0.0);
                 fx_t = r_clamp(fx_t, -lx, lx);
+            }} else if (lx < R(0.25) * ly) {{
+                fx_t = r_clamp(fx_t, -lx, lx);
+                fy_t = r_clamp(fy_t, -ly, ly);
             }} else {{
                 real_t rx = fx_t / lx, ry = fy_t / ly;
                 real_t r2 = rx * rx + ry * ry;
@@ -974,8 +977,12 @@ extern "C" __global__ void grass_blades_kernel(
 
         real_t nvx = (dpvx + dt_sub * inv_I * (Qx[k] - kj * ex)) / denom;
         real_t nvy = (dpvy + dt_sub * inv_I * (Qy[k] - kj * ey)) / denom;
+        nvx = r_isfinite(nvx) ? r_clamp(nvx, R(-45.0), R(45.0)) : R(0.0);
+        nvy = r_isfinite(nvy) ? r_clamp(nvy, R(-45.0), R(45.0)) : R(0.0);
         real_t npx = dpx + dt_sub * nvx;
         real_t npy = dpy + dt_sub * nvy;
+        if (!r_isfinite(npx)) npx = natx;
+        if (!r_isfinite(npy)) npy = naty;
 
         // Mild plastic creasing past yield threshold (capped so grass rebounds strongly behind wheels)
         if (plastic_gain > R(0.0)) {{
@@ -1139,7 +1146,7 @@ class GrassTurfGpuSolver:
         src = _generate_grass_cuda_source(self.M, use_fp64)
         self._mod = _compile_continuum_module(
             src,
-            'fg_grass_v1',
+            'fg_grass_v2',
             use_fp64=use_fp64,
             kernel_names=('grass_rootmat_soil_kernel', 'grass_blades_kernel'),
         )
