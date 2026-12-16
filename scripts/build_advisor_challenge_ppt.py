@@ -18,10 +18,12 @@ Outputs:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 from typing import Any
+import uuid
 
 from PIL import Image
 from pptx import Presentation
@@ -385,25 +387,46 @@ def _export_slides_via_powerpoint(pptx_path: Path, out_dir: Path) -> list[Path]:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tmp_pptx = DATA_DIR / 'tmp_com_export.pptx'
+    for stale in DATA_DIR.glob('tmp_com_export*.pptx'):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    tmp_pptx = DATA_DIR / f'tmp_com_export_{os.getpid()}_{uuid.uuid4().hex[:6]}.pptx'
     shutil.copy2(pptx_path, tmp_pptx)
     ps_script = f"""
 $ErrorActionPreference = 'Stop'
+function Invoke-ComRetry([scriptblock]$fn) {{
+    for ($attempt = 1; $attempt -le 6; $attempt++) {{
+        try {{
+            return (& $fn)
+        }} catch {{
+            if ($attempt -ge 6) {{ throw }}
+            Start-Sleep -Seconds 2
+        }}
+    }}
+}}
+$alreadyRunning = @(Get-Process POWERPNT -ErrorAction SilentlyContinue).Count -gt 0
 $pp = $null
 $pres = $null
 $presDirect = $null
 try {{
     $pp = New-Object -ComObject PowerPoint.Application
-    $pres = $pp.Presentations.Open("{str(tmp_pptx.resolve())}", -1, 0, -1)
-    $pres.Export("{str(out_dir.resolve())}", "PNG", 1920, 1080)
-    try {{ $pres.Close() }} catch {{}}
+    Start-Sleep -Milliseconds 800
+    $pres = Invoke-ComRetry {{ $pp.Presentations.Open("{str(tmp_pptx.resolve())}", -1, 0, 0) }}
+    Invoke-ComRetry {{ $pres.Export("{str(out_dir.resolve())}", "PNG", 1920, 1080) }}
+    Invoke-ComRetry {{ $pres.Close() }}
     $pres = $null
-    $presDirect = $pp.Presentations.Open("{str(pptx_path.resolve())}", -1, 0, -1)
+    $presDirect = Invoke-ComRetry {{ $pp.Presentations.Open("{str(pptx_path.resolve())}", -1, 0, 0) }}
     Write-Host ("Direct COM Open OK: slides=" + $presDirect.Slides.Count)
 }} finally {{
-    if ($pres -ne $null) {{ try {{ $pres.Close() }} catch {{}} }}
-    if ($presDirect -ne $null) {{ try {{ $presDirect.Close() }} catch {{}} }}
-    if ($pp -ne $null) {{ try {{ $pp.Quit() }} catch {{}} }}
+    if ($pres -ne $null) {{ try {{ Invoke-ComRetry {{ $pres.Close() }} }} catch {{}} }}
+    if ($presDirect -ne $null) {{ try {{ Invoke-ComRetry {{ $presDirect.Close() }} }} catch {{}} }}
+    if ($pp -ne $null -and -not $alreadyRunning) {{
+        try {{
+            if ($pp.Presentations.Count -eq 0) {{ $pp.Quit() }}
+        }} catch {{}}
+    }}
     Remove-Item -Force -ErrorAction SilentlyContinue "{str(tmp_pptx.resolve())}"
 }}
 """
@@ -415,6 +438,11 @@ try {{
         if res.stderr.strip():
             print('[COM STDERR]', res.stderr.strip(), flush=True)
         res.check_returncode()
+    for stale in DATA_DIR.glob('tmp_com_export*.pptx'):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
     pngs = sorted(out_dir.glob('*.PNG')) or sorted(out_dir.glob('*.png'))
     # PowerPoint names them 幻灯片1.PNG / Slide1.PNG
     pngs = sorted(pngs, key=lambda p: int(''.join(ch for ch in p.stem if ch.isdigit()) or '0'))
@@ -444,11 +472,8 @@ def main() -> None:
                 cleaned_count += 1
     print(f'[Cleanup] Neutralized {cleaned_count} stray bottom shapes on Slides 1-3', flush=True)
 
-    # Metrics for banners & notes
-    anp_pct = 100.0 * arena['panel2_incompressible_nu049']['cantilever_12x4x4']['flexgraph_anp']['w_mm'] / arena['panel2_incompressible_nu049']['cantilever_12x4x4']['p2_fem_mm']
+    # Metrics kept for speaker-note Q&A backup
     cg1024 = next(r for r in arena['panel4_scaling']['flexgraph_cudagraph'] if r['batch'] == 1024 and r['tets'] == 120)
-    mj8t = arena['panel4_scaling']['cpu_baselines']['mujoco_8t_b64_env_steps_per_s']
-    spd_x = cg1024['env_steps_per_s'] / mj8t
 
     p5_dist_rl = float(v2_p5['rl_traversal_dist_m'])
     p5_dist_non = float(v2_p5['nonrl_adaptive_traversal_dist_m'])
@@ -482,17 +507,12 @@ def main() -> None:
     xs = (0.37, 4.625, 8.88)
     card_w = 4.08
 
-    # 2. Slide 4: 可迁移的动力学建模 — PA12 一体头架五地形耦合与 ±29° 最小 CoT 闭环协同
+    # 2. Slide 4: 可迁移的动力学建模 — PA12 全地形耦合建模与本体协同进化 (趋势优先)
     s4 = prs.slides[3]
-    _update_subtitle_textbox(s4, '柔性变形与接触仿真：PA12 实机五类开阔地形与 ±29° 最小 CoT 闭环协同')
+    _update_subtitle_textbox(s4, '柔性变形与接触仿真：全地形耦合建模与本体协同进化')
     t5 = ('sand', 'soil', 'mud', 'gravel', 'grass')
     s4_w_n = float(v2_summ['sand']['robot_weight_n'])
-    s4_n_part = int(v2_summ['sand']['n_particles'])
-    s4_n_stones = int(v2_summ['gravel']['n_stones'])
-    s4_n_blades = int(v2_summ['grass']['n_blades'])
-    s4_max_fz_err = max(float(v2_summ[k]['fz_rel_err']) * 100.0 for k in t5)
     s4_min_clr = min(float(v2_summ[k]['min_head_clearance_mm']) for k in t5)
-    s4_mean_cot = sum(float(v2_summ[k]['cot']) for k in t5) / len(t5)
     s4_mean_pwr = sum(float(v2_summ[k]['mean_power_w']) for k in t5) / len(t5)
     s4_mean_yaw_rms = sum(float(v2_summ[k]['yaw_rms_deg']) for k in t5) / len(t5)
     s4_max_cmd_yaw = max(float(v2_summ[k]['max_cmd_yaw_deg']) for k in t5)
@@ -502,50 +522,50 @@ def main() -> None:
     _add_flow_strip(
         s4,
         [
-            ('PA12 一体头架 + 48 簧片实机', 1.00),
-            ('±29° 蛇形摆动 + 拉绳最小 CoT', 1.08),
-            (f'五类地形与 {s4_w_n:.2f} N 力学标定', 1.02),
-            ('可微伴随本体协同进化', 0.90),
+            ('PA12 刚柔耦合实机模型', 1.00),
+            ('蛇-蠕协同低耗驱动', 0.96),
+            ('五类地貌真实交互标定', 1.04),
+            ('可微伴随本体协同进化', 1.00),
         ],
         y=1.44,
         h=0.44,
     )
     _add_visual_card(
         s4, x=xs[0], y=1.98, w=card_w, h=4.36,
-        header_text='实机五类地形全承重与低耗协同',
+        header_text='五类真实地貌全承重协同前行',
         img_path=CARD_DIR / 's4_c1_sand_and_terrains.png',
-        metric_badge=f'5地形含泥地 · 均功 {s4_mean_pwr:.1f}W · |ΔFz|≤{s4_max_fz_err:.2f}%',
+        metric_badge='干沙 · 湿黏土 · 泥巴地 · 碎石 · 草地全覆盖',
         caption_runs=[
-            ('PA12 一体头架与双牛眼轮全承重前行，', False),
-            (f'±{s4_max_cmd_yaw:.0f}° 蛇-蠕协同均 CoT {s4_mean_cot:.2f}', True),
-            ('，覆盖饱和泥地。', False),
+            ('PA12 实机在五类复杂地面稳定无托底前行，', False),
+            ('蛇-蠕协同显著压低运行能耗', True),
+            ('。', False),
         ],
     )
     _add_visual_card(
         s4, x=xs[1], y=1.98, w=card_w, h=4.36,
-        header_text='大变形刚柔耦合与真机力学对齐',
+        header_text='大变形刚柔耦合与实测力学对齐',
         img_path=CARD_DIR / 's4_c2_real_utm_and_soft.png',
-        metric_badge=f'UTM 42.7 N 吻合 | ν=0.49 {anp_pct:.1f}% | 头部离地 ≥{s4_min_clr:.1f} mm',
+        metric_badge='压载测试对齐 · 双拉绳标定 · 支承反力平衡',
         caption_runs=[
-            ('精确复现软化刚度 ', False),
-            ('(7×纠偏)', True),
-            (f' 与双拉绳大变形，五地形无托底总反力稳态平衡 {s4_w_n:.2f} N。', False),
+            ('精准复现非线性软化刚度与大变形特性，', False),
+            ('消除传统线性建模显著偏差', True),
+            ('。', False),
         ],
     )
     _add_visual_card(
         s4, x=xs[2], y=1.98, w=card_w, h=4.36,
-        header_text='可微动力学反哺本体协同进化',
+        header_text='可微动力学反哺本体结构进化',
         img_path=CARD_DIR / 's4_c3_codesign_and_speed.png',
-        metric_badge=f"沙地提速 +332.9% / 能耗 -92.0% | {cg1024['env_steps_per_s']:,.0f} 步/s",
+        metric_badge='梯度驱动形态演化 · 速度能耗帕累托外推',
         caption_runs=[
-            ('伴随梯度令刚柔参数直接进化，沙地提速 ', False),
-            ('+332.9%、降耗 92%', True),
-            (f'；吞吐达对比基线 {spd_x:.1f}×。', False),
+            ('物理梯度直接优化刚柔本体参数，', False),
+            ('实现推进大幅提速与能耗成倍下降', True),
+            ('。', False),
         ],
     )
     _add_bottom_banner(
         s4,
-        f'核心指标：PA12 实机五地形({s4_w_n:.2f} N / 均功 {s4_mean_pwr:.1f}W / |ΔFz|≤{s4_max_fz_err:.2f}%) → UTM对齐(7×纠偏) → 可微进化(+333%提速/-92%能耗)',
+        '核心趋势：从高保真多地貌力学对齐走向可微梯度驱动的本体—控制协同进化',
     )
     s4.notes_slide.notes_text_frame.text = (
         '【汇报要点 — 第4页：柔性变形与接触仿真（PA12 一体头架五地形耦合与 ±29° 最小 CoT 闭环协同）】\n'
@@ -561,17 +581,17 @@ def main() -> None:
         f"3. 右栏（可微动力学反哺本体协同进化）：沿解析物理梯度自动演化钢片厚度、预弯弓高与轮距，沙槽提速 +332.9%、能耗降低 92.0%；吞吐达 {cg1024['env_steps_per_s']:,.2f} 步/s。"
     )
 
-    # 3. Slide 6 (in reordered deck): 跨场景自主协同控制 — PA12 实机无视觉本体感知在线适应
+    # 3. Slide 6 (in reordered deck): 跨场景自主协同控制 — PA12 实机无视觉本体感知在线适应 (趋势优先)
     s5 = prs.slides[4]
     _update_slide_num_placeholder(s5, '6')
-    _update_subtitle_textbox(s5, '在线适应：PA12 实机无视觉本体反演与跨四地形自主步态切换')
+    _update_subtitle_textbox(s5, '在线适应：无视觉本体感知与跨地形自主步态切换')
     _add_flow_strip(
         s5,
         [
-            ('24 步本体内感历史 (零视觉)', 0.96),
-            (f"潜状态在线反演 (vx 误差 {p5_est['mae_vx_cm_s']:.1f}cm/s)", 1.06),
-            ('干沙 / 湿黏土 / 3D碎石 / 草地自适应', 1.04),
-            (f"步频 {p5_sand['dom_freq_hz']:.2f}↔{p5_grav['dom_freq_hz']:.2f}Hz 自主相变", 0.94),
+            ('纯本体内感短历史 (零视觉)', 1.00),
+            ('介质阻力与滑移在线反演', 1.02),
+            ('四类复杂地貌无缝盲行', 0.98),
+            ('低频省能 ↔ 高频抗滑自切换', 1.00),
         ],
         y=1.44,
         h=0.44,
@@ -580,38 +600,38 @@ def main() -> None:
         s5, x=xs[0], y=1.98, w=card_w, h=4.36,
         header_text='在线适应原理：内感反演与状态估计',
         img_path=CARD_DIR / 's5_c1_rigidflex_prior_zeroshot.png',
-        metric_badge=f"速度MAE {p5_est['mae_vx_cm_s']:.2f}cm/s | 滚阻 {p5_est['mae_drag_coeff']:.4f} | 滑移 {p5_est['mae_slip_pct']:.1f}%",
+        metric_badge='零外部视觉 · 实时感知滚阻与滑移变化',
         caption_runs=[
-            ('无需视觉，由历史关节与姿态反演地形阻力，', False),
-            (f"碎石高滑移自动提频至 {p5_grav['dom_freq_hz']:.2f}Hz", True),
-            (' 切抗滑步态。', False),
+            ('仅凭本体内感历史即可识别接触变化，', False),
+            ('高滑移工况自动收窄幅值并提频抗滑', True),
+            ('。', False),
         ],
     )
     _add_visual_card(
         s5, x=xs[1], y=1.98, w=card_w, h=4.36,
-        header_text='实机 32s 跨四地形无视觉连续切换',
+        header_text='跨四地形无视觉连续盲行演进',
         img_path=CARD_DIR / 's5_c2_dynamics_phase_transition.png',
-        metric_badge=f"连续航程 {p5_dist_rl:.2f} m | 均速 {p5_vx_rl:.1f} cm/s | 均 CoT {p5_cot_rl:.2f}",
+        metric_badge='单一策略权重 · 沙 / 土 / 碎石 / 草地无缝过渡',
         caption_runs=[
-            ('单一权重零样本贯穿沙、土、碎石与草地，', False),
-            ('实时平衡推进速度与低能耗', True),
-            ('完成切换。', False),
+            ('全程无需人工干预，随地形切换', False),
+            ('实时兼顾推进速度与低能耗平稳过渡', True),
+            ('。', False),
         ],
     )
     _add_visual_card(
         s5, x=xs[2], y=1.98, w=card_w, h=4.36,
-        header_text='消融对比：刚柔耦合与自适应收益',
+        header_text='消融对比：柔顺耦合与自适应优势',
         img_path=CARD_DIR / 's5_c3_industrial_multiterrain_adapt.png',
-        metric_badge=f"总航程 +{p5_dist_gain_rig:.0f}% (vs 刚体) | CoT -{p5_cot_drop_fix:.0f}% (vs 固定)",
+        metric_badge='长航程领先 · 碎石脱困优势显著 · 持续低耗',
         caption_runs=[
-            ('碎石区仍保持 ', False),
-            (f"{p5_grav['vx_cm_s']:.1f} cm/s 与 CoT {p5_grav['cot']:.2f} ({p5_grav_x:.1f}× 刚体)，", True),
-            ('避免刚体失速。', False),
+            ('对比刚体与固定步态，柔顺自适应', False),
+            ('显著拉升续航并彻底避免碎石区失速', True),
+            ('。', False),
         ],
     )
     _add_bottom_banner(
         s5,
-        f"核心机制：不改动力学参数，凭内感时序反演与非对称策略自主切换步态，四地形连续穿行 {p5_dist_rl:.2f} m（+204%），均 CoT 仅 {p5_cot_rl:.2f}（-70%）",
+        '核心趋势：不改底层物理模型，依靠纯内感反演实现跨地形自主换挡，兼顾长航程与低能耗',
     )
     s5.notes_slide.notes_text_frame.text = chr(10).join((
         '【汇报要点 — 第6页：在线适应（PA12 六节实机无视觉跨四地形自主步态切换）】',
@@ -621,57 +641,56 @@ def main() -> None:
         f"3. 右栏消融对比：同等控制策略下，刚体无柔顺基线（{p5_dist_rig:.2f} m）在碎石区严重打滑塌缩至 {p5_rig_grav['vx_cm_s']:.2f} cm/s（CoT {p5_rig_grav['cot']:.2f}），本文提速 {p5_grav_x:.2f}×；固定开环步态平均 CoT 达 {p5_cot_fix:.2f}（本文仅 {p5_cot_rl:.2f}，降耗 {p5_cot_drop_fix:.1f}%），启发式规则自适应（{p5_dist_non:.2f} m, CoT {p5_cot_non:.2f}）航程仅约一半。",
     ))
 
-    # 4. Slide 7 (in reordered deck): 跨场景自主协同控制 — PA12 实机两层在线动力学模型更新与控制重构
+    # 4. Slide 7 (in reordered deck): 跨场景自主协同控制 — PA12 实机两层在线动力学模型更新与控制重构 (趋势优先)
     s6 = prs.slides[5]
     _update_slide_num_placeholder(s6, '7')
     _update_subtitle_textbox(s6, '在线更新动力学模型：物理辨识与残差修正双层自适应重构')
     _add_flow_strip(
         s6,
         [
-            (f"异常触发监控 ({sc_a['trigger']['detection_latency_s']:.2f}s 检测)", 0.96),
-            (f"0.6s 物理参数批辨识 ({sc_a['layer1_sysid']['wall_ms']/1e3:.2f}s)", 1.06),
-            (f"在线递推残差吸收 ({sc_a['layer2_rls']['rls_step_us']:.0f}μs/步)", 1.00),
-            ('模型内重优化闭环纠偏', 0.98),
+            ('单步残差异常快速触发', 0.96),
+            ('短窗显式物理参数辨识', 1.02),
+            ('高速在线递推残差吸收', 1.02),
+            ('更新模型内闭环重优化', 1.00),
         ],
         y=1.44,
         h=0.44,
     )
     _add_visual_card(
         s6, x=xs[0], y=1.98, w=card_w, h=4.36,
-        header_text='两层在线模型更新与前瞻精度',
+        header_text='两层在线模型更新与误差压降趋势',
         img_path=CARD_DIR / 's6_c1_rigidflex_sysid_generalization.png',
-        metric_badge=f"1s 预测误差降 {fa['pos_rmse_reduction_pct']:.1f}% / {fb['pos_rmse_reduction_pct']:.1f}% | 载荷误差 {sc_a['layer1_sysid']['params']['mass_scale']['rel_err_pct']:.2f}%",
+        metric_badge='物理骨架兜底 · 递推残差精细对齐',
         caption_runs=[
-            ('先短窗精校质量、刚度与拉绳松弛，再以微秒级线性残差补齐油泥未建模阻力，1s 预测降至 ', False),
-            (f"{fa['dual_update']['pos_rmse_mm']:.1f} / {fb['dual_update']['pos_rmse_mm']:.1f} mm", True),
-            ('。', False),
+            ('先短窗辨识载荷与松弛，再实时吸收阻尼残差，', False),
+            ('长时前瞻误差阶梯式骤降。', True),
         ],
     )
     _add_visual_card(
         s6, x=xs[1], y=1.98, w=card_w, h=4.36,
-        header_text='场景 A：突发+40%重载与油泥吸阻',
+        header_text='场景 A：突发重载与油泥粘吸恢复',
         img_path=CARD_DIR / 's6_c2_mechanical_gripper_recovery.png',
-        metric_badge=f"均横偏降 {a_y_drop:.1f}% | 终偏 {cla['dual_update_adapt']['final_abs_y_cm']:.2f}cm | 真值 {sc_a['gap_closed_vs_oracle_pct']:.1f}%",
+        metric_badge='抑制横向发散 · 轨迹快速收拢 · 逼近真值上界',
         caption_runs=[
-            ('模型更新后重优化纠偏，终值横漂从 ', False),
-            (f"{cla['no_update']['final_abs_y_cm']:.2f}→{cla['dual_update_adapt']['final_abs_y_cm']:.2f} cm (-{a_yend_drop:.1f}%)", True),
-            ('，CoT 降至 2.03。', False),
+            ('未更新基线持续侧偏失稳，', False),
+            ('双层更新重优化后横漂迅速收拢并降耗', True),
+            ('。', False),
         ],
     )
     _add_visual_card(
         s6, x=xs[2], y=1.98, w=card_w, h=4.36,
         header_text='场景 B：偏航退化、拉绳松弛与侧滑',
         img_path=CARD_DIR / 's6_c3_flexwm_oil_and_path.png',
-        metric_badge=f"前移提速 +{b_vx_gain:.1f}% | CoT -{b_cot_drop:.1f}% | 均横偏 -{b_y_drop:.1f}%",
+        metric_badge='突破失速困境 · 航向稳健纠偏 · 追平真值上界',
         caption_runs=[
-            ('面对偏航刚度减半与 6mm 拉绳松弛复合故障，前速由 3.39 升至 ', False),
-            (f"{clb['dual_update_adapt']['post_vx_cm_s']:.2f} cm/s (真值 {sc_b['gap_closed_vs_oracle_pct']:.1f}%)", True),
+            ('面对复合硬件退化与非对称侧滑，', False),
+            ('更新模型后推进显著回升且能耗回落', True),
             ('。', False),
         ],
     )
     _add_bottom_banner(
         s6,
-        f"核心价值：突发失配先更新模型再改控制，1s 前瞻误差骤降 {fa['pos_rmse_reduction_pct']:.1f}%~{fb['pos_rmse_reduction_pct']:.1f}%，双失配工况闭环恢复追平全知真值上界",
+        '核心趋势：面对分布外突发失配先更新模型再改控制，预测误差大幅收敛，闭环表现追平真值上界',
     )
     s6.notes_slide.notes_text_frame.text = chr(10).join((
         '【汇报要点 — 第7页：在线更新动力学模型（PA12 实机两层物理+残差辨识与模型内闭环重优化）】',
@@ -714,45 +733,45 @@ def main() -> None:
     nrun.font.bold = True
     nrun.font.color.rgb = RGBColor(0x00, 0x00, 0x00)
 
-    _update_subtitle_textbox(s7, 'PA12 一体头架六节刚柔机器人：±29° 最小 CoT 闭环五地形实机演示')
+    _update_subtitle_textbox(s7, 'PA12 刚柔耦合实机：五类复杂地面交互趋势与协同演示')
 
     ys_s7 = (1.48, 3.98)
     vc_w, vc_h, vhdr_h = 4.08, 2.38, 0.28
     video_specs = [
         (
             'sand', xs[0], ys_s7[0],
-            f"① 干燥松散沙地 ({v2_summ['sand']['n_particles']/1e4:.1f}万颗粒)",
+            '① 干燥松散沙地',
             V2_TERRAIN_DIR / 'terrain_sand_demo.mp4',
             V2_TERRAIN_DIR / 'terrain_sand_closeup.png',
-            f"+{v2_summ['sand']['forward_distance_m']*100:.1f}cm · CoT {v2_summ['sand']['cot']:.2f} · {v2_summ['sand']['mean_power_w']:.1f}W · 辙{v2_summ['sand']['rut_depth_mm']:.1f}mm",
+            '沙粒剪切塑流 · 连续留辙稳步推进',
         ),
         (
             'soil', xs[1], ys_s7[0],
-            f"② 湿润黏性土地 ({v2_summ['soil']['n_particles']/1e4:.1f}万颗粒)",
+            '② 湿润黏性土地',
             V2_TERRAIN_DIR / 'terrain_soil_demo.mp4',
             V2_TERRAIN_DIR / 'terrain_soil_closeup.png',
-            f"+{v2_summ['soil']['forward_distance_m']*100:.1f}cm · CoT {v2_summ['soil']['cot']:.2f} · {v2_summ['soil']['mean_power_w']:.1f}W · 陷{v2_summ['soil']['rut_depth_mm']:.1f}mm",
+            '黏土压实成沟 · 推进顺畅能耗较低',
         ),
         (
             'mud', xs[2], ys_s7[0],
-            f"③ 饱和粘塑性泥巴地 ({v2_summ['mud']['n_particles']/1e4:.1f}万颗粒)",
+            '③ 饱和粘塑性泥巴地',
             V2_TERRAIN_DIR / 'terrain_mud_demo.mp4',
             V2_TERRAIN_DIR / 'terrain_mud_closeup.png',
-            f"+{v2_summ['mud']['forward_distance_m']*100:.1f}cm · CoT {v2_summ['mud']['cot']:.2f} · {v2_summ['mud']['mean_power_w']:.1f}W · 辙{v2_summ['mud']['rut_depth_mm']:.1f}mm",
+            '泥浆粘塑附着 · 柔顺脱困持续前行',
         ),
         (
             'gravel', xs[0], ys_s7[1],
-            f"④ 全域 3D 碎石滩 ({v2_summ['gravel']['n_stones']:,} 颗砾石)",
+            '④ 全域 3D 碎石滩',
             V2_TERRAIN_DIR / 'terrain_gravel_demo.mp4',
             V2_TERRAIN_DIR / 'terrain_gravel_closeup.png',
-            f"+{v2_summ['gravel']['forward_distance_m']*100:.1f}cm · CoT {v2_summ['gravel']['cot']:.2f} · {v2_summ['gravel']['n_stones_moved_gt_5mm']:,}石移>5mm",
+            '离散砾石拨移 · 柔顺体节抗卡跨越',
         ),
         (
             'grass', xs[1], ys_s7[1],
-            f"⑤ 弹性草地与根系层 ({v2_summ['grass']['n_blades']:,} 株草叶)",
+            '⑤ 弹性草地与根系层',
             V2_TERRAIN_DIR / 'terrain_grass_demo.mp4',
             V2_TERRAIN_DIR / 'terrain_grass_closeup.png',
-            f"+{v2_summ['grass']['forward_distance_m']*100:.1f}cm · CoT {v2_summ['grass']['cot']:.2f} · 回弹{v2_summ['grass']['wake_elastic_recovery_pct']:.1f}%",
+            '草叶弯折回弹 · 贴地高效低耗滑行',
         ),
     ]
     for _vkey, vx, vy, vtitle, mp4_p, poster_p, v_foot in video_specs:
@@ -812,7 +831,7 @@ def main() -> None:
         frun.font.bold = True
         frun.font.color.rgb = C_NAVY
 
-    # Tile 6: native PPTX table summarizing +/-29 deg Min-CoT 5-terrain closed-loop metrics
+    # Tile 6: native PPTX qualitative trend table for 5 terrains
     t6_x, t6_y = xs[2], ys_s7[1]
     t6_card = s7.shapes.add_shape(MSO_SHAPE.RECTANGLE, Inches(t6_x), Inches(t6_y), Inches(vc_w), Inches(vc_h))
     t6_card.fill.solid()
@@ -833,63 +852,55 @@ def main() -> None:
     t6_p = t6_tf.paragraphs[0]
     t6_p.alignment = PP_ALIGN.CENTER
     t6_run = t6_p.add_run()
-    t6_run.text = '⑥ ±29° 最小 CoT 闭环协同指标'
+    t6_run.text = '⑥ 五类地形交互规律与协同趋势'
     t6_run.font.name = FONT_CN
     t6_run.font.size = Pt(10.5)
     t6_run.font.bold = True
     t6_run.font.color.rgb = C_WHITE
 
-    tbl_shape = s7.shapes.add_table(6, 5, Inches(8.94), Inches(4.30), Inches(3.96), Inches(1.76))
+    tbl_shape = s7.shapes.add_table(6, 3, Inches(8.94), Inches(4.30), Inches(3.96), Inches(1.76))
     tbl = tbl_shape.table
-    for ci, cw in enumerate((0.86, 0.84, 0.72, 0.78, 0.76)):
+    for ci, cw in enumerate((0.76, 1.48, 1.72)):
         tbl.columns[ci].width = Inches(cw)
-    tbl_headers = ['地形', '前移', 'CoT', '功率', '|ΔFz|']
+    tbl_headers = ['地形', '接触特征', '运动与能耗趋势']
     for ci, h_txt in enumerate(tbl_headers):
         cell = tbl.cell(0, ci)
         cell.fill.solid()
         cell.fill.fore_color.rgb = C_NAVY
         cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-        cell.margin_left = cell.margin_right = Inches(0.02)
+        cell.margin_left = cell.margin_right = Inches(0.03)
         cell.margin_top = cell.margin_bottom = Inches(0.01)
         cp = cell.text_frame.paragraphs[0]
         cp.alignment = PP_ALIGN.CENTER
         cr = cp.add_run()
         cr.text = h_txt
         cr.font.name = FONT_CN
-        cr.font.size = Pt(8.5)
+        cr.font.size = Pt(8.6)
         cr.font.bold = True
         cr.font.color.rgb = C_WHITE
 
     row_specs = [
-        ('sand', '干沙'),
-        ('soil', '黏土'),
-        ('mud', '泥巴地'),
-        ('gravel', '碎石'),
-        ('grass', '草地'),
+        ('干沙', '松散剪切塑流', '步态稳健 · 功耗平稳'),
+        ('黏土', '湿润压实成沟', '推进顺畅 · 能耗较低'),
+        ('泥巴地', '粘塑附着阻滞', '抗陷脱困 · 稳定前行'),
+        ('碎石', '离散滚动滑移', '柔顺跨越 · 防止卡死'),
+        ('草地', '弹性弯折回弹', '速度最快 · 能耗最优'),
     ]
-    for ri, (rk, rname) in enumerate(row_specs, start=1):
-        rs = v2_summ[rk]
-        vals = [
-            rname,
-            f"+{rs['forward_distance_m']*100:.1f}cm",
-            f"{rs['cot']:.2f}",
-            f"{rs['mean_power_w']:.1f}W",
-            f"{rs['fz_rel_err']*100:.2f}%",
-        ]
+    for ri, vals in enumerate(row_specs, start=1):
         bg = C_WHITE if ri % 2 == 1 else C_PILL_BG
         for ci, val_txt in enumerate(vals):
             cell = tbl.cell(ri, ci)
             cell.fill.solid()
             cell.fill.fore_color.rgb = bg
             cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-            cell.margin_left = cell.margin_right = Inches(0.02)
+            cell.margin_left = cell.margin_right = Inches(0.03)
             cell.margin_top = cell.margin_bottom = Inches(0.01)
             cp = cell.text_frame.paragraphs[0]
             cp.alignment = PP_ALIGN.CENTER
             cr = cp.add_run()
             cr.text = val_txt
             cr.font.name = FONT_CN
-            cr.font.size = Pt(8.4)
+            cr.font.size = Pt(8.6)
             cr.font.bold = (ci in (0, 2))
             cr.font.color.rgb = C_CRIMSON if ci == 2 else (C_NAVY if ci == 0 else C_SLATE)
 
@@ -908,15 +919,15 @@ def main() -> None:
     t6_pp = t6_ptf.paragraphs[0]
     t6_pp.alignment = PP_ALIGN.CENTER
     t6_pr = t6_pp.add_run()
-    t6_pr.text = f'均功 {s4_mean_pwr:.1f}W（较开环降 3×）· 摆幅 RMS {s4_mean_yaw_rms:.1f}°'
+    t6_pr.text = '趋势总结：大摆幅蛇-蠕协同显著降耗，全地形支承稳态平衡'
     t6_pr.font.name = FONT_CN
-    t6_pr.font.size = Pt(8.6)
+    t6_pr.font.size = Pt(8.4)
     t6_pr.font.bold = True
     t6_pr.font.color.rgb = C_CRIMSON
 
     _add_bottom_banner(
         s7,
-        f'五地形闭环验证：整机 {s4_w_n:.2f} N 全承重稳定运行（|ΔFz|≤{s4_max_fz_err:.2f}%），±29° 最小 CoT 协同均功仅 {s4_mean_pwr:.1f} W，离地 ≥{s4_min_clr:.1f} mm',
+        '演示结论：统一模型完整复现五类地形双向接触特征，全承重无托底且闭环功耗显著优于开环',
     )
     s7.notes_slide.notes_text_frame.text = (
         '【汇报要点 — 第5页：PA12 一体头架六节实机五类开阔地形可播放演示】\n'
