@@ -1,4 +1,11 @@
-"""Populate Slides 4-6 and clean stray boxes on Slides 1-3 of the advisor PPTX.
+"""Populate Slides 4-7 and clean stray boxes on Slides 1-3 of the advisor PPTX.
+
+Slide order matches the advisor's template logic:
+  - Slides 1-3: Challenges 1-3 (cleaned)
+  - Slide 4: 可迁移的动力学建模 (PA12 5-terrain + UTM + differentiable co-design)
+  - Slide 5: 可迁移的动力学建模 · 实机仿真演示 (5 playable MP4 terrain videos + metrics table)
+  - Slide 6: 跨场景自主协同控制 — 在线适应 (zero-vision 4-terrain gait switching)
+  - Slide 7: 跨场景自主协同控制 — 在线更新动力学模型 (two-layer physics+RLS update)
 
 Reads strictly from:
   - Template: D:/Tencent/wechat/xwechat_files/wxid_gyuafybcd6u311_9e10/msg/file/2026-12/挑战一：仿生机器人本体设计.pptx (READ-ONLY)
@@ -295,11 +302,34 @@ def _update_subtitle_textbox(slide: Any, subtitle_text: str) -> None:
     run.font.color.rgb = C_NAVY
 
 
+def _update_slide_num_placeholder(slide: Any, new_num: str) -> None:
+    """Update top-right slide number placeholder while preserving <a:fld> if present."""
+    for sh in slide.shapes:
+        if not sh.has_text_frame:
+            continue
+        if sh.top.inches < 1.0 and sh.left.inches > 9.0 and sh.text_frame.text.strip().isdigit():
+            fld_ts = sh._element.xpath('.//*[local-name()="fld"]//*[local-name()="t"]')
+            if fld_ts:
+                for node in fld_ts:
+                    node.text = new_num
+            elif sh.text_frame.paragraphs and sh.text_frame.paragraphs[0].runs:
+                sh.text_frame.paragraphs[0].runs[0].text = new_num
+            return
+
+
 def _qa_check_ppt(prs: Presentation) -> None:
+    assert len(prs.slides) == 7, f'Expected 7 slides, found {len(prs.slides)}'
     sw_in = prs.slide_width.inches
     sh_in = prs.slide_height.inches
     forbidden = ('庞2', '庞泓森庞泓森', '庞泓森）')
+    expected_markers = {
+        4: '柔性变形与接触仿真',
+        5: '可迁移的动力学建模 · 实机仿真演示',
+        6: '在线适应',
+        7: '在线更新动力学模型',
+    }
     for idx, slide in enumerate(prs.slides, start=1):
+        slide_texts: list[str] = []
         for sh in slide.shapes:
             x0, y0 = sh.left.inches, sh.top.inches
             x1, y1 = x0 + sh.width.inches, y0 + sh.height.inches
@@ -309,11 +339,17 @@ def _qa_check_ppt(prs: Presentation) -> None:
                 )
             if sh.has_text_frame:
                 t = sh.text_frame.text.strip()
+                slide_texts.append(t)
                 if idx <= 3 and t == '多模式运动机制融合' and y0 > 6.0:
                     raise AssertionError(f'Slide {idx} stray bottom box not cleaned!')
                 for f in forbidden:
                     assert f not in t, f'Slide {idx} still contains placeholder {f!r} in {t!r}'
-        if 4 <= idx <= 6:
+        if idx in expected_markers:
+            marker = expected_markers[idx]
+            assert any(marker in t for t in slide_texts), (
+                f'Slide {idx} missing expected marker {marker!r}; found texts={slide_texts[:4]}'
+            )
+        if idx in (4, 6, 7):
             # Verify 3 equal-width cards non-overlapping horizontally & clear of bottom banner
             cards = [
                 sh for sh in slide.shapes
@@ -324,23 +360,23 @@ def _qa_check_ppt(prs: Presentation) -> None:
             assert c0.left.inches + c0.width.inches < c1.left.inches, f'Slide {idx} cards 1-2 overlap!'
             assert c1.left.inches + c1.width.inches < c2.left.inches, f'Slide {idx} cards 2-3 overlap!'
             assert all(c.top.inches + c.height.inches < 6.42 for c in (c0, c1, c2)), f'Slide {idx} card overlaps bottom banner!'
-        elif idx == 7:
+        elif idx == 5:
             cards = [
                 sh for sh in slide.shapes
                 if sh.shape_type == MSO_SHAPE.RECTANGLE and sh.width.inches > 3.8 and sh.height.inches > 2.0
             ]
-            assert len(cards) == 6, f'Slide 7 expected 6 cards, found {len(cards)}'
+            assert len(cards) == 6, f'Slide 5 expected 6 cards, found {len(cards)}'
             top_row = sorted([c for c in cards if c.top.inches < 3.0], key=lambda s: s.left.inches)
             bot_row = sorted([c for c in cards if c.top.inches >= 3.0], key=lambda s: s.left.inches)
-            assert len(top_row) == 3 and len(bot_row) == 3, f'Slide 7 expected 3x2 grid, got {len(top_row)}+{len(bot_row)}'
+            assert len(top_row) == 3 and len(bot_row) == 3, f'Slide 5 expected 3x2 grid, got {len(top_row)}+{len(bot_row)}'
             for row, rname in ((top_row, 'top'), (bot_row, 'bottom')):
-                assert row[0].left.inches + row[0].width.inches < row[1].left.inches, f'Slide 7 {rname} row 0-1 overlap!'
-                assert row[1].left.inches + row[1].width.inches < row[2].left.inches, f'Slide 7 {rname} row 1-2 overlap!'
-            assert max(c.top.inches + c.height.inches for c in top_row) < min(c.top.inches for c in bot_row), 'Slide 7 rows overlap vertically!'
+                assert row[0].left.inches + row[0].width.inches < row[1].left.inches, f'Slide 5 {rname} row 0-1 overlap!'
+                assert row[1].left.inches + row[1].width.inches < row[2].left.inches, f'Slide 5 {rname} row 1-2 overlap!'
+            assert max(c.top.inches + c.height.inches for c in top_row) < min(c.top.inches for c in bot_row), 'Slide 5 rows overlap vertically!'
             for c in cards:
-                assert c.top.inches + c.height.inches < 6.42, 'Slide 7 card overlaps bottom banner!'
+                assert c.top.inches + c.height.inches < 6.42, 'Slide 5 card overlaps bottom banner!'
             media_cnt = sum(1 for sh in slide.shapes if sh.shape_type == MSO_SHAPE_TYPE.MEDIA)
-            assert media_cnt == 5, f'Slide 7 expected 5 embedded MP4 media shapes, found {media_cnt}'
+            assert media_cnt == 5, f'Slide 5 expected 5 embedded MP4 media shapes, found {media_cnt}'
 
 
 def _export_slides_via_powerpoint(pptx_path: Path, out_dir: Path) -> list[Path]:
@@ -525,8 +561,9 @@ def main() -> None:
         f"3. 右栏（可微动力学反哺本体协同进化）：沿解析物理梯度自动演化钢片厚度、预弯弓高与轮距，沙槽提速 +332.9%、能耗降低 92.0%；吞吐达 {cg1024['env_steps_per_s']:,.2f} 步/s。"
     )
 
-    # 3. Slide 5: 跨场景自主协同控制 — PA12 实机无视觉本体感知在线适应
+    # 3. Slide 6 (in reordered deck): 跨场景自主协同控制 — PA12 实机无视觉本体感知在线适应
     s5 = prs.slides[4]
+    _update_slide_num_placeholder(s5, '6')
     _update_subtitle_textbox(s5, '在线适应：PA12 实机无视觉本体反演与跨四地形自主步态切换')
     _add_flow_strip(
         s5,
@@ -577,15 +614,16 @@ def main() -> None:
         f"核心机制：不改动力学参数，凭内感时序反演与非对称策略自主切换步态，四地形连续穿行 {p5_dist_rl:.2f} m（+204%），均 CoT 仅 {p5_cot_rl:.2f}（-70%）",
     )
     s5.notes_slide.notes_text_frame.text = chr(10).join((
-        '【汇报要点 — 第5页：在线适应（PA12 六节实机无视觉跨四地形自主步态切换）】',
+        '【汇报要点 — 第6页：在线适应（PA12 六节实机无视觉跨四地形自主步态切换）】',
         '1. 本页回答“参数已知变化范围但无相机看路时，控制器如何自己换挡步态”：',
         f"   左栏展示四步闭环架构：训练期用物理真值做特权监督，部署期仅读取 24 步本体内感历史（12 路绳驱、5 路偏航、头架姿态/陀螺仪）零视觉反演前向速度（MAE {p5_est['mae_vx_cm_s']:.2f} cm/s）、滚动阻力系数（MAE {p5_est['mae_drag_coeff']:.4f}）与滑移率（MAE {p5_est['mae_slip_pct']:.1f}%）。",
         f"2. 中栏展示 32 s 四地形盲行实测过程：干沙（{p5_sand['vx_cm_s']:.1f} cm/s, {p5_sand['dom_freq_hz']:.2f} Hz 大摆幅 {p5_sand['stroke_amp_deg']:.1f}°）、湿黏土（{p5_soil['vx_cm_s']:.1f} cm/s, CoT {p5_soil['cot']:.2f}）、入 3D 碎石区检测到 {p5_grav['slip_pct']:.1f}% 高滑移后自动收窄幅度并提频至 {p5_grav['dom_freq_hz']:.2f} Hz（CoT 2.14），出碎石入草地后自动切回省能步态（{p5_gras['vx_cm_s']:.1f} cm/s, CoT {p5_gras['cot']:.2f}），总穿行 {p5_dist_rl:.2f} m。",
         f"3. 右栏消融对比：同等控制策略下，刚体无柔顺基线（{p5_dist_rig:.2f} m）在碎石区严重打滑塌缩至 {p5_rig_grav['vx_cm_s']:.2f} cm/s（CoT {p5_rig_grav['cot']:.2f}），本文提速 {p5_grav_x:.2f}×；固定开环步态平均 CoT 达 {p5_cot_fix:.2f}（本文仅 {p5_cot_rl:.2f}，降耗 {p5_cot_drop_fix:.1f}%），启发式规则自适应（{p5_dist_non:.2f} m, CoT {p5_cot_non:.2f}）航程仅约一半。",
     ))
 
-    # 4. Slide 6: 跨场景自主协同控制 — PA12 实机两层在线动力学模型更新与控制重构
+    # 4. Slide 7 (in reordered deck): 跨场景自主协同控制 — PA12 实机两层在线动力学模型更新与控制重构
     s6 = prs.slides[5]
+    _update_slide_num_placeholder(s6, '7')
     _update_subtitle_textbox(s6, '在线更新动力学模型：物理辨识与残差修正双层自适应重构')
     _add_flow_strip(
         s6,
@@ -636,8 +674,8 @@ def main() -> None:
         f"核心价值：突发失配先更新模型再改控制，1s 前瞻误差骤降 {fa['pos_rmse_reduction_pct']:.1f}%~{fb['pos_rmse_reduction_pct']:.1f}%，双失配工况闭环恢复追平全知真值上界",
     )
     s6.notes_slide.notes_text_frame.text = chr(10).join((
-        '【汇报要点 — 第6页：在线更新动力学模型（PA12 实机两层物理+残差辨识与模型内闭环重优化）】',
-        '1. 左栏（突发失配检测 + 两层在线动力学更新）：当工况骤变超出训练域时，第5页纯适应不再够用，本页展示如何先更新动力学模型本身——',
+        '【汇报要点 — 第7页：在线更新动力学模型（PA12 实机两层物理+残差辨识与模型内闭环重优化）】',
+        '1. 左栏（突发失配检测 + 两层在线动力学更新）：当工况骤变超出训练域时，第6页纯适应不再够用，本页展示如何先更新动力学模型本身——',
         f"   第 0 层凭单步预测残差在 {sc_a['trigger']['detection_latency_s']:.2f} s 内触发失配报警；第 1 层基于 0.6 s 短窗在线批辨识载荷质量（误差 {sc_a['layer1_sysid']['params']['mass_scale']['rel_err_pct']:.2f}%）、轮地摩擦、松弛量与偏航刚度（耗时 {sc_a['layer1_sysid']['wall_ms']/1e3:.2f} / {sc_b['layer1_sysid']['wall_ms']/1e3:.2f} s）；",
         f"   第 2 层以微秒级 4 维递推最小二乘残差（{sc_a['layer2_rls']['rls_step_us']:.1f} / {sc_b['layer2_rls']['rls_step_us']:.1f} μs/步）吸收油泥粘吸或机械滚阻等未建模非参数力；",
         f"   1.0 s 开环前瞻位置 RMSE 分别由 {fa['nominal']['pos_rmse_mm']:.1f} mm 降至纯物理层 {fa['phys_only']['pos_rmse_mm']:.1f} mm、双层 {fa['dual_update']['pos_rmse_mm']:.1f} mm（-{fa['pos_rmse_reduction_pct']:.1f}%），场景 B 由 {fb['nominal']['pos_rmse_mm']:.1f} mm 降至 {fb['dual_update']['pos_rmse_mm']:.1f} mm（-{fb['pos_rmse_reduction_pct']:.1f}%）。",
@@ -645,10 +683,11 @@ def main() -> None:
         f"   用双层更新后的模型在模型内联合微调策略与偏置修调，均横偏降至 {cla['dual_update_adapt']['post_mean_abs_y_cm']:.2f} cm（-{a_y_drop:.1f}%）、终偏压至 {cla['dual_update_adapt']['final_abs_y_cm']:.2f} cm（-{a_yend_drop:.1f}%），前速提至 {cla['dual_update_adapt']['post_vx_cm_s']:.2f} cm/s（+{a_vx_gain:.1f}%）、CoT {cla['dual_update_adapt']['post_cot']:.2f}，综合恢复度达全知真值适应上界的 {sc_a['gap_closed_vs_oracle_pct']:.1f}%。",
         f"3. 右栏（场景 B：偏航退化、拉绳松弛与非对称侧滑恢复）：面对偏航刚度折半叠加 6 mm 拉绳松弛复合故障，不更新模型前速塌缩至 {clb['no_update']['post_vx_cm_s']:.2f} cm/s（CoT {clb['no_update']['post_cot']:.2f}、均横偏 {clb['no_update']['post_mean_abs_y_cm']:.2f} cm）；",
         f"   双层模型内重优化后前速回升至 {clb['dual_update_adapt']['post_vx_cm_s']:.2f} cm/s（+{b_vx_gain:.1f}%）、均横偏降至 {clb['dual_update_adapt']['post_mean_abs_y_cm']:.2f} cm（-{b_y_drop:.1f}%）、CoT 降为 {clb['dual_update_adapt']['post_cot']:.2f}（-{b_cot_drop:.1f}%），恢复度达全知真值上界的 {sc_b['gap_closed_vs_oracle_pct']:.1f}%。",
+        '4. 实机观测与快慢双环部署：无需读取虚拟质心或隐藏状态，仅凭头架位姿与 17 路舵机编码器即可驱动双层辨识（仅头板观测验证下 1.0 s 前瞻误差仍降 89.1%）；日常仅运行亚毫秒级底层策略与微秒级递推残差，仅在持续载荷/油泥/硬件退化触发报警时异步重辨识并热切换策略。',
     ))
 
     OUT_PPTX.parent.mkdir(parents=True, exist_ok=True)
-    # 5. Slide 7: 实机四类开阔地形可播放视频展示
+    # 5. Slide 5 (inserted after Slide 4): 实机五类开阔地形可播放视频展示
     s7 = prs.slides.add_slide(prs.slides[3].slide_layout)
     t_box = s7.shapes.add_textbox(Inches(1.84), Inches(0.17), Inches(9.80), Inches(0.59))
     ttf = t_box.text_frame
@@ -669,7 +708,7 @@ def main() -> None:
     np0 = ntf.paragraphs[0]
     np0.alignment = PP_ALIGN.RIGHT
     nrun = np0.add_run()
-    nrun.text = '7'
+    nrun.text = '5'
     nrun.font.name = FONT_CN
     nrun.font.size = Pt(14)
     nrun.font.bold = True
@@ -880,7 +919,7 @@ def main() -> None:
         f'五地形闭环验证：整机 {s4_w_n:.2f} N 全承重稳定运行（|ΔFz|≤{s4_max_fz_err:.2f}%），±29° 最小 CoT 协同均功仅 {s4_mean_pwr:.1f} W，离地 ≥{s4_min_clr:.1f} mm',
     )
     s7.notes_slide.notes_text_frame.text = (
-        '【汇报要点 — 第7页：PA12 一体头架六节实机五类开阔地形可播放演示】\n'
+        '【汇报要点 — 第5页：PA12 一体头架六节实机五类开阔地形可播放演示】\n'
         '本页内置五路全时程追踪视频（点击封面即可播放）与第 6 格最小 CoT 指标汇总表：\n'
         f"1. 干沙：{v2_summ['sand']['n_particles']:,} 颗粒，前移 +{v2_summ['sand']['forward_distance_m']*100:.1f} cm，CoT {v2_summ['sand']['cot']:.2f}（开环 7.87，功率 {v2_summ['sand']['mean_power_w']:.2f} vs 20.71 W），|ΔFz| {v2_summ['sand']['fz_rel_err']*100:.2f}%。\n"
         f"2. 湿黏土：{v2_summ['soil']['n_particles']:,} 颗粒，前移 +{v2_summ['soil']['forward_distance_m']*100:.1f} cm，CoT {v2_summ['soil']['cot']:.2f}（{v2_summ['soil']['mean_power_w']:.2f} W），|ΔFz| {v2_summ['soil']['fz_rel_err']*100:.2f}%。\n"
@@ -888,6 +927,12 @@ def main() -> None:
         f"4. 3D 碎石：{v2_summ['gravel']['n_stones']:,} 颗离散卵石，{v2_summ['gravel']['n_stones_moved_gt_5mm']:,} 颗产生 >5 mm 滚动迁移，前移 +{v2_summ['gravel']['forward_distance_m']*100:.1f} cm，CoT {v2_summ['gravel']['cot']:.2f}（开环 22.68，功率 {v2_summ['gravel']['mean_power_w']:.2f} vs 20.25 W），|ΔFz| {v2_summ['gravel']['fz_rel_err']*100:.2f}%。\n"
         f"5. 活体草地：{v2_summ['grass']['n_blades']:,} 株柔草，前移 +{v2_summ['grass']['forward_distance_m']*100:.1f} cm，CoT {v2_summ['grass']['cot']:.2f}（{v2_summ['grass']['mean_power_w']:.2f} W），尾迹回弹 {v2_summ['grass']['wake_elastic_recovery_pct']:.1f}%。"
     )
+
+    # Reorder: place the 5-terrain video slide right after Slide 4 (index 4 -> Slide 5)
+    sld_id_lst = prs.slides._sldIdLst
+    video_sld_id = sld_id_lst[-1]
+    sld_id_lst.remove(video_sld_id)
+    sld_id_lst.insert(4, video_sld_id)
 
     prs.save(str(OUT_PPTX))
     print(f'[PPTX Saved] {OUT_PPTX}', flush=True)
