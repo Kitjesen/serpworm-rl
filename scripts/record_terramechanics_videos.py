@@ -50,9 +50,9 @@ from flexgraph.render.mesh_textures import (
     make_outdoor_daylight_hdri,
     make_studio_softbox_hdri,
 )
+from flexgraph.render import create_pbr_camera
 from flexgraph.render.pbr_camera_gpu import (
     DeformableMeshSpec,
-    GpuPbrCamera,
     MeshVisualSpec,
     ParticleCloudVisualSpec,
     PbrCameraCfg,
@@ -449,8 +449,8 @@ def render_serpworm_full_bearing_sand_video(
 
     t_start = time.perf_counter()
     if not closeup_only:
-        cam = GpuPbrCamera(
-            cfg, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam = create_pbr_camera(
+            cfg, link_vis, backend='auto', mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_spec, particle_visual=part_spec,
             texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
@@ -555,38 +555,41 @@ def render_serpworm_full_bearing_sand_video(
         seg_id=2000,
         two_sided=True,
     )
-    cam_cu = GpuPbrCamera(
-        cfg, link_vis, mesh_visuals=mesh_vis + static_meshes,
+    cam_cu = create_pbr_camera(
+        cfg, link_vis, backend='auto', mesh_visuals=mesh_vis + static_meshes,
         deformable_mesh=deform_hi, particle_visual=part_spec,
         texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
     )
-    xr_cu = x_610[fi_cu]
-    v_cu = np.empty((V_rib + nx_hi * ny_hi, 3), dtype=np.float32)
-    v_cu[:V_rib] = compute_ribbons_and_tendons_verts(xr_cu, strip_nodes, transforms, anchors, guides)
-    v_cu[V_rib:, :2] = np.stack([gx_hi, gy_hi], axis=-1).reshape(-1, 2)
-    v_cu[V_rib:, 2] = hf_cu.reshape(-1)
-    # Dramatic macro rear-oblique angle looking right down the TWO parallel carved wheel trenches behind SerpWorm!
-    tail_p = xr_cu[0:3, :3].mean(axis=0).astype(np.float64)
-    cu_tgt = (float(tail_p[0] + (0.09 if travel_dx < 0 else -0.09)), float(tail_p[1]), float(nom_top + 0.045))
-    cu_eye = (cu_tgt[0] + (0.40 if travel_dx < 0 else -0.40), cu_tgt[1] - 0.36, cu_tgt[2] + 0.25)
-    cp_cu = look_at_pose(cu_eye, cu_tgt, device=dev).reshape(1, 7)
-    part_cu = None
-    if has_loose and loose_grains is not None:
-        lg_cu = loose_grains[fi_cu].astype(np.float32, copy=True)
-        ix_h = np.clip(np.round((lg_cu[:, 0] - float(hf_x_raw[0])) / max(float(hf_x_raw[-1] - hf_x_raw[0]), 1e-6) * (nx_hi - 1)).astype(np.int32), 0, nx_hi - 1)
-        iy_h = np.clip(np.round((lg_cu[:, 1] - float(hf_y_raw[0])) / max(float(hf_y_raw[-1] - hf_y_raw[0]), 1e-6) * (ny_hi - 1)).astype(np.int32), 0, ny_hi - 1)
-        lh = hf_cu[ix_h, iy_h]
-        keep_h = (np.abs(lg_cu[:, 1]) < 0.145) & (np.abs(lh - sand_hf_raw[0, ix_h, iy_h]) > 0.0015) & (lg_cu[:, 2] >= lh - 0.0005)
-        lg_cu[~keep_h, 2] = floor_z - 1.0
-        part_cu = torch.from_numpy(lg_cu).to(dev).unsqueeze(0)
-    cam_cu.render(
-        torch.from_numpy(xr_cu[:10]).to(dev).unsqueeze(0),
-        cp_cu,
-        deform_verts=torch.from_numpy(v_cu).to(dev).unsqueeze(0),
-        particle_pos=part_cu,
-    )
-    closeup_png.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(cam_cu.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(closeup_png)
+    try:
+        xr_cu = x_610[fi_cu]
+        v_cu = np.empty((V_rib + nx_hi * ny_hi, 3), dtype=np.float32)
+        v_cu[:V_rib] = compute_ribbons_and_tendons_verts(xr_cu, strip_nodes, transforms, anchors, guides)
+        v_cu[V_rib:, :2] = np.stack([gx_hi, gy_hi], axis=-1).reshape(-1, 2)
+        v_cu[V_rib:, 2] = hf_cu.reshape(-1)
+        # Dramatic macro rear-oblique angle looking right down the TWO parallel carved wheel trenches behind SerpWorm!
+        tail_p = xr_cu[0:3, :3].mean(axis=0).astype(np.float64)
+        cu_tgt = (float(tail_p[0] + (0.09 if travel_dx < 0 else -0.09)), float(tail_p[1]), float(nom_top + 0.045))
+        cu_eye = (cu_tgt[0] + (0.40 if travel_dx < 0 else -0.40), cu_tgt[1] - 0.36, cu_tgt[2] + 0.25)
+        cp_cu = look_at_pose(cu_eye, cu_tgt, device=dev).reshape(1, 7)
+        part_cu = None
+        if has_loose and loose_grains is not None:
+            lg_cu = loose_grains[fi_cu].astype(np.float32, copy=True)
+            ix_h = np.clip(np.round((lg_cu[:, 0] - float(hf_x_raw[0])) / max(float(hf_x_raw[-1] - hf_x_raw[0]), 1e-6) * (nx_hi - 1)).astype(np.int32), 0, nx_hi - 1)
+            iy_h = np.clip(np.round((lg_cu[:, 1] - float(hf_y_raw[0])) / max(float(hf_y_raw[-1] - hf_y_raw[0]), 1e-6) * (ny_hi - 1)).astype(np.int32), 0, ny_hi - 1)
+            lh = hf_cu[ix_h, iy_h]
+            keep_h = (np.abs(lg_cu[:, 1]) < 0.145) & (np.abs(lh - sand_hf_raw[0, ix_h, iy_h]) > 0.0015) & (lg_cu[:, 2] >= lh - 0.0005)
+            lg_cu[~keep_h, 2] = floor_z - 1.0
+            part_cu = torch.from_numpy(lg_cu).to(dev).unsqueeze(0)
+        cam_cu.render(
+            torch.from_numpy(xr_cu[:10]).to(dev).unsqueeze(0),
+            cp_cu,
+            deform_verts=torch.from_numpy(v_cu).to(dev).unsqueeze(0),
+            particle_pos=part_cu,
+        )
+        closeup_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(cam_cu.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(closeup_png)
+    finally:
+        cam_cu.close()
 
     elapsed = time.perf_counter() - t_start
     return {
@@ -739,8 +742,8 @@ def render_granular_sand_avalanche_video(
         ambient_scale=0.46, exposure=0.98, fog_density=0.002,
     )
     world = ComposableSDFWorld(primitives=[HeightFieldSDF(z_offset_m=floor_z - 0.036, mat_id=0)])
-    cam = GpuPbrCamera(
-        cfg, [], mesh_visuals=static_meshes, deformable_mesh=deform_spec,
+    cam = create_pbr_camera(
+        cfg, [], backend='auto', mesh_visuals=static_meshes, deformable_mesh=deform_spec,
         particle_visual=part_spec, texture_atlas=atlas, hdri=hdri,
         world=world, batch=1, device=dev,
     )

@@ -51,9 +51,9 @@ from flexgraph.render.mesh_textures import (
     make_outdoor_daylight_hdri,
     make_studio_softbox_hdri,
 )
+from flexgraph.render import create_pbr_camera
 from flexgraph.render.pbr_camera_gpu import (
     DeformableMeshSpec,
-    GpuPbrCamera,
     LinkVisualSpec,
     MeshVisualSpec,
     ParticleCloudVisualSpec,
@@ -94,8 +94,9 @@ def load_binary_stl(path: str | Path, *, weld_tol: float = 1e-5, name: str | Non
 
     # Weld coincident vertices cleanly so CAD fillets get silky smooth normals
     inv_tol = 1.0 / max(float(weld_tol), 1e-8)
-    keys = np.round(raw_v * inv_tol).astype(np.int64)
-    _, unique_idx, inv_idx = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+    keys_c = np.ascontiguousarray(np.round(raw_v * inv_tol), dtype=np.int64)
+    keys_v = keys_c.view(np.dtype((np.void, keys_c.dtype.itemsize * 3))).ravel()
+    _, unique_idx, inv_idx = np.unique(keys_v, return_index=True, return_inverse=True)
     verts = raw_v[unique_idx].astype(np.float32)
     faces = inv_idx.reshape(n_tri, 3).astype(np.int32)
 
@@ -866,8 +867,8 @@ def render_serpworm_mpm_sand_video(
         sun_intensity=3.25, fill_intensity=0.28, ambient_scale=0.58, exposure=0.98, fog_density=0.002,
     )
     world = ComposableSDFWorld(primitives=[HeightFieldSDF(z_offset_m=floor_z, mat_id=0)])
-    cam = GpuPbrCamera(
-        cfg, link_vis, mesh_visuals=mesh_vis + static_meshes,
+    cam = create_pbr_camera(
+        cfg, link_vis, backend='auto', mesh_visuals=mesh_vis + static_meshes,
         deformable_mesh=deform_spec, particle_visual=sand_spec,
         texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
     )
@@ -1086,8 +1087,8 @@ def render_serpworm_soft_squeeze_video(
         sun_intensity=2.9, fill_intensity=0.28, ambient_scale=0.62, exposure=0.98, fog_density=0.002,
     )
     world = ComposableSDFWorld(primitives=[HeightFieldSDF(z_offset_m=0.0, mat_id=0)])
-    cam = GpuPbrCamera(
-        cfg, link_vis, mesh_visuals=mesh_vis + static_meshes,
+    cam = create_pbr_camera(
+        cfg, link_vis, backend='auto', mesh_visuals=mesh_vis + static_meshes,
         deformable_mesh=deform_spec, texture_atlas=atlas, hdri=hdri,
         world=world, batch=1, device=dev,
     )
@@ -1185,29 +1186,32 @@ def _run_cad_self_test(out_png: Path) -> None:
         shadow_samples=4, ao_samples=4, sun_azimuth_deg=35.0, sun_elevation_deg=48.0,
         sun_intensity=3.0, fill_intensity=0.26, ambient_scale=0.60, exposure=0.98, fog_density=0.002,
     )
-    cam = GpuPbrCamera(
-        cfg, link_vis, mesh_visuals=mesh_vis, deformable_mesh=deform_spec,
+    cam = create_pbr_camera(
+        cfg, link_vis, backend='auto', mesh_visuals=mesh_vis, deformable_mesh=deform_spec,
         texture_atlas=atlas, hdri=hdri,
         world=ComposableSDFWorld(primitives=[HeightFieldSDF(z_offset_m=0.0, mat_id=0)]),
         batch=1, device=dev,
     )
-    rv = compute_ribbons_and_tendons_verts(x0, sn, transforms, anchors, guides)
-    bx = torch.from_numpy(x0[:10]).to(dev).unsqueeze(0)
-    dv = torch.from_numpy(rv).to(dev).unsqueeze(0)
-    com = x0[:10, :3].mean(axis=0)
-    cp = look_at_pose(
-        (float(com[0] + 0.55), float(com[1] - 0.85), 0.48),
-        (float(com[0]), float(com[1]), 0.11),
-        device=dev,
-    ).reshape(1, 7)
-    t0 = time.perf_counter()
-    res = cam.render(bx, cp, deform_verts=dv)
-    torch.cuda.synchronize()
-    ms = (time.perf_counter() - t0) * 1000.0
-    rgb_u8 = cam.rgb_uint8()[0].cpu().numpy()
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(rgb_u8, mode='RGB').save(out_png)
-    print(f'[CAD Self-Test] saved={out_png} | 1280x720 2x2 SSAA render={ms:.1f} ms | ribbon_px={int((res.seg_id[0]==2000).sum())}')
+    try:
+        rv = compute_ribbons_and_tendons_verts(x0, sn, transforms, anchors, guides)
+        bx = torch.from_numpy(x0[:10]).to(dev).unsqueeze(0)
+        dv = torch.from_numpy(rv).to(dev).unsqueeze(0)
+        com = x0[:10, :3].mean(axis=0)
+        cp = look_at_pose(
+            (float(com[0] + 0.55), float(com[1] - 0.85), 0.48),
+            (float(com[0]), float(com[1]), 0.11),
+            device=dev,
+        ).reshape(1, 7)
+        t0 = time.perf_counter()
+        res = cam.render(bx, cp, deform_verts=dv)
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - t0) * 1000.0
+        rgb_u8 = cam.rgb_uint8()[0].cpu().numpy()
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(rgb_u8, mode='RGB').save(out_png)
+        print(f'[CAD Self-Test] saved={out_png} | 1280x720 2x2 SSAA render={ms:.1f} ms | ribbon_px={int((res.seg_id[0]==2000).sum())}')
+    finally:
+        cam.close()
 
 
 def main(argv: list[str] | None = None) -> None:

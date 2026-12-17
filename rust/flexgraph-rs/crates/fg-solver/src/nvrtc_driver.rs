@@ -306,9 +306,27 @@ type FnCuLaunchKernel = unsafe extern "system" fn(
 ) -> c_int;
 type FnCuCtxSynchronize = unsafe extern "system" fn() -> c_int;
 type FnCuStreamSynchronize = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuStreamCreate = unsafe extern "system" fn(*mut *mut c_void, c_uint) -> c_int;
+type FnCuStreamDestroy = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuStreamBeginCapture = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+type FnCuStreamEndCapture = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> c_int;
+type FnCuGraphInstantiateWithFlags =
+    unsafe extern "system" fn(*mut *mut c_void, *mut c_void, u64) -> c_int;
+type FnCuGraphLaunch = unsafe extern "system" fn(*mut c_void, *mut c_void) -> c_int;
+type FnCuGraphExecDestroy = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuGraphDestroy = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuEventCreate = unsafe extern "system" fn(*mut *mut c_void, c_uint) -> c_int;
+type FnCuEventDestroy = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuEventRecord = unsafe extern "system" fn(*mut c_void, *mut c_void) -> c_int;
+type FnCuStreamWaitEvent = unsafe extern "system" fn(*mut c_void, *mut c_void, c_uint) -> c_int;
+type FnCuMemsetD32Async = unsafe extern "system" fn(u64, c_uint, usize, *mut c_void) -> c_int;
+type FnCuMemsetD8Async = unsafe extern "system" fn(u64, u8, usize, *mut c_void) -> c_int;
 
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_EVENT_DISABLE_TIMING: c_uint = 2;
+const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
 
 struct CudaDriverApi {
     _lib: DynLib,
@@ -331,6 +349,20 @@ struct CudaDriverApi {
     cu_launch_kernel: FnCuLaunchKernel,
     cu_ctx_synchronize: FnCuCtxSynchronize,
     cu_stream_synchronize: FnCuStreamSynchronize,
+    cu_stream_create: FnCuStreamCreate,
+    cu_stream_destroy: FnCuStreamDestroy,
+    cu_stream_begin_capture: FnCuStreamBeginCapture,
+    cu_stream_end_capture: FnCuStreamEndCapture,
+    cu_graph_instantiate_with_flags: FnCuGraphInstantiateWithFlags,
+    cu_graph_launch: FnCuGraphLaunch,
+    cu_graph_exec_destroy: FnCuGraphExecDestroy,
+    cu_graph_destroy: FnCuGraphDestroy,
+    cu_event_create: FnCuEventCreate,
+    cu_event_destroy: FnCuEventDestroy,
+    cu_event_record: FnCuEventRecord,
+    cu_stream_wait_event: FnCuStreamWaitEvent,
+    cu_memset_d32_async: FnCuMemsetD32Async,
+    cu_memset_d8_async: FnCuMemsetD8Async,
 }
 
 static NVRTC_SINGLETON: OnceLock<Result<NvrtcApi, String>> = OnceLock::new();
@@ -568,6 +600,20 @@ fn load_cuda_driver_api() -> Result<CudaDriverApi, String> {
             cu_launch_kernel: lib.sym("cuLaunchKernel")?,
             cu_ctx_synchronize: lib.sym("cuCtxSynchronize")?,
             cu_stream_synchronize: lib.sym("cuStreamSynchronize")?,
+            cu_stream_create: lib.sym("cuStreamCreate")?,
+            cu_stream_destroy: lib.sym("cuStreamDestroy_v2")?,
+            cu_stream_begin_capture: lib.sym("cuStreamBeginCapture_v2")?,
+            cu_stream_end_capture: lib.sym("cuStreamEndCapture")?,
+            cu_graph_instantiate_with_flags: lib.sym("cuGraphInstantiateWithFlags")?,
+            cu_graph_launch: lib.sym("cuGraphLaunch")?,
+            cu_graph_exec_destroy: lib.sym("cuGraphExecDestroy")?,
+            cu_graph_destroy: lib.sym("cuGraphDestroy")?,
+            cu_event_create: lib.sym("cuEventCreate")?,
+            cu_event_destroy: lib.sym("cuEventDestroy_v2")?,
+            cu_event_record: lib.sym("cuEventRecord")?,
+            cu_stream_wait_event: lib.sym("cuStreamWaitEvent")?,
+            cu_memset_d32_async: lib.sym("cuMemsetD32Async")?,
+            cu_memset_d8_async: lib.sym("cuMemsetD8Async")?,
             _lib: lib,
         })
     }
@@ -727,6 +773,87 @@ impl CudaModule {
             ))
         } else {
             Ok(CudaFunction { handle: func })
+        }
+    }
+}
+
+/// RAII non-blocking CUDA stream (`CUstream`) destroyed automatically on drop.
+pub struct CudaStream {
+    api: &'static CudaDriverApi,
+    handle: *mut c_void,
+}
+
+unsafe impl Send for CudaStream {}
+unsafe impl Sync for CudaStream {}
+
+impl CudaStream {
+    #[inline]
+    pub fn raw(&self) -> *mut c_void {
+        self.handle
+    }
+}
+
+impl Drop for CudaStream {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.api.cu_stream_destroy)(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// RAII CUDA event (`CUevent`, timing disabled) destroyed automatically on drop.
+pub struct CudaEvent {
+    api: &'static CudaDriverApi,
+    handle: *mut c_void,
+}
+
+unsafe impl Send for CudaEvent {}
+unsafe impl Sync for CudaEvent {}
+
+impl CudaEvent {
+    #[inline]
+    pub fn raw(&self) -> *mut c_void {
+        self.handle
+    }
+}
+
+impl Drop for CudaEvent {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.api.cu_event_destroy)(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+/// RAII instantiated executable CUDA graph (`CUgraphExec`) destroyed automatically on drop.
+pub struct CudaGraphExec {
+    api: &'static CudaDriverApi,
+    handle: *mut c_void,
+}
+
+unsafe impl Send for CudaGraphExec {}
+unsafe impl Sync for CudaGraphExec {}
+
+impl CudaGraphExec {
+    #[inline]
+    pub fn raw(&self) -> *mut c_void {
+        self.handle
+    }
+}
+
+impl Drop for CudaGraphExec {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.api.cu_graph_exec_destroy)(self.handle);
+            }
+            self.handle = ptr::null_mut();
         }
     }
 }
@@ -1230,6 +1357,179 @@ impl NvrtcCudaRuntime {
         }
     }
 
+    /// Create a non-blocking CUDA stream (`CU_STREAM_NON_BLOCKING`).
+    pub fn create_stream(&self) -> Result<CudaStream, String> {
+        let mut handle: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.cuda.cu_stream_create)(&mut handle, CU_STREAM_NON_BLOCKING) };
+        if rc != 0 || handle.is_null() {
+            Err(format!("cuStreamCreate failed with CUDA error {rc}"))
+        } else {
+            Ok(CudaStream {
+                api: self.cuda,
+                handle,
+            })
+        }
+    }
+
+    /// Create a lightweight CUDA event with timing disabled (`CU_EVENT_DISABLE_TIMING`).
+    pub fn create_event(&self) -> Result<CudaEvent, String> {
+        let mut handle: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.cuda.cu_event_create)(&mut handle, CU_EVENT_DISABLE_TIMING) };
+        if rc != 0 || handle.is_null() {
+            Err(format!("cuEventCreate failed with CUDA error {rc}"))
+        } else {
+            Ok(CudaEvent {
+                api: self.cuda,
+                handle,
+            })
+        }
+    }
+
+    /// Record `event` on `stream` (pass null for default stream).
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `CUstream` in the active context.
+    pub unsafe fn record_event(&self, event: &CudaEvent, stream: *mut c_void) -> Result<(), String> {
+        let rc = (self.cuda.cu_event_record)(event.handle, stream);
+        if rc != 0 {
+            Err(format!("cuEventRecord failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Make `stream` wait until `event` completes without blocking the host CPU.
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `CUstream` in the active context.
+    pub unsafe fn stream_wait_event(
+        &self,
+        stream: *mut c_void,
+        event: &CudaEvent,
+    ) -> Result<(), String> {
+        let rc = (self.cuda.cu_stream_wait_event)(stream, event.handle, 0);
+        if rc != 0 {
+            Err(format!("cuStreamWaitEvent failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously fill `count_u32` 32-bit elements starting at `dptr` with `value` on `stream`.
+    /// Note: `count_u32` is the element count (each 4 bytes), not byte length.
+    ///
+    /// # Safety
+    /// `dptr` must reference at least `count_u32 * 4` valid aligned bytes on device, and `stream`
+    /// must be null or a valid `CUstream`.
+    pub unsafe fn memset_d32_async(
+        &self,
+        dptr: u64,
+        value: u32,
+        count_u32: usize,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if count_u32 == 0 {
+            return Ok(());
+        }
+        let rc = (self.cuda.cu_memset_d32_async)(dptr, value, count_u32, stream);
+        if rc != 0 {
+            Err(format!("cuMemsetD32Async failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously fill `count_bytes` bytes starting at `dptr` with `value` on `stream`.
+    ///
+    /// # Safety
+    /// `dptr` must reference at least `count_bytes` valid bytes on device, and `stream` must be
+    /// null or a valid `CUstream`.
+    pub unsafe fn memset_d8_async(
+        &self,
+        dptr: u64,
+        value: u8,
+        count_bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if count_bytes == 0 {
+            return Ok(());
+        }
+        let rc = (self.cuda.cu_memset_d8_async)(dptr, value, count_bytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemsetD8Async failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Capture work enqueued on `stream` by `f` into an executable CUDA graph.
+    /// Always calls `cuStreamEndCapture` on error paths so `stream` does not stay in capture mode,
+    /// and always destroys the temporary `CUgraph`.
+    ///
+    /// # Safety
+    /// Calls inside `f` must only enqueue graph-capturable operations onto `stream.raw()`.
+    pub unsafe fn capture_graph<F>(
+        &self,
+        stream: &CudaStream,
+        f: F,
+    ) -> Result<CudaGraphExec, String>
+    where
+        F: FnOnce() -> Result<(), String>,
+    {
+        let rc_begin = (self.cuda.cu_stream_begin_capture)(stream.raw(), CU_STREAM_CAPTURE_MODE_RELAXED);
+        if rc_begin != 0 {
+            return Err(format!("cuStreamBeginCapture_v2 failed with CUDA error {rc_begin}"));
+        }
+
+        let body_res = f();
+        let mut graph: *mut c_void = ptr::null_mut();
+        let rc_end = (self.cuda.cu_stream_end_capture)(stream.raw(), &mut graph);
+
+        if let Err(err) = body_res {
+            if !graph.is_null() {
+                let _ = (self.cuda.cu_graph_destroy)(graph);
+            }
+            return Err(err);
+        }
+        if rc_end != 0 || graph.is_null() {
+            if !graph.is_null() {
+                let _ = (self.cuda.cu_graph_destroy)(graph);
+            }
+            return Err(format!("cuStreamEndCapture failed with CUDA error {rc_end}"));
+        }
+
+        let mut graph_exec: *mut c_void = ptr::null_mut();
+        let rc_inst = (self.cuda.cu_graph_instantiate_with_flags)(&mut graph_exec, graph, 0);
+        let _ = (self.cuda.cu_graph_destroy)(graph);
+        if rc_inst != 0 || graph_exec.is_null() {
+            return Err(format!(
+                "cuGraphInstantiateWithFlags failed with CUDA error {rc_inst}"
+            ));
+        }
+
+        Ok(CudaGraphExec {
+            api: self.cuda,
+            handle: graph_exec,
+        })
+    }
+
+    /// Replay a captured CUDA graph on `stream`.
+    ///
+    /// # Safety
+    /// All device buffers referenced by the captured graph must remain valid and allocated.
+    pub unsafe fn launch_graph(
+        &self,
+        graph_exec: &CudaGraphExec,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let rc = (self.cuda.cu_graph_launch)(graph_exec.handle, stream);
+        if rc != 0 {
+            Err(format!("cuGraphLaunch failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// End-to-end live GPU self-test: compile `fg_rust_saxpy_f64` via NVRTC, verify SHA-256 disk
     /// cache hit, allocate GPU buffers, launch kernel via `cuLaunchKernel`, and check FP64 accuracy.
     pub fn run_saxpy_selftest(
@@ -1414,5 +1714,72 @@ mod tests {
             "SAXPY max_abs_err too high: {:e}",
             report.max_abs_err
         );
+    }
+
+    #[test]
+    fn test_nvrtc_cuda_graph_replay() {
+        let rt = match NvrtcCudaRuntime::init(0, &[]) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[nvrtc_driver] CUDA/NVRTC unavailable on host: {e}");
+                return;
+            }
+        };
+
+        const GRAPH_SRC: &str = r#"
+extern "C" __global__ void fg_graph_accum_f64(double* __restrict__ acc, double inc, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        acc[i] = acc[i] + inc;
+    }
+}
+"#;
+        let art = rt
+            .compile_cached(GRAPH_SRC, "fg_graph_accum_f64", None, &[], None, true)
+            .expect("compile graph test kernel");
+        let module = rt.load_module(&art.binary).expect("load module");
+        let func = module.get_function("fg_graph_accum_f64").expect("get func");
+
+        let n: usize = 4096;
+        let d_acc = rt.alloc_bytes(n * std::mem::size_of::<f64>()).expect("alloc");
+        let stream = rt.create_stream().expect("create stream");
+        let ev_in = rt.create_event().expect("create ev_in");
+        let ev_out = rt.create_event().expect("create ev_out");
+
+        let mut p_acc = d_acc.device_ptr();
+        let mut inc: f64 = 1.25;
+        let mut n_i32: i32 = n as i32;
+        let mut params: [*mut c_void; 3] = [
+            (&mut p_acc as *mut u64).cast::<c_void>(),
+            (&mut inc as *mut f64).cast::<c_void>(),
+            (&mut n_i32 as *mut i32).cast::<c_void>(),
+        ];
+        let blocks = (n as u32).div_ceil(256);
+
+        let graph = unsafe {
+            rt.capture_graph(&stream, || {
+                rt.memset_d32_async(p_acc, 0, n * 2, stream.raw())?;
+                for _ in 0..4 {
+                    rt.launch_kernel(func, [blocks, 1, 1], [256, 1, 1], 0, stream.raw(), &mut params)?;
+                }
+                Ok(())
+            })
+        }
+        .expect("capture graph");
+
+        // Test event handoff + launch
+        unsafe {
+            rt.record_event(&ev_in, ptr::null_mut()).expect("record ev_in");
+            rt.stream_wait_event(stream.raw(), &ev_in).expect("wait ev_in");
+            rt.launch_graph(&graph, stream.raw()).expect("launch graph");
+            rt.record_event(&ev_out, stream.raw()).expect("record ev_out");
+            rt.stream_wait_event(ptr::null_mut(), &ev_out).expect("wait ev_out");
+            rt.synchronize_stream(ptr::null_mut()).expect("sync default");
+        }
+
+        let mut host = vec![0.0_f64; n];
+        d_acc.copy_to_host(&mut host).expect("copy to host");
+        let max_err = host.iter().map(|&v| (v - 5.0).abs()).fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-12, "graph replay max_err={max_err:e}");
     }
 }

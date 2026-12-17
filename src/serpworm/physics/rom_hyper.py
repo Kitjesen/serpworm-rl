@@ -21,11 +21,9 @@ from serpworm.physics.rom_nvrtc import NvrtcModule, _NVRTC_PREAMBLE, _ptr_val, i
 
 __all__ = ['RomHyperCore', 'get_hyper_nvrtc_module', 'is_hyper_available']
 
-_HYPER_MOD: NvrtcModule | None = None
-_LAST_CONST_TAG: int = 0
+_HYPER_MODS: dict[int, NvrtcModule] = {}
+_LAST_CONST_TAG_BY_COUNT: dict[int, int] = {}
 _NEXT_CONST_TAG: int = 0
-_STATE_FLOATS = 408
-_PARAM_FLOATS = 54
 _SNAP_FLOATS = 28
 _HYPER_THREADS = 32
 
@@ -41,7 +39,19 @@ _PARAM_TENSOR_NAMES = (
     'servo_torque_limit', 'servo_speed_limit',
     'env_terrain', 'env_dynamics', 'ground_geom',
     'pipe_cfg', 'wall_cfg', 'plate_masses', 'rayleigh_beta_env',
+    'plate_terrain', 'use_plate_terrain', 'obs_field',
 )
+
+
+def _hyper_layout_sizes(count: int) -> tuple[int, int]:
+    c = int(count)
+    p = 2 * c
+    w = 4 * c
+    yaw = c - 1
+    ten = 4 * c
+    state_floats = 17 * p + 10 * w + 2 * yaw + ten + 2 * c
+    param_floats = 9 + p + 5 + 8 + 5 + 12 + 5 + 1 + 9 * p + 16
+    return state_floats, param_floats
 
 
 def is_hyper_available() -> bool:
@@ -64,19 +74,25 @@ def extract_rom_physics_splice(v1_src: str, block_name: str) -> str:
     return v1_src[s_line_end + 1 : e_idx].strip('\r\n')
 
 
-def _build_hyper_nvrtc_source() -> str:
+def _build_hyper_nvrtc_source(count: int = 5) -> str:
+    c = int(count)
     csrc = Path(__file__).resolve().parent / 'csrc'
     v1_src = (csrc / 'rom_physics.cu').read_text(encoding='utf-8')
     v2_src = (csrc / 'rom_hyper_v2.cu').read_text(encoding='utf-8')
 
     # Single-source-of-truth device helpers spliced verbatim from rom_physics.cu via markers:
     math_and_pipe = extract_rom_physics_splice(v1_src, 'MATH')
+    if 'float mounts[20][3];' not in math_and_pipe:
+        raise ValueError('Could not locate float mounts[20][3]; in rom_physics.cu MATH splice')
+    math_and_pipe = math_and_pipe.replace('float mounts[20][3];', 'float mounts[HYPER_W][3];', 1)
     nl_grad = extract_rom_physics_splice(v1_src, 'NLGRAD')
     geom_helpers = extract_rom_physics_splice(v1_src, 'GEOM')
     post_helpers = extract_rom_physics_splice(v1_src, 'POST')
     rng_helpers = extract_rom_physics_splice(v1_src, 'RNG')
+    macros = f'#define HYPER_COUNT {c}\n#define HYPER_W {4 * c}\n'
     return (
         _NVRTC_PREAMBLE + '\n'
+        + macros
         + math_and_pipe + '\n'
         + nl_grad + '\n'
         + geom_helpers + '\n'
@@ -86,28 +102,33 @@ def _build_hyper_nvrtc_source() -> str:
     )
 
 
-def get_hyper_nvrtc_module() -> NvrtcModule:
-    global _HYPER_MOD
-    if _HYPER_MOD is None:
-        src = _build_hyper_nvrtc_source()
-        _HYPER_MOD = NvrtcModule(
+def get_hyper_nvrtc_module(count: int = 5) -> NvrtcModule:
+    c = int(count)
+    mod = _HYPER_MODS.get(c)
+    if mod is None:
+        src = _build_hyper_nvrtc_source(c)
+        mod = NvrtcModule(
             src,
-            'serpworm_rom_hyper_v2_nvrtc',
+            f'serpworm_rom_hyper_v2_c{c}_nvrtc',
             extra_opts=('--use_fast_math', '--maxrregcount=128'),
         )
-        for kname in (
+        core_kernels = (
             'rom_hyper_pack_aos_to_soa',
             'rom_hyper_unpack_soa_to_aos',
             'rom_hyper_unpack_params_soa_to_aos',
             'rom_hyper_advance_flat_kernel',
             'rom_hyper_advance_general_kernel',
+        )
+        v8_kernels = (
             'rom_hyper_policy_step_kernel',
             'rom_hyper_eval_geom_clearance_soa_kernel',
             'rom_hyper_post_step_soa_kernel',
             'rom_hyper_selective_reset_v8_soa_kernel',
-        ):
-            _HYPER_MOD.func(kname)
-    return _HYPER_MOD
+        )
+        for kname in (core_kernels + v8_kernels if c == 5 else core_kernels):
+            mod.func(kname)
+        _HYPER_MODS[c] = mod
+    return mod
 
 
 def _make_lazy_aos_property(name: str, is_param: bool):
@@ -119,6 +140,7 @@ def _make_lazy_aos_property(name: str, is_param: bool):
                 if not getattr(self, '_aos_param_valid', True):
                     self._unpack_params_soa_to_aos()
                 self._aos_param_maybe_mutated = True
+                self._cached_flat_geom = None
             else:
                 if not getattr(self, '_aos_state_valid', True):
                     self._unpack_soa_to_aos()
@@ -131,6 +153,7 @@ def _make_lazy_aos_property(name: str, is_param: bool):
                 if not getattr(self, '_aos_param_valid', True):
                     self._unpack_params_soa_to_aos()
                 self._aos_param_maybe_mutated = True
+                self._cached_flat_geom = None
             else:
                 if not getattr(self, '_aos_state_valid', True):
                     self._unpack_soa_to_aos()
@@ -138,6 +161,7 @@ def _make_lazy_aos_property(name: str, is_param: bool):
         else:
             if is_param:
                 self._aos_param_maybe_mutated = True
+                self._cached_flat_geom = None
             else:
                 self._aos_state_maybe_mutated = True
         setattr(self, priv, value)
@@ -154,23 +178,33 @@ class RomHyperCore(RomCore):
         self._aos_param_valid = True
         self._aos_state_maybe_mutated = True
         self._aos_param_maybe_mutated = True
+        self._cached_flat_geom: bool | None = None
         self._pack_count = 0
         self._unpack_count = 0
 
+        kwargs.setdefault('_load_v1_ext', False)
         super().__init__(*args, **kwargs)
         self.plate_solver = 'rom_hyper'
-        self._hyper = get_hyper_nvrtc_module()
+        self._hyper = get_hyper_nvrtc_module(self.count)
 
         # Coalesced warp-aligned stride S = ceil(B / 32) * 32
+        state_floats, param_floats = _hyper_layout_sizes(self.count)
         self._soa_stride = ((self.batch + 31) // 32) * 32
         dev = self.device
-        self._st_soa = torch.empty((_STATE_FLOATS, self._soa_stride), device=dev, dtype=torch.float32)
-        self._pr_soa = torch.empty((_PARAM_FLOATS, self._soa_stride), device=dev, dtype=torch.float32)
+        self._st_soa = torch.empty((state_floats, self._soa_stride), device=dev, dtype=torch.float32)
+        self._pr_soa = torch.empty((param_floats, self._soa_stride), device=dev, dtype=torch.float32)
         self._step_snap_soa = torch.empty((_SNAP_FLOATS, self._soa_stride), device=dev, dtype=torch.float32)
-        self._chol_ws = torch.empty((450, self._soa_stride), device=dev, dtype=torch.float32)
-        self._scratch_ws = torch.empty((48, self._soa_stride), device=dev, dtype=torch.float32)
+        self._chol_ws = torch.empty((90 * self.count, self._soa_stride), device=dev, dtype=torch.float32)
+        self._scratch_ws = torch.empty((6 * (self.P - 2), self._soa_stride), device=dev, dtype=torch.float32)
 
-        # Pack RomConsts struct into one flat contiguous FP32 tensor (exact C++ struct field order)
+        self._const_tag = 0
+        self._rom_consts_packed = torch.empty(0, device=dev, dtype=torch.float32)
+        self.refresh_static_consts()
+        self._soa_resident = False
+
+    def refresh_static_consts(self) -> None:
+        """Repack and upload static ROM + CAD mount/anchor/guide/connector tables to `__constant__ c_rom`."""
+        global _NEXT_CONST_TAG
         self._rom_consts_packed = torch.cat((
             self._K0_std.reshape(-1),
             self._K0_u.reshape(-1),
@@ -185,18 +219,15 @@ class RomHyperCore(RomCore):
             self.guides.reshape(-1),
             self.connector_arm.reshape(-1),
             self.plate_inertia_diag.reshape(-1),
-        )).contiguous()
-        global _NEXT_CONST_TAG
+        )).to(device=self.device, dtype=torch.float32).contiguous()
         _NEXT_CONST_TAG += 1
         self._const_tag = _NEXT_CONST_TAG
         self._upload_consts()
-        self._soa_resident = False
 
     def _upload_consts(self) -> None:
-        global _LAST_CONST_TAG
-        if _LAST_CONST_TAG != self._const_tag:
+        if _LAST_CONST_TAG_BY_COUNT.get(self.count) != self._const_tag:
             self._hyper.copy_to_symbol_from_device('c_rom', self._rom_consts_packed)
-            _LAST_CONST_TAG = self._const_tag
+            _LAST_CONST_TAG_BY_COUNT[self.count] = self._const_tag
 
     def _pack_aos_to_soa(self) -> None:
         B = self.batch
@@ -217,6 +248,8 @@ class RomHyperCore(RomCore):
             _ptr_val(self._ground_geom), _ptr_val(self._pipe_cfg),
             _ptr_val(self._wall_cfg), _ptr_val(self._plate_masses),
             _ptr_val(self._rayleigh_beta_env),
+            _ptr_val(self._plate_terrain), _ptr_val(self._use_plate_terrain),
+            _ptr_val(self._obs_field),
         ]
         self._hyper.launch('rom_hyper_pack_aos_to_soa', (blocks, 1, 1), (256, 1, 1), args)
         self._soa_valid = True
@@ -225,6 +258,7 @@ class RomHyperCore(RomCore):
         self._aos_param_valid = True
         self._aos_state_maybe_mutated = False
         self._aos_param_maybe_mutated = False
+        self._cached_flat_geom = None
         self._pack_count += 1
 
     def _unpack_soa_to_aos(self) -> None:
@@ -260,6 +294,8 @@ class RomHyperCore(RomCore):
             _ptr_val(self._ground_geom), _ptr_val(self._pipe_cfg),
             _ptr_val(self._wall_cfg), _ptr_val(self._plate_masses),
             _ptr_val(self._rayleigh_beta_env),
+            _ptr_val(self._plate_terrain), _ptr_val(self._use_plate_terrain),
+            _ptr_val(self._obs_field),
         ]
         self._hyper.launch('rom_hyper_unpack_params_soa_to_aos', (blocks, 1, 1), (256, 1, 1), args)
         self._aos_param_valid = True
@@ -337,14 +373,17 @@ class RomHyperCore(RomCore):
             return
         self._ensure_soa_ready()
         if flat_no_pipe is None:
-            if not self._aos_param_valid:
-                self._unpack_params_soa_to_aos()
-            use_flat = (
-                (not self.strip_node_contact)
-                and (not bool((self._pipe_cfg[:, 0] > 0.5).any()))
-                and (not bool((self._wall_cfg[:, 4] > 0.0).any()))
-                and (not bool((self._ground_geom[:, :3].abs() > 0.0).any()))
-            )
+            if self._cached_flat_geom is None:
+                if not self._aos_param_valid:
+                    self._unpack_params_soa_to_aos()
+                self._cached_flat_geom = (
+                    (not bool(self._use_plate_terrain.any()))
+                    and (not bool((self._obs_field[:, (0, 4, 8, 12)].abs() > 0.0).any()))
+                    and (not bool((self._pipe_cfg[:, 0] > 0.5).any()))
+                    and (not bool((self._wall_cfg[:, 4] > 0.0).any()))
+                    and (not bool((self._ground_geom[:, :3].abs() > 0.0).any()))
+                )
+            use_flat = (not self.strip_node_contact) and self._cached_flat_geom
         else:
             use_flat = bool(flat_no_pipe)
         self.advance_steps_soa(n_steps, flat_no_pipe=use_flat)
@@ -575,6 +614,7 @@ class RomHyperCore(RomCore):
         ]
         self._hyper.launch('rom_hyper_post_step_soa_kernel', (blocks, 1, 1), (256, 1, 1), args)
         self._aos_param_valid = False
+        self._cached_flat_geom = None
 
     @torch.no_grad()
     def selective_reset_v8_soa(
@@ -710,6 +750,7 @@ class RomHyperCore(RomCore):
         self._soa_resident = True
         self._aos_state_valid = False
         self._aos_param_valid = False
+        self._cached_flat_geom = None
         self._aos_state_maybe_mutated = False
         self._aos_param_maybe_mutated = False
 

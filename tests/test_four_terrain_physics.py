@@ -22,6 +22,7 @@ from flexgraph.engine.multi_terrain import (
     SerpWormGrassTurfTask,
     make_dry_sand_cfg,
 )
+from flexgraph.engine.integrated_head_v2 import _make_walled_bed_sdf
 from flexgraph.engine.terramechanics import SerpWormFullBearingSandTask, _make_cylindrical_column
 from flexgraph.gpu_nvrtc import is_gpu_nvrtc_available
 from flexgraph.sdf_world import ComposableSDFWorld, HeightFieldSDF
@@ -112,6 +113,55 @@ def test_dem_hertz_quaternions_aniso_and_strip_third_law() -> None:
     assert mom_err < 1e-10
     q_norm_err = float((dem2.q.norm(dim=-1) - 1.0).abs().max().item())
     assert q_norm_err < 1e-10
+
+
+def test_dem_update_world_and_static_sleep_quiescence() -> None:
+    """Verify 2-layer multi-radius DEM update_world + contact-wake sleep keeps 0.00 mm creep until impacted."""
+    rng = torch.Generator(device='cpu').manual_seed(14)
+    bed_l0 = make_granular_bed((-0.11, 0.11), (-0.11, 0.11), (-0.019, -0.005), 0.0172, jitter=0.14, seed=14, dtype=torch.float32)
+    bed_l1 = make_granular_bed((-0.10, 0.10), (-0.10, 0.10), (-0.005, 0.009), 0.0172, jitter=0.14, seed=15, dtype=torch.float32)
+    bed = torch.cat((bed_l0, bed_l1), dim=0)
+    radii = 0.0062 + 0.0020 * torch.rand((bed.shape[0],), generator=rng, dtype=torch.float32)
+
+    sdf0 = _make_walled_bed_sdf((-0.125, 0.125), (-0.125, 0.125), -0.022, 0.04)
+    dem = GranularDemGpuSolver(
+        bed, sdf0, batch=1, dt=0.005, substeps=12, radii=radii,
+        density=2600.0, youngs_modulus=1.4e6, poisson_ratio=0.25,
+        restitution=0.20, mu=0.88, mu_roll=0.65, mu_wall=0.92,
+        linear_damp=2.2, angular_damp=3.2, dtype=torch.float32,
+    )
+    for _ in range(160):
+        dem.step()
+    dem.v.zero_()
+    dem.omega.zero_()
+
+    z_shift = 0.012
+    dem.x[:, :, 2].add_(z_shift)
+    dem.update_world(_make_walled_bed_sdf((-0.125, 0.125), (-0.125, 0.125), -0.022 + z_shift, 0.04))
+    for _ in range(100):
+        dem.step()
+    dem.put_all_to_sleep(sleep_v=0.012, sleep_w=0.50, wake_v=0.095, calm_ticks=24)
+
+    x_eq = dem.x.clone()
+    for _ in range(30):
+        dem.step(dt=1.0 / 30.0, substeps=32)
+    drift_mm = float((dem.x - x_eq).norm(dim=-1).max().item() * 1000.0)
+    assert drift_mm < 0.05
+
+    z_top = float(dem.x[0, :, 2].max().item()) + 0.0075
+    bx = torch.tensor([[[0.02, 0.0, z_top + 0.008]]], device='cuda', dtype=torch.float32)
+    bv = torch.tensor([[[-0.30, 0.0, -0.03, 0.0, 0.0, 0.0]]], device='cuda', dtype=torch.float32)
+    br = torch.tensor([[0.018]], device='cuda', dtype=torch.float32)
+    bm = torch.tensor([[1.0]], device='cuda', dtype=torch.float32)
+    for _ in range(4):
+        dem.step(dt=1.0 / 30.0, substeps=32, body_x=bx, body_v=bv, body_radii=br, body_mass=bm, body_mu=0.65)
+        bx[0, 0, 0] -= 0.30 / 30.0
+        bx[0, 0, 2] = max(z_top + 0.006, float(bx[0, 0, 2].item()) - 0.03 / 30.0)
+    disp = (dem.x[0] - x_eq[0]).norm(dim=-1) * 1000.0
+    wake_disp_mm = float(disp.max().item())
+    assert wake_disp_mm > 2.0
+    far = (x_eq[0, :, 1].abs() > 0.085)
+    assert float(disp[far].max().item()) < 0.10
 
 
 def test_grass_euler_bernoulli_elastica_and_reciprocity() -> None:

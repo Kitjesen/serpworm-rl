@@ -568,6 +568,280 @@ def _surface_area(bmin: np.ndarray, bmax: np.ndarray) -> float:
     return float(2.0 * (e[0] * e[1] + e[1] * e[2] + e[2] * e[0]))
 
 
+_LBVH_MIN_TRIS = 2048
+_LBVH_MODULE: object | None = None
+
+_LBVH_CUDA_SOURCE = r"""
+__device__ __forceinline__ int lbvh_delta(
+    const unsigned int* __restrict__ codes, int n, int i, int j
+) {
+    if (j < 0 || j >= n) return -1;
+    unsigned int ci = codes[i];
+    unsigned int cj = codes[j];
+    if (ci != cj) {
+        return __clz(ci ^ cj);
+    }
+    return 32 + __clz((unsigned int)i ^ (unsigned int)j);
+}
+
+extern "C" __global__ void lbvh_build_topology_kernel(
+    const unsigned int* __restrict__ codes,
+    int n_tris,
+    int* __restrict__ left_arr,
+    int* __restrict__ right_arr,
+    int* __restrict__ parent_arr
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_tris - 1) return;
+    if (i == 0) {
+        parent_arr[0] = -1;
+    }
+
+    int d = (lbvh_delta(codes, n_tris, i, i + 1) - lbvh_delta(codes, n_tris, i, i - 1)) >= 0 ? 1 : -1;
+    int delta_min = lbvh_delta(codes, n_tris, i, i - d);
+    int l_max = 2;
+    while (lbvh_delta(codes, n_tris, i, i + l_max * d) > delta_min) {
+        l_max <<= 1;
+    }
+    int l = 0;
+    for (int t = l_max >> 1; t >= 1; t >>= 1) {
+        if (lbvh_delta(codes, n_tris, i, i + (l + t) * d) > delta_min) {
+            l += t;
+        }
+    }
+    int j = i + l * d;
+    int delta_node = lbvh_delta(codes, n_tris, i, j);
+
+    // Exact binary search for largest s in [0, l - 1] with delta(i, i + s*d) > delta_node
+    int lo = 0;
+    int hi = l;
+    while (hi - lo > 1) {
+        int m = (lo + hi) >> 1;
+        if (lbvh_delta(codes, n_tris, i, i + m * d) > delta_node) {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    int gamma = i + lo * d + (d < 0 ? -1 : 0);
+    int first = (i < j) ? i : j;
+    int last = (i < j) ? j : i;
+
+    int lc = (first == gamma) ? (n_tris - 1 + gamma) : gamma;
+    int rc = (last == gamma + 1) ? (n_tris - 1 + gamma + 1) : (gamma + 1);
+
+    left_arr[i] = lc;
+    right_arr[i] = rc;
+    parent_arr[lc] = i;
+    parent_arr[rc] = i;
+}
+
+extern "C" __global__ void lbvh_refit_aabb_kernel(
+    const float* __restrict__ verts,
+    const int* __restrict__ faces,
+    const int* __restrict__ mat_ids,
+    const int* __restrict__ tri_order,
+    const int* __restrict__ left_arr,
+    const int* __restrict__ right_arr,
+    const int* __restrict__ parent_arr,
+    int n_tris,
+    float aabb_pad,
+    int* __restrict__ visit_cnt,
+    int* __restrict__ node_height,
+    int* __restrict__ nodes,
+    int* __restrict__ tris
+) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n_tris) return;
+
+    int orig_id = tri_order[k];
+    int i0 = faces[orig_id * 3 + 0];
+    int i1 = faces[orig_id * 3 + 1];
+    int i2 = faces[orig_id * 3 + 2];
+
+    float v0x = verts[i0 * 3 + 0], v0y = verts[i0 * 3 + 1], v0z = verts[i0 * 3 + 2];
+    float v1x = verts[i1 * 3 + 0], v1y = verts[i1 * 3 + 1], v1z = verts[i1 * 3 + 2];
+    float v2x = verts[i2 * 3 + 0], v2y = verts[i2 * 3 + 1], v2z = verts[i2 * 3 + 2];
+
+    float bmin_x = fminf(fminf(v0x, v1x), v2x) - aabb_pad;
+    float bmin_y = fminf(fminf(v0y, v1y), v2y) - aabb_pad;
+    float bmin_z = fminf(fminf(v0z, v1z), v2z) - aabb_pad;
+    float bmax_x = fmaxf(fmaxf(v0x, v1x), v2x) + aabb_pad;
+    float bmax_y = fmaxf(fmaxf(v0y, v1y), v2y) + aabb_pad;
+    float bmax_z = fmaxf(fmaxf(v0z, v1z), v2z) + aabb_pad;
+
+    // Pack reordered triangle [F, 12] int32 directly on GPU
+    int tb = k * 12;
+    tris[tb + 0] = __float_as_int(v0x);
+    tris[tb + 1] = __float_as_int(v0y);
+    tris[tb + 2] = __float_as_int(v0z);
+    tris[tb + 3] = orig_id;
+    tris[tb + 4] = __float_as_int(v1x - v0x);
+    tris[tb + 5] = __float_as_int(v1y - v0y);
+    tris[tb + 6] = __float_as_int(v1z - v0z);
+    tris[tb + 7] = mat_ids[orig_id];
+    tris[tb + 8] = __float_as_int(v2x - v0x);
+    tris[tb + 9] = __float_as_int(v2y - v0y);
+    tris[tb + 10] = __float_as_int(v2z - v0z);
+    tris[tb + 11] = 0;
+
+    int leaf = (n_tris - 1) + k;
+    int nb = leaf * 8;
+    nodes[nb + 0] = __float_as_int(bmin_x);
+    nodes[nb + 1] = __float_as_int(bmin_y);
+    nodes[nb + 2] = __float_as_int(bmin_z);
+    nodes[nb + 3] = k;   // tri_start in reordered tris[]
+    nodes[nb + 4] = __float_as_int(bmax_x);
+    nodes[nb + 5] = __float_as_int(bmax_y);
+    nodes[nb + 6] = __float_as_int(bmax_z);
+    nodes[nb + 7] = -1;  // neg_cnt = -1 (leaf of 1 tri)
+    node_height[leaf] = 0;
+
+    volatile int* v_nodes = nodes;
+    volatile int* v_height = node_height;
+
+    int curr = parent_arr[leaf];
+    while (curr >= 0) {
+        __threadfence();
+        int visited = atomicAdd(&visit_cnt[curr], 1);
+        if (visited == 0) {
+            break;
+        }
+        __threadfence();
+
+        int lc = left_arr[curr];
+        int rc = right_arr[curr];
+        int lb = lc * 8;
+        int rb = rc * 8;
+
+        float lmin_x = __int_as_float(v_nodes[lb + 0]);
+        float lmin_y = __int_as_float(v_nodes[lb + 1]);
+        float lmin_z = __int_as_float(v_nodes[lb + 2]);
+        float lmax_x = __int_as_float(v_nodes[lb + 4]);
+        float lmax_y = __int_as_float(v_nodes[lb + 5]);
+        float lmax_z = __int_as_float(v_nodes[lb + 6]);
+
+        float rmin_x = __int_as_float(v_nodes[rb + 0]);
+        float rmin_y = __int_as_float(v_nodes[rb + 1]);
+        float rmin_z = __int_as_float(v_nodes[rb + 2]);
+        float rmax_x = __int_as_float(v_nodes[rb + 4]);
+        float rmax_y = __int_as_float(v_nodes[rb + 5]);
+        float rmax_z = __int_as_float(v_nodes[rb + 6]);
+
+        int cb = curr * 8;
+        v_nodes[cb + 0] = __float_as_int(fminf(lmin_x, rmin_x));
+        v_nodes[cb + 1] = __float_as_int(fminf(lmin_y, rmin_y));
+        v_nodes[cb + 2] = __float_as_int(fminf(lmin_z, rmin_z));
+        v_nodes[cb + 3] = lc;
+        v_nodes[cb + 4] = __float_as_int(fmaxf(lmax_x, rmax_x));
+        v_nodes[cb + 5] = __float_as_int(fmaxf(lmax_y, rmax_y));
+        v_nodes[cb + 6] = __float_as_int(fmaxf(lmax_z, rmax_z));
+        v_nodes[cb + 7] = rc;
+
+        int hl = v_height[lc];
+        int hr = v_height[rc];
+        v_height[curr] = 1 + ((hl > hr) ? hl : hr);
+
+        curr = parent_arr[curr];
+    }
+}
+"""
+
+
+def _expand_bits_10_i32(v: torch.Tensor) -> torch.Tensor:
+    v = (v | (v << 16)) & 0x030000FF
+    v = (v | (v << 8)) & 0x0300F00F
+    v = (v | (v << 4)) & 0x030C30C3
+    v = (v | (v << 2)) & 0x09249249
+    return v
+
+
+def _build_gpu_lbvh(
+    v_gpu: torch.Tensor,
+    f_gpu: torch.Tensor,
+    mat_gpu: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Build Karras-2012 Morton LBVH directly on CUDA via NVRTC."""
+    from serpworm.physics.rom_nvrtc import NvrtcModule
+
+    dev = v_gpu.device
+    n_tris = int(f_gpu.shape[0])
+    v0 = v_gpu[f_gpu[:, 0]]
+    v1 = v_gpu[f_gpu[:, 1]]
+    v2 = v_gpu[f_gpu[:, 2]]
+    if n_tris == 1:
+        bmin = torch.minimum(torch.minimum(v0, v1), v2) - _AABB_PAD
+        bmax = torch.maximum(torch.maximum(v0, v1), v2) + _AABB_PAD
+        nodes = torch.empty((1, 8), device=dev, dtype=torch.int32)
+        nodes[:, 0:3] = bmin.view(torch.int32)
+        nodes[:, 3] = 0
+        nodes[:, 4:7] = bmax.view(torch.int32)
+        nodes[:, 7] = -1
+        tris = torch.zeros((1, 12), device=dev, dtype=torch.int32)
+        tris[:, 0:3] = v0.view(torch.int32)
+        tris[:, 3] = 0
+        tris[:, 4:7] = (v1 - v0).contiguous().view(torch.int32)
+        tris[:, 7] = mat_gpu[0:1]
+        tris[:, 8:11] = (v2 - v0).contiguous().view(torch.int32)
+        return nodes, tris, 0
+
+    tri_cent = (v0 + v1 + v2) * (1.0 / 3.0)
+    cmin = tri_cent.min(dim=0).values
+    cext = (tri_cent.max(dim=0).values - cmin).clamp_min(1e-9)
+    q = ((tri_cent - cmin) / cext * 1023.0).clamp(0.0, 1023.0).to(torch.int32)
+    morton = (_expand_bits_10_i32(q[:, 0]) << 2) | (_expand_bits_10_i32(q[:, 1]) << 1) | _expand_bits_10_i32(q[:, 2])
+    sorted_codes, tri_order = torch.sort(morton)
+    tri_order_i32 = tri_order.to(torch.int32).contiguous()
+
+    n_nodes = 2 * n_tris - 1
+    left_arr = torch.empty((n_tris - 1,), device=dev, dtype=torch.int32)
+    right_arr = torch.empty((n_tris - 1,), device=dev, dtype=torch.int32)
+    parent_arr = torch.empty((n_nodes,), device=dev, dtype=torch.int32)
+    visit_cnt = torch.zeros((n_tris - 1,), device=dev, dtype=torch.int32)
+    node_height = torch.empty((n_nodes,), device=dev, dtype=torch.int32)
+    nodes = torch.empty((n_nodes, 8), device=dev, dtype=torch.int32)
+    tris = torch.empty((n_tris, 12), device=dev, dtype=torch.int32)
+
+    import ctypes
+
+    mod = NvrtcModule.get_cached(_LBVH_CUDA_SOURCE, 'flexgraph_lbvh', extra_opts=('--use_fast_math',))
+    blk = 256
+    mod.launch(
+        'lbvh_build_topology_kernel',
+        ((n_tris - 1 + blk - 1) // blk, 1, 1),
+        (blk, 1, 1),
+        [
+            ctypes.c_uint64(sorted_codes.data_ptr()),
+            ctypes.c_int(n_tris),
+            ctypes.c_uint64(left_arr.data_ptr()),
+            ctypes.c_uint64(right_arr.data_ptr()),
+            ctypes.c_uint64(parent_arr.data_ptr()),
+        ],
+    )
+    mod.launch(
+        'lbvh_refit_aabb_kernel',
+        ((n_tris + blk - 1) // blk, 1, 1),
+        (blk, 1, 1),
+        [
+            ctypes.c_uint64(v_gpu.data_ptr()),
+            ctypes.c_uint64(f_gpu.data_ptr()),
+            ctypes.c_uint64(mat_gpu.data_ptr()),
+            ctypes.c_uint64(tri_order_i32.data_ptr()),
+            ctypes.c_uint64(left_arr.data_ptr()),
+            ctypes.c_uint64(right_arr.data_ptr()),
+            ctypes.c_uint64(parent_arr.data_ptr()),
+            ctypes.c_int(n_tris),
+            ctypes.c_float(_AABB_PAD),
+            ctypes.c_uint64(visit_cnt.data_ptr()),
+            ctypes.c_uint64(node_height.data_ptr()),
+            ctypes.c_uint64(nodes.data_ptr()),
+            ctypes.c_uint64(tris.data_ptr()),
+        ],
+    )
+    max_depth = int(node_height[0].item())
+    return nodes, tris, max_depth
+
+
 def _build_binned_sah_bvh(
     tri_min: np.ndarray,
     tri_max: np.ndarray,
@@ -621,8 +895,8 @@ def _build_binned_sah_bvh(
         best_split_pos = 0.0
         best_cost = float('inf')
 
-        # Enforce depth ceiling via balanced median split if deep in tree
-        if depth < _MAX_SAFE_DEPTH and float(cext.max()) > 1e-9:
+        # Skip 3-axis 16-bin SAH overhead for tiny nodes (count <= 16); use O(count) widest-axis median split
+        if count > 16 and depth < _MAX_SAFE_DEPTH and float(cext.max()) > 1e-9:
             parent_sa = max(_surface_area(bmin, bmax), 1e-18)
             t_mins = tri_min[ids]
             t_maxs = tri_max[ids]
@@ -715,7 +989,81 @@ class GpuTriangleBVH:
         mat_ids: torch.Tensor | np.ndarray | int = 0,
         max_leaf_size: int = 4,
         device: str | torch.device = 'cuda',
+        build_mode: str = 'auto',
     ) -> None:
+        if build_mode not in ('auto', 'sah', 'lbvh'):
+            raise ValueError(f"build_mode must be 'auto', 'sah', or 'lbvh', got {build_mode!r}")
+
+        dev = torch.device(device)
+        n_tris = int(faces.shape[0]) if hasattr(faces, 'shape') and len(faces.shape) >= 1 else 0
+        leaf_sz = max(1, int(max_leaf_size))
+        use_lbvh = (
+            dev.type == 'cuda'
+            and torch.cuda.is_available()
+            and (build_mode == 'lbvh' or (build_mode == 'auto' and n_tris >= _LBVH_MIN_TRIS))
+        )
+
+        if use_lbvh:
+            v_gpu = (
+                vertices.detach().to(device=dev, dtype=torch.float32).contiguous()
+                if isinstance(vertices, torch.Tensor)
+                else torch.as_tensor(vertices, dtype=torch.float32, device=dev).contiguous()
+            )
+            f_gpu = (
+                faces.detach().to(device=dev, dtype=torch.int32).contiguous()
+                if isinstance(faces, torch.Tensor)
+                else torch.as_tensor(faces, dtype=torch.int32, device=dev).contiguous()
+            )
+            if v_gpu.ndim != 2 or v_gpu.shape[1] != 3 or v_gpu.shape[0] < 3:
+                raise ValueError(f'vertices must have shape (V >= 3, 3), got {tuple(v_gpu.shape)}')
+            if f_gpu.ndim != 2 or f_gpu.shape[1] != 3 or f_gpu.shape[0] < 1:
+                raise ValueError(f'faces must have shape (F >= 1, 3), got {tuple(f_gpu.shape)}')
+            if not bool(torch.isfinite(v_gpu).all().item()):
+                raise ValueError('vertices must be finite (no NaN/Inf)')
+            f_min = int(f_gpu.min().item())
+            f_max = int(f_gpu.max().item())
+            if f_min < 0 or f_max >= int(v_gpu.shape[0]):
+                raise ValueError(
+                    f'face indices out of range [0, {int(v_gpu.shape[0]) - 1}]: '
+                    f'min={f_min}, max={f_max}'
+                )
+            n_tris = int(f_gpu.shape[0])
+            if isinstance(mat_ids, int):
+                mat_gpu = torch.full((n_tris,), int(mat_ids), dtype=torch.int32, device=dev)
+            else:
+                mat_gpu = (
+                    mat_ids.detach().to(device=dev, dtype=torch.int32).reshape(-1).contiguous()
+                    if isinstance(mat_ids, torch.Tensor)
+                    else torch.as_tensor(mat_ids, dtype=torch.int32, device=dev).reshape(-1).contiguous()
+                )
+                if tuple(mat_gpu.shape) != (n_tris,):
+                    raise ValueError(f'mat_ids shape {tuple(mat_gpu.shape)} does not match num_triangles ({n_tris},)')
+
+            nodes_gpu, tris_gpu, max_depth = _build_gpu_lbvh(v_gpu, f_gpu, mat_gpu)
+            if max_depth < 62:
+                root_vals = nodes_gpu[0].cpu().view(torch.float32)
+                self.uid: int = next(_NEXT_BVH_UID)
+                self.device: torch.device = dev
+                self.num_vertices: int = int(v_gpu.shape[0])
+                self.num_triangles: int = n_tris
+                self.num_nodes: int = int(nodes_gpu.shape[0])
+                self.max_depth: int = int(max_depth)
+                self.max_leaf_size: int = 1
+                self.bounds_min: tuple[float, float, float] = (
+                    float(root_vals[0].item()) + _AABB_PAD,
+                    float(root_vals[1].item()) + _AABB_PAD,
+                    float(root_vals[2].item()) + _AABB_PAD,
+                )
+                self.bounds_max: tuple[float, float, float] = (
+                    float(root_vals[4].item()) - _AABB_PAD,
+                    float(root_vals[5].item()) - _AABB_PAD,
+                    float(root_vals[6].item()) - _AABB_PAD,
+                )
+                self.nodes_gpu: torch.Tensor = nodes_gpu
+                self.tris_gpu: torch.Tensor = tris_gpu
+                return
+            # Fall back to bounded-depth CPU binned SAH if degenerate Morton tree hit depth >= 62
+
         v_np = (
             vertices.detach().cpu().numpy()
             if isinstance(vertices, torch.Tensor)
@@ -758,7 +1106,6 @@ class GpuTriangleBVH:
         tri_max = np.maximum(np.maximum(v0, v1), v2)
         tri_cent = (v0 + v1 + v2) * np.float32(1.0 / 3.0)
 
-        leaf_sz = max(1, int(max_leaf_size))
         node_bmin, node_bmax, node_meta, tri_order, max_depth = _build_binned_sah_bvh(
             tri_min, tri_max, tri_cent, leaf_sz
         )

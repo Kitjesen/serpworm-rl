@@ -93,6 +93,7 @@ class PbrMaterial:
     tex_id: int = -1
     uv_scale: tuple[float, float] = (1.0, 1.0)
     normal_strength: float = 1.0
+    alpha: float = 1.0
 
     def with_texture(
         self,
@@ -762,6 +763,7 @@ struct PbrParams {
     int has_obj_albedo, def_V, def_F, def_chunks;
     int def_two_sided, def_seg, pt_N, pt_gx;
     int pt_gy, pt_gz, pt_max_cell, pt_seg;
+    int prim_chunks, oprim_chunks, mesh_chunks, pad_i1;
     float fx, fy, cx, cy;
     float min_depth, max_depth, slant_max, ao_radius;
     float sdf_eps, hdri_intensity, gi_intensity, depth_noise_base;
@@ -1091,16 +1093,22 @@ struct PbrScene {
     int P;
     int has_robot;
     float bs_x, bs_y, bs_z, bs_r;
+    const float* prim_chunk_aabb;
+    int prim_chunks;
     const float* opw;
     const float* ops;
     int Po;
     int has_obj;
     float obs_x, obs_y, obs_z, obs_r;
+    const float* oprim_chunk_aabb;
+    int oprim_chunks;
     const float* mw;
     const float* ms;
     int Pm;
     int has_mesh_inst;
     float mbs_x, mbs_y, mbs_z, mbs_r;
+    const float* mesh_chunk_aabb;
+    int mesh_chunks;
     const int4* mbvh_nodes;
     const int4* mbvh_tris;
     const float* mbvh_attr;
@@ -1194,11 +1202,33 @@ __device__ __forceinline__ bool pbr_sphere_hit(
 __device__ __forceinline__ bool pbr_prim_list_trace(
     const float* pw, const float* ps, int count,
     float bx, float by, float bz, float br,
+    const float* chunk_aabb, int n_chunks,
     PV3 o, PV3 d, float tmin, float& tbest, int& pbest, bool any_hit
 ) {
     if (count <= 0 || pw == nullptr || ps == nullptr) return false;
     if (!pbr_sphere_hit(bx, by, bz, br, o, d, tmin, tbest)) return false;
     bool hit = false;
+    if (count > 16 && n_chunks > 0 && chunk_aabb != nullptr) {
+        for (int c = 0; c < n_chunks; ++c) {
+            const float* ca = chunk_aabb + c * 6;
+            float te, tx;
+            if (!pbr_aabb_hit(ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], o, d, tmin, tbest, te, tx)) continue;
+            int p0 = c * 8;
+            int p1 = (p0 + 8 < count) ? (p0 + 8) : count;
+            for (int p = p0; p < p1; ++p) {
+                const float* w = pw + p * 16;
+                int type = (int)ps[p * 28];
+                float t = pbr_prim_t(w, type, o, d, tmin, tbest);
+                if (t >= 0.0f && t < tbest) {
+                    tbest = t;
+                    pbest = p;
+                    hit = true;
+                    if (any_hit) return true;
+                }
+            }
+        }
+        return hit;
+    }
     for (int p = 0; p < count; ++p) {
         const float* w = pw + p * 16;
         int type = (int)ps[p * 28];
@@ -1229,7 +1259,8 @@ __device__ __forceinline__ void pbr_trace(
     float tb = tmax;
     int pb = -1;
     if (sc.has_robot != 0 && pbr_prim_list_trace(
-            sc.pw, sc.ps, sc.P, sc.bs_x, sc.bs_y, sc.bs_z, sc.bs_r, o, d, tmin, tb, pb, false)) {
+            sc.pw, sc.ps, sc.P, sc.bs_x, sc.bs_y, sc.bs_z, sc.bs_r,
+            sc.prim_chunk_aabb, sc.prim_chunks, o, d, tmin, tb, pb, false)) {
         const float* w = sc.pw + pb * 16;
         int type = (int)sc.ps[pb * 28];
         PV3 p = o + d * tb;
@@ -1245,7 +1276,8 @@ __device__ __forceinline__ void pbr_trace(
         float to = h.t;
         int ob = -1;
         if (pbr_prim_list_trace(
-                sc.opw, sc.ops, sc.Po, sc.obs_x, sc.obs_y, sc.obs_z, sc.obs_r, o, d, tmin, to, ob, false)) {
+                sc.opw, sc.ops, sc.Po, sc.obs_x, sc.obs_y, sc.obs_z, sc.obs_r,
+                sc.oprim_chunk_aabb, sc.oprim_chunks, o, d, tmin, to, ob, false)) {
             const float* w = sc.opw + ob * 16;
             int type = (int)sc.ops[ob * 28];
             PV3 p = o + d * to;
@@ -1261,77 +1293,88 @@ __device__ __forceinline__ void pbr_trace(
 #if FG_HAS_BVH && FG_HAS_MESH_INST
     if (sc.has_mesh_inst != 0 && sc.mbvh_nodes != nullptr &&
         pbr_sphere_hit(sc.mbs_x, sc.mbs_y, sc.mbs_z, sc.mbs_r, o, d, tmin, h.t)) {
-        for (int m = 0; m < sc.Pm; ++m) {
-            const float* mw = sc.mw + m * 16;
-            if (!pbr_sphere_hit(mw[10], mw[11], mw[12], mw[13], o, d, tmin, h.t)) continue;
-            const float* ms = sc.ms + m * 32;
-            PV3 pw = pload3(mw);
-            const float* qw = mw + 3;
-            PV3 isc = pload3(mw + 7);
-            PV3 ol = pq_rot_inv(qw, o - pw) * isc;
-            PV3 dl_un = pq_rot_inv(qw, d) * isc;
-            float dlen = plen(dl_un);
-            if (dlen < 1e-12f) continue;
-            float inv_dlen = 1.0f / dlen;
-            PV3 dl = dl_un * inv_dlen;
-            int node_off = (int)ms[2];
-            int tri_off = (int)ms[3];
-            BvhHit bh = bvh_trace_ray(
-                ol.x, ol.y, ol.z, dl.x, dl.y, dl.z,
-                tmin * dlen, h.t * dlen,
-                sc.mbvh_nodes + (size_t)node_off * 2,
-                sc.mbvh_tris + (size_t)tri_off * 3,
-                sc.bvh_two_sided, 1
-            );
-            if (bh.hit != 0) {
-                float tw = bh.t * inv_dlen;
-                if (tw >= tmin && tw < h.t) {
-                    const float* a = sc.mbvh_attr + (size_t)(tri_off + bh.tri_id) * 28;
-                    PV3 pl = ol + dl * bh.t;
-                    PV3 v0 = pload3(a);
-                    PV3 e1 = pload3(a + 3);
-                    PV3 e2 = pload3(a + 6);
-                    PV3 vp = pl - v0;
-                    float d00 = pdot(e1, e1);
-                    float d01 = pdot(e1, e2);
-                    float d11 = pdot(e2, e2);
-                    float d20 = pdot(vp, e1);
-                    float d21 = pdot(vp, e2);
-                    float denom = d00 * d11 - d01 * d01;
-                    float bu = 0.0f, bv = 0.0f;
-                    if (fabsf(denom) > 1e-20f) {
-                        float inv_d = 1.0f / denom;
-                        bu = (d11 * d20 - d01 * d21) * inv_d;
-                        bv = (d00 * d21 - d01 * d20) * inv_d;
+        const bool use_mchunks = (sc.Pm > 8 && sc.mesh_chunks > 0 && sc.mesh_chunk_aabb != nullptr);
+        const int n_mc = use_mchunks ? sc.mesh_chunks : 1;
+        for (int mc = 0; mc < n_mc; ++mc) {
+            if (use_mchunks) {
+                const float* ca = sc.mesh_chunk_aabb + mc * 6;
+                float te_m, tx_m;
+                if (!pbr_aabb_hit(ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], o, d, tmin, h.t, te_m, tx_m)) continue;
+            }
+            const int m0 = use_mchunks ? (mc * 8) : 0;
+            const int m1 = use_mchunks ? ((m0 + 8 < sc.Pm) ? (m0 + 8) : sc.Pm) : sc.Pm;
+            for (int m = m0; m < m1; ++m) {
+                const float* mw = sc.mw + m * 16;
+                if (!pbr_sphere_hit(mw[10], mw[11], mw[12], mw[13], o, d, tmin, h.t)) continue;
+                const float* ms = sc.ms + m * 32;
+                PV3 pw = pload3(mw);
+                const float* qw = mw + 3;
+                PV3 isc = pload3(mw + 7);
+                PV3 ol = pq_rot_inv(qw, o - pw) * isc;
+                PV3 dl_un = pq_rot_inv(qw, d) * isc;
+                float dlen = plen(dl_un);
+                if (dlen < 1e-12f) continue;
+                float inv_dlen = 1.0f / dlen;
+                PV3 dl = dl_un * inv_dlen;
+                int node_off = (int)ms[2];
+                int tri_off = (int)ms[3];
+                BvhHit bh = bvh_trace_ray(
+                    ol.x, ol.y, ol.z, dl.x, dl.y, dl.z,
+                    tmin * dlen, h.t * dlen,
+                    sc.mbvh_nodes + (size_t)node_off * 2,
+                    sc.mbvh_tris + (size_t)tri_off * 3,
+                    sc.bvh_two_sided, 1
+                );
+                if (bh.hit != 0) {
+                    float tw = bh.t * inv_dlen;
+                    if (tw >= tmin && tw < h.t) {
+                        const float* a = sc.mbvh_attr + (size_t)(tri_off + bh.tri_id) * 28;
+                        PV3 pl = ol + dl * bh.t;
+                        PV3 v0 = pload3(a);
+                        PV3 e1 = pload3(a + 3);
+                        PV3 e2 = pload3(a + 6);
+                        PV3 vp = pl - v0;
+                        float d00 = pdot(e1, e1);
+                        float d01 = pdot(e1, e2);
+                        float d11 = pdot(e2, e2);
+                        float d20 = pdot(vp, e1);
+                        float d21 = pdot(vp, e2);
+                        float denom = d00 * d11 - d01 * d01;
+                        float bu = 0.0f, bv = 0.0f;
+                        if (fabsf(denom) > 1e-20f) {
+                            float inv_d = 1.0f / denom;
+                            bu = (d11 * d20 - d01 * d21) * inv_d;
+                            bv = (d00 * d21 - d01 * d20) * inv_d;
+                        }
+                        bu = psat(bu); bv = psat(bv);
+                        if (bu + bv > 1.0f) { float s = 1.0f / (bu + bv); bu *= s; bv *= s; }
+                        float bw = 1.0f - bu - bv;
+                        PV3 nl = pnorm(pload3(a + 9) * bw + pload3(a + 12) * bu + pload3(a + 15) * bv);
+                        PV3 ngl = pv(bh.normal[0], bh.normal[1], bh.normal[2]);
+                        if (pdot(nl, ngl) < 0.0f) nl = nl * -1.0f;
+                        PV3 nw = pnorm(pq_rot(qw, nl * isc));
+                        PV3 ngw = pnorm(pq_rot(qw, ngl * isc));
+                        if (pdot(ngw, d) > 0.0f) ngw = ngw * -1.0f;
+                        if (pdot(nw, ngw) < 0.0f) nw = nw * -1.0f;
+                        PV3 sc_v = pload3(ms + 11);
+                        PV3 tanw = pq_rot(qw, pload3(a + 24) * sc_v);
+                        tanw = tanw - nw * pdot(tanw, nw);
+                        float tl = plen(tanw);
+                        if (tl > 1e-6f) {
+                            tanw = tanw * (1.0f / tl);
+                        } else {
+                            PV3 tb_dummy;
+                            pbr_basis(nw, tanw, tb_dummy);
+                        }
+                        h.t = tw; h.kind = 5; h.prim = m; h.mat = bh.mat_id;
+                        h.seg = (int)ms[28];
+                        h.nx = nw.x; h.ny = nw.y; h.nz = nw.z;
+                        h.gnx = ngw.x; h.gny = ngw.y; h.gnz = ngw.z;
+                        h.u = a[18] * bw + a[20] * bu + a[22] * bv;
+                        h.v = a[19] * bw + a[21] * bu + a[23] * bv;
+                        h.tx = tanw.x; h.ty = tanw.y; h.tz = tanw.z;
+                        h.tsign = a[27];
                     }
-                    bu = psat(bu); bv = psat(bv);
-                    if (bu + bv > 1.0f) { float s = 1.0f / (bu + bv); bu *= s; bv *= s; }
-                    float bw = 1.0f - bu - bv;
-                    PV3 nl = pnorm(pload3(a + 9) * bw + pload3(a + 12) * bu + pload3(a + 15) * bv);
-                    PV3 ngl = pv(bh.normal[0], bh.normal[1], bh.normal[2]);
-                    if (pdot(nl, ngl) < 0.0f) nl = nl * -1.0f;
-                    PV3 nw = pnorm(pq_rot(qw, nl * isc));
-                    PV3 ngw = pnorm(pq_rot(qw, ngl * isc));
-                    if (pdot(ngw, d) > 0.0f) ngw = ngw * -1.0f;
-                    if (pdot(nw, ngw) < 0.0f) nw = nw * -1.0f;
-                    PV3 sc_v = pload3(ms + 11);
-                    PV3 tanw = pq_rot(qw, pload3(a + 24) * sc_v);
-                    tanw = tanw - nw * pdot(tanw, nw);
-                    float tl = plen(tanw);
-                    if (tl > 1e-6f) {
-                        tanw = tanw * (1.0f / tl);
-                    } else {
-                        PV3 tb_dummy;
-                        pbr_basis(nw, tanw, tb_dummy);
-                    }
-                    h.t = tw; h.kind = 5; h.prim = m; h.mat = bh.mat_id;
-                    h.seg = (int)ms[28];
-                    h.nx = nw.x; h.ny = nw.y; h.nz = nw.z;
-                    h.gnx = ngw.x; h.gny = ngw.y; h.gnz = ngw.z;
-                    h.u = a[18] * bw + a[20] * bu + a[22] * bv;
-                    h.v = a[19] * bw + a[21] * bu + a[23] * bv;
-                    h.tx = tanw.x; h.ty = tanw.y; h.tz = tanw.z;
-                    h.tsign = a[27];
                 }
             }
         }
@@ -1467,42 +1510,55 @@ __device__ __forceinline__ bool pbr_occluded(const PbrScene& sc, PV3 o, PV3 d, f
     float tb = tmax;
     int pb = -1;
     if (sc.has_robot != 0 && pbr_prim_list_trace(
-            sc.pw, sc.ps, sc.P, sc.bs_x, sc.bs_y, sc.bs_z, sc.bs_r, o, d, 0.0f, tb, pb, true)) {
+            sc.pw, sc.ps, sc.P, sc.bs_x, sc.bs_y, sc.bs_z, sc.bs_r,
+            sc.prim_chunk_aabb, sc.prim_chunks, o, d, 0.0f, tb, pb, true)) {
         return true;
     }
     if (sc.has_obj != 0) {
         float to = tmax;
         int ob = -1;
         if (pbr_prim_list_trace(
-                sc.opw, sc.ops, sc.Po, sc.obs_x, sc.obs_y, sc.obs_z, sc.obs_r, o, d, 0.0f, to, ob, true)) {
+                sc.opw, sc.ops, sc.Po, sc.obs_x, sc.obs_y, sc.obs_z, sc.obs_r,
+                sc.oprim_chunk_aabb, sc.oprim_chunks, o, d, 0.0f, to, ob, true)) {
             return true;
         }
     }
 #if FG_HAS_BVH && FG_HAS_MESH_INST
     if (sc.has_mesh_inst != 0 && sc.mbvh_nodes != nullptr &&
         pbr_sphere_hit(sc.mbs_x, sc.mbs_y, sc.mbs_z, sc.mbs_r, o, d, 0.0f, tmax)) {
-        for (int m = 0; m < sc.Pm; ++m) {
-            const float* mw = sc.mw + m * 16;
-            if (!pbr_sphere_hit(mw[10], mw[11], mw[12], mw[13], o, d, 0.0f, tmax)) continue;
-            const float* ms = sc.ms + m * 32;
-            PV3 pw = pload3(mw);
-            const float* qw = mw + 3;
-            PV3 isc = pload3(mw + 7);
-            PV3 ol = pq_rot_inv(qw, o - pw) * isc;
-            PV3 dl_un = pq_rot_inv(qw, d) * isc;
-            float dlen = plen(dl_un);
-            if (dlen < 1e-12f) continue;
-            PV3 dl = dl_un * (1.0f / dlen);
-            int node_off = (int)ms[2];
-            int tri_off = (int)ms[3];
-            BvhHit bh = bvh_trace_ray(
-                ol.x, ol.y, ol.z, dl.x, dl.y, dl.z,
-                0.0f, tmax * dlen,
-                sc.mbvh_nodes + (size_t)node_off * 2,
-                sc.mbvh_tris + (size_t)tri_off * 3,
-                sc.bvh_two_sided, 1
-            );
-            if (bh.hit != 0) return true;
+        const bool use_mchunks = (sc.Pm > 8 && sc.mesh_chunks > 0 && sc.mesh_chunk_aabb != nullptr);
+        const int n_mc = use_mchunks ? sc.mesh_chunks : 1;
+        for (int mc = 0; mc < n_mc; ++mc) {
+            if (use_mchunks) {
+                const float* ca = sc.mesh_chunk_aabb + mc * 6;
+                float te_m, tx_m;
+                if (!pbr_aabb_hit(ca[0], ca[1], ca[2], ca[3], ca[4], ca[5], o, d, 0.0f, tmax, te_m, tx_m)) continue;
+            }
+            const int m0 = use_mchunks ? (mc * 8) : 0;
+            const int m1 = use_mchunks ? ((m0 + 8 < sc.Pm) ? (m0 + 8) : sc.Pm) : sc.Pm;
+            for (int m = m0; m < m1; ++m) {
+                const float* mw = sc.mw + m * 16;
+                if (!pbr_sphere_hit(mw[10], mw[11], mw[12], mw[13], o, d, 0.0f, tmax)) continue;
+                const float* ms = sc.ms + m * 32;
+                PV3 pw = pload3(mw);
+                const float* qw = mw + 3;
+                PV3 isc = pload3(mw + 7);
+                PV3 ol = pq_rot_inv(qw, o - pw) * isc;
+                PV3 dl_un = pq_rot_inv(qw, d) * isc;
+                float dlen = plen(dl_un);
+                if (dlen < 1e-12f) continue;
+                PV3 dl = dl_un * (1.0f / dlen);
+                int node_off = (int)ms[2];
+                int tri_off = (int)ms[3];
+                BvhHit bh = bvh_trace_ray(
+                    ol.x, ol.y, ol.z, dl.x, dl.y, dl.z,
+                    0.0f, tmax * dlen,
+                    sc.mbvh_nodes + (size_t)node_off * 2,
+                    sc.mbvh_tris + (size_t)tri_off * 3,
+                    sc.bvh_two_sided, 1
+                );
+                if (bh.hit != 0) return true;
+            }
         }
     }
 #endif
@@ -2402,6 +2458,74 @@ extern "C" __global__ void pbr_mesh_bound_kernel(
     }
 }
 
+extern "C" __global__ void pbr_prim_chunk_bounds_kernel(
+    PbrParams P, int n_chunks, const float* __restrict__ ps, const float* __restrict__ pw,
+    float* __restrict__ chunk_aabb
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P.B * n_chunks) return;
+    int b = idx / n_chunks;
+    int c = idx - b * n_chunks;
+    int p0 = c * 8;
+    int p1 = (p0 + 8 < P.P) ? (p0 + 8) : P.P;
+    float mn0 = 1e30f, mn1 = 1e30f, mn2 = 1e30f;
+    float mx0 = -1e30f, mx1 = -1e30f, mx2 = -1e30f;
+    for (int p = p0; p < p1; ++p) {
+        const float* w = pw + ((size_t)b * P.P + p) * 16;
+        int type = (int)ps[p * 28];
+        PV3 ctr;
+        float rr;
+        if (type == 0) { ctr = pload3(w); rr = w[15]; }
+        else if (type == 1) {
+            PV3 a = pload3(w), bb = pload3(w + 3);
+            ctr = (a + bb) * 0.5f;
+            rr = 0.5f * plen(bb - a) + w[15];
+        } else if (type == 3) {
+            ctr = pload3(w);
+            rr = sqrtf(w[12] * w[12] + w[15] * w[15]);
+        } else {
+            ctr = pload3(w);
+            rr = sqrtf(w[12] * w[12] + w[13] * w[13] + w[14] * w[14]);
+        }
+        mn0 = fminf(mn0, ctr.x - rr); mx0 = fmaxf(mx0, ctr.x + rr);
+        mn1 = fminf(mn1, ctr.y - rr); mx1 = fmaxf(mx1, ctr.y + rr);
+        mn2 = fminf(mn2, ctr.z - rr); mx2 = fmaxf(mx2, ctr.z + rr);
+    }
+    if (!isfinite(mn0) || !isfinite(mx0) || !isfinite(mn1) || !isfinite(mx1) || !isfinite(mn2) || !isfinite(mx2)) {
+        mn0 = mn1 = mn2 = -1e6f; mx0 = mx1 = mx2 = 1e6f;
+    }
+    float* out = chunk_aabb + (size_t)idx * 6;
+    out[0] = mn0 - 1e-4f; out[1] = mn1 - 1e-4f; out[2] = mn2 - 1e-4f;
+    out[3] = mx0 + 1e-4f; out[4] = mx1 + 1e-4f; out[5] = mx2 + 1e-4f;
+}
+
+extern "C" __global__ void pbr_mesh_chunk_bounds_kernel(
+    PbrParams P, int n_chunks, const float* __restrict__ mw, float* __restrict__ chunk_aabb
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= P.B * n_chunks) return;
+    int b = idx / n_chunks;
+    int c = idx - b * n_chunks;
+    int m0 = c * 8;
+    int m1 = (m0 + 8 < P.Pm) ? (m0 + 8) : P.Pm;
+    float mn0 = 1e30f, mn1 = 1e30f, mn2 = 1e30f;
+    float mx0 = -1e30f, mx1 = -1e30f, mx2 = -1e30f;
+    for (int m = m0; m < m1; ++m) {
+        const float* w = mw + ((size_t)b * P.Pm + m) * 16;
+        PV3 ctr = pv(w[10], w[11], w[12]);
+        float rr = w[13];
+        mn0 = fminf(mn0, ctr.x - rr); mx0 = fmaxf(mx0, ctr.x + rr);
+        mn1 = fminf(mn1, ctr.y - rr); mx1 = fmaxf(mx1, ctr.y + rr);
+        mn2 = fminf(mn2, ctr.z - rr); mx2 = fmaxf(mx2, ctr.z + rr);
+    }
+    if (!isfinite(mn0) || !isfinite(mx0) || !isfinite(mn1) || !isfinite(mx1) || !isfinite(mn2) || !isfinite(mx2)) {
+        mn0 = mn1 = mn2 = -1e6f; mx0 = mx1 = mx2 = 1e6f;
+    }
+    float* out = chunk_aabb + (size_t)idx * 6;
+    out[0] = mn0 - 1e-4f; out[1] = mn1 - 1e-4f; out[2] = mn2 - 1e-4f;
+    out[3] = mx0 + 1e-4f; out[4] = mx1 + 1e-4f; out[5] = mx2 + 1e-4f;
+}
+
 #if FG_HAS_DEFORM
 extern "C" __global__ void pbr_deform_accum_nrm_kernel(
     PbrParams P,
@@ -2573,8 +2697,11 @@ extern "C" __global__ void pbr_render_kernel(
     PbrParams P,
     const float* __restrict__ cam, const float* __restrict__ env,
     const float* __restrict__ ps, const float* __restrict__ pw, const float* __restrict__ bs,
+    const float* __restrict__ prim_chunk_aabb,
     const float* __restrict__ ops, const float* __restrict__ opw, const float* __restrict__ obs,
+    const float* __restrict__ oprim_chunk_aabb,
     const float* __restrict__ ms, const float* __restrict__ mw, const float* __restrict__ mbs,
+    const float* __restrict__ mesh_chunk_aabb,
     const int4* __restrict__ mbvh_nodes, const int4* __restrict__ mbvh_tris, const float* __restrict__ mbvh_attr,
     const float* __restrict__ tex_ar, const float* __restrict__ tex_nm,
     const float* __restrict__ hdri_spec, const float* __restrict__ hdri_irr,
@@ -2605,6 +2732,9 @@ extern "C" __global__ void pbr_render_kernel(
     sc.bs_y = (P.P > 0 && bs != nullptr) ? bs[b * 4 + 1] : 0.0f;
     sc.bs_z = (P.P > 0 && bs != nullptr) ? bs[b * 4 + 2] : 0.0f;
     sc.bs_r = (P.P > 0 && bs != nullptr) ? bs[b * 4 + 3] : 0.0f;
+    sc.prim_chunk_aabb = (P.prim_chunks > 0 && prim_chunk_aabb != nullptr)
+        ? (prim_chunk_aabb + (size_t)b * P.prim_chunks * 6) : nullptr;
+    sc.prim_chunks = P.prim_chunks;
     sc.opw = (P.Po > 0 && opw != nullptr) ? (opw + (size_t)b * P.Po * 16) : nullptr;
     sc.ops = ops;
     sc.Po = P.Po;
@@ -2613,6 +2743,9 @@ extern "C" __global__ void pbr_render_kernel(
     sc.obs_y = (P.Po > 0 && obs != nullptr) ? obs[b * 4 + 1] : 0.0f;
     sc.obs_z = (P.Po > 0 && obs != nullptr) ? obs[b * 4 + 2] : 0.0f;
     sc.obs_r = (P.Po > 0 && obs != nullptr) ? obs[b * 4 + 3] : 0.0f;
+    sc.oprim_chunk_aabb = (P.oprim_chunks > 0 && oprim_chunk_aabb != nullptr)
+        ? (oprim_chunk_aabb + (size_t)b * P.oprim_chunks * 6) : nullptr;
+    sc.oprim_chunks = P.oprim_chunks;
     sc.mw = (P.Pm > 0 && mw != nullptr) ? (mw + (size_t)b * P.Pm * 16) : nullptr;
     sc.ms = ms;
     sc.Pm = P.Pm;
@@ -2621,6 +2754,9 @@ extern "C" __global__ void pbr_render_kernel(
     sc.mbs_y = (P.Pm > 0 && mbs != nullptr) ? mbs[b * 4 + 1] : 0.0f;
     sc.mbs_z = (P.Pm > 0 && mbs != nullptr) ? mbs[b * 4 + 2] : 0.0f;
     sc.mbs_r = (P.Pm > 0 && mbs != nullptr) ? mbs[b * 4 + 3] : 0.0f;
+    sc.mesh_chunk_aabb = (P.mesh_chunks > 0 && mesh_chunk_aabb != nullptr)
+        ? (mesh_chunk_aabb + (size_t)b * P.mesh_chunks * 6) : nullptr;
+    sc.mesh_chunks = P.mesh_chunks;
     sc.mbvh_nodes = mbvh_nodes;
     sc.mbvh_tris = mbvh_tris;
     sc.mbvh_attr = mbvh_attr;
@@ -2782,6 +2918,7 @@ class _PbrParams(ctypes.Structure):
         ('has_obj_albedo', ctypes.c_int), ('def_V', ctypes.c_int), ('def_F', ctypes.c_int), ('def_chunks', ctypes.c_int),
         ('def_two_sided', ctypes.c_int), ('def_seg', ctypes.c_int), ('pt_N', ctypes.c_int), ('pt_gx', ctypes.c_int),
         ('pt_gy', ctypes.c_int), ('pt_gz', ctypes.c_int), ('pt_max_cell', ctypes.c_int), ('pt_seg', ctypes.c_int),
+        ('prim_chunks', ctypes.c_int), ('oprim_chunks', ctypes.c_int), ('mesh_chunks', ctypes.c_int), ('pad_i1', ctypes.c_int),
         ('fx', ctypes.c_float), ('fy', ctypes.c_float), ('cx', ctypes.c_float), ('cy', ctypes.c_float),
         ('min_depth', ctypes.c_float), ('max_depth', ctypes.c_float), ('slant_max', ctypes.c_float),
         ('ao_radius', ctypes.c_float),
@@ -2888,9 +3025,19 @@ class GpuPbrCamera:
         self._ps = torch.from_numpy(ps_np.reshape(-1)).to(dev) if self.n_prims else torch.zeros(1, device=dev)
         self._pw = torch.zeros(max(self.batch * self.n_prims, 1) * _PW_STRIDE, device=dev, dtype=torch.float32)
         self._bs = torch.zeros(self.batch * 4, device=dev, dtype=torch.float32)
+        self._prim_chunks = (self.n_prims + 7) // 8 if self.n_prims > 16 else 0
+        self._prim_chunk_aabb: torch.Tensor | None = (
+            torch.zeros((self.batch, self._prim_chunks, 6), device=dev, dtype=torch.float32)
+            if self._prim_chunks > 0 else None
+        )
         self._ops = torch.from_numpy(ops_np.reshape(-1)).to(dev) if self.n_obj_prims else torch.zeros(1, device=dev)
         self._opw = torch.zeros(max(self.batch * self.n_obj_prims, 1) * _PW_STRIDE, device=dev, dtype=torch.float32)
         self._obs = torch.zeros(self.batch * 4, device=dev, dtype=torch.float32)
+        self._oprim_chunks = (self.n_obj_prims + 7) // 8 if self.n_obj_prims > 16 else 0
+        self._oprim_chunk_aabb: torch.Tensor | None = (
+            torch.zeros((self.batch, self._oprim_chunks, 6), device=dev, dtype=torch.float32)
+            if self._oprim_chunks > 0 else None
+        )
 
         # Deduplicated instanced TriangleMeshAsset BVH bank (zero per-frame BVH rebuild!)
         self.n_mesh_inst: int = len(self.mesh_visuals)
@@ -2959,6 +3106,11 @@ class GpuPbrCamera:
             self._ms = torch.from_numpy(np.asarray(ms_rows, dtype=np.float32).reshape(-1)).to(dev).contiguous()
             self._mw = torch.zeros(self.batch * self.n_mesh_inst * _MW_STRIDE, device=dev, dtype=torch.float32)
             self._mbs = torch.zeros(self.batch * 4, device=dev, dtype=torch.float32)
+            self._mesh_chunks = (self.n_mesh_inst + 7) // 8 if self.n_mesh_inst > 8 else 0
+            self._mesh_chunk_aabb: torch.Tensor | None = (
+                torch.zeros((self.batch, self._mesh_chunks, 6), device=dev, dtype=torch.float32)
+                if self._mesh_chunks > 0 else None
+            )
         else:
             self._mbvh_nodes = None
             self._mbvh_tris = None
@@ -2966,6 +3118,8 @@ class GpuPbrCamera:
             self._ms = torch.zeros(1, device=dev, dtype=torch.float32)
             self._mw = torch.zeros(1, device=dev, dtype=torch.float32)
             self._mbs = torch.zeros(self.batch * 4, device=dev, dtype=torch.float32)
+            self._mesh_chunks = 0
+            self._mesh_chunk_aabb = None
 
         # Optional 2D TextureAtlas GPU buffers
         if self.texture_atlas is not None and len(self.texture_atlas) > 0:
@@ -3108,8 +3262,9 @@ class GpuPbrCamera:
         )
         self._mod = _get_pbr_module(src, tag)
         warm_fns = [
-            'pbr_xform_kernel', 'pbr_bound_kernel',
-            'pbr_mesh_xform_kernel', 'pbr_mesh_bound_kernel', 'pbr_render_kernel',
+            'pbr_xform_kernel', 'pbr_bound_kernel', 'pbr_prim_chunk_bounds_kernel',
+            'pbr_mesh_xform_kernel', 'pbr_mesh_bound_kernel', 'pbr_mesh_chunk_bounds_kernel',
+            'pbr_render_kernel',
         ]
         if self.has_deform:
             warm_fns.extend([
@@ -3214,6 +3369,10 @@ class GpuPbrCamera:
             p.pt_rad = p.pt_jitter = 0.0
             p.pt_min_x = p.pt_min_y = p.pt_min_z = 0.0
             p.pt_max_x = p.pt_max_y = p.pt_max_z = 0.0
+        p.prim_chunks = self._prim_chunks
+        p.oprim_chunks = self._oprim_chunks
+        p.mesh_chunks = self._mesh_chunks
+        p.pad_i1 = 0
         p.fx, p.fy, p.cx, p.cy = self.fx, self.fy, self.cx, self.cy
         p.min_depth, p.max_depth, p.slant_max = float(cfg.min_depth), float(cfg.max_depth), self.slant_max
         p.ao_radius = float(cfg.ao_radius)
@@ -3246,8 +3405,11 @@ class GpuPbrCamera:
         obj_albedo: torch.Tensor | None = None,
         deform_verts: torch.Tensor | None = None,
         particle_pos: torch.Tensor | None = None,
+        readback: str = 'full',
+        rgb_only: bool = False,
     ) -> PbrRenderResult:
         """Render all ``B`` environments (robots + objects + UV meshes + SDF + BVH). Zero host sync; graph-safe."""
+        _ = (readback, rgb_only)
         B = self.batch
         if cam_pose.shape != (B, 7):
             raise ValueError(f'cam_pose must have shape ({B}, 7), got {tuple(cam_pose.shape)}')
@@ -3290,6 +3452,12 @@ class GpuPbrCamera:
                 'pbr_bound_kernel', ((B + blk - 1) // blk, 1, 1), (blk, 1, 1),
                 [self._params, _ptr(self._ps), _ptr(self._pw), _ptr(self._bs)],
             )
+            if self._prim_chunks > 0 and self._prim_chunk_aabb is not None:
+                n_pc = B * self._prim_chunks
+                self._mod.launch(
+                    'pbr_prim_chunk_bounds_kernel', ((n_pc + blk - 1) // blk, 1, 1), (blk, 1, 1),
+                    [self._params, ctypes.c_int(self._prim_chunks), _ptr(self._ps), _ptr(self._pw), _ptr(self._prim_chunk_aabb)],
+                )
 
         ox: torch.Tensor | None = None
         M, obs_b, obs_m, obs_c = 0, 0, 0, 0
@@ -3320,6 +3488,12 @@ class GpuPbrCamera:
                 'pbr_bound_kernel', ((B + blk - 1) // blk, 1, 1), (blk, 1, 1),
                 [self._obj_params, _ptr(self._ops), _ptr(self._opw), _ptr(self._obs)],
             )
+            if self._oprim_chunks > 0 and self._oprim_chunk_aabb is not None:
+                n_oc = B * self._oprim_chunks
+                self._mod.launch(
+                    'pbr_prim_chunk_bounds_kernel', ((n_oc + blk - 1) // blk, 1, 1), (blk, 1, 1),
+                    [self._obj_params, ctypes.c_int(self._oprim_chunks), _ptr(self._ops), _ptr(self._opw), _ptr(self._oprim_chunk_aabb)],
+                )
 
         if Pm > 0:
             self._mod.launch(
@@ -3333,6 +3507,12 @@ class GpuPbrCamera:
                 'pbr_mesh_bound_kernel', ((B + blk - 1) // blk, 1, 1), (blk, 1, 1),
                 [self._params, _ptr(self._mw), _ptr(self._mbs)],
             )
+            if self._mesh_chunks > 0 and self._mesh_chunk_aabb is not None:
+                n_mc = B * self._mesh_chunks
+                self._mod.launch(
+                    'pbr_mesh_chunk_bounds_kernel', ((n_mc + blk - 1) // blk, 1, 1), (blk, 1, 1),
+                    [self._params, ctypes.c_int(self._mesh_chunks), _ptr(self._mw), _ptr(self._mesh_chunk_aabb)],
+                )
 
         ns_t: torch.Tensor | None = None
         if noise_seed is not None:
@@ -3427,11 +3607,14 @@ class GpuPbrCamera:
             [self._params, _ptr(cam), _ptr(self._env),
              _ptr(self._ps), _ptr(self._pw) if P > 0 else ctypes.c_void_p(0),
              _ptr(self._bs) if P > 0 else ctypes.c_void_p(0),
+             _ptr(self._prim_chunk_aabb),
              _ptr(self._ops), _ptr(self._opw) if Po > 0 else ctypes.c_void_p(0),
              _ptr(self._obs) if Po > 0 else ctypes.c_void_p(0),
+             _ptr(self._oprim_chunk_aabb),
              _ptr(self._ms) if Pm > 0 else ctypes.c_void_p(0),
              _ptr(self._mw) if Pm > 0 else ctypes.c_void_p(0),
              _ptr(self._mbs) if Pm > 0 else ctypes.c_void_p(0),
+             _ptr(self._mesh_chunk_aabb),
              _ptr(self._mbvh_nodes), _ptr(self._mbvh_tris), _ptr(self._mbvh_attr),
              _ptr(self._tex_ar), _ptr(self._tex_nm),
              _ptr(self._hdri_spec), _ptr(self._hdri_irr),
@@ -3459,9 +3642,40 @@ class GpuPbrCamera:
             self.depth.copy_(gs_res.depth)
         return self.result
 
+    def close(self) -> None:
+        """No-op for API parity with ``GlPbrCamera``."""
+        return None
+
+    def __enter__(self) -> 'GpuPbrCamera':
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
     def rgb_uint8(self) -> torch.Tensor:
         """``[B, H, W, 3]`` uint8 view of the latest RGB (device op, no sync)."""
         return (self.rgb * 255.0 + 0.5).clamp_(0.0, 255.0).to(torch.uint8)
+
+    def rgb_uint8_numpy(self, batch_idx: int = 0, *, copy: bool = True) -> np.ndarray:
+        """Host ``[H, W, 3] uint8`` image (fresh copy; ``copy`` kept for ``GlPbrCamera`` parity)."""
+        arr = self.rgb_uint8()[int(batch_idx)].cpu().numpy()
+        return arr.copy() if copy else arr
+
+    def rgb_nv12(self) -> torch.Tensor:
+        """Convert latest sRGB ``self.rgb [B, H, W, 3]`` to BT.709 limited-range NV12 ``[B, H*3//2, W] uint8``."""
+        B, H, W, _ = self.rgb.shape
+        if (H & 1) != 0 or (W & 1) != 0:
+            raise ValueError(f'rgb_nv12 requires even height and width, got ({H}, {W})')
+        r = self.rgb[..., 0]
+        g = self.rgb[..., 1]
+        b = self.rgb[..., 2]
+        y = (16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b)).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8)
+        rgb2 = self.rgb.view(B, H // 2, 2, W // 2, 2, 3).mean(dim=(2, 4))
+        r2, g2, b2 = rgb2[..., 0], rgb2[..., 1], rgb2[..., 2]
+        cb = (128.0 + 224.0 * (-0.114572 * r2 - 0.385428 * g2 + 0.500000 * b2)).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8)
+        cr = (128.0 + 224.0 * (0.500000 * r2 - 0.454153 * g2 - 0.045847 * b2)).add_(0.5).clamp_(0.0, 255.0).to(torch.uint8)
+        uv = torch.stack((cb, cr), dim=-1).view(B, H // 2, W)
+        return torch.cat((y, uv), dim=1).contiguous()
 
     def capture_graph(
         self,

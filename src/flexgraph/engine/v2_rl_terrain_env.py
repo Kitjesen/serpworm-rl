@@ -29,9 +29,14 @@ from flexgraph.engine.integrated_head_v2 import (
     _load_v2_assets,
     _make_v2_hardware,
 )
-from serpworm.config import HardwareConfig
+from flexgraph.sensors.v2_lidar_heightmap import V2Mid360HeightmapSensor
+from serpworm.config import DomainRandConfig, HardwareConfig
 from serpworm.physics.gpu_core import GPUCore, matrix
-from serpworm.rl.models import ProprioceptiveEstimatorActorCritic
+from serpworm.physics.rom_hyper import RomHyperCore
+from serpworm.rl.models import (
+    ProprioceptiveEstimatorActorCritic,
+    ProprioceptiveExteroceptiveActorCritic,
+)
 from serpworm.rl.ppo import advantages, write_json
 
 __all__ = [
@@ -46,6 +51,9 @@ __all__ = [
     'extract_est_latent',
     'compute_gait_metrics',
     'evaluate_v2_4terrains',
+    'evaluate_v2_dissertation_suite',
+    'evaluate_v2_compound_suite',
+    'benchmark_rom_vs_fullfem',
     'train_v2_multiterrain_rl',
 ]
 
@@ -62,20 +70,25 @@ V2_TERRAIN_LABELS_ZH: dict[str, str] = {
 
 # Columns: [wheel_rolling, hc_k, soil_unload_ratio, rut_lat_k, mu_lat_ratio, wheel_mu, wave_amp_m, wave_kx, wave_ky]
 V2_TERRAIN_PROFILES: dict[str, tuple[float, ...]] = {
-    'sand':   (0.14,  1.2e4, 4.20,   0.0, 0.04, 0.80, 0.0015, 14.0, 10.0),
-    'soil':   (0.18,  1.8e4, 3.60, 750.0, 1.35, 0.80, 0.0020, 11.0, 12.0),
-    'mud':    (0.20,  1.1e4, 4.50, 480.0, 1.15, 0.68, 0.0022,  9.0, 11.0),
-    'gravel': (0.16,  3.8e4, 1.80,   0.0, 0.04, 0.82, 0.0070, 30.0, 26.0),
-    'grass':  (0.065, 2.4e4, 1.15, 240.0, 1.30, 0.88, 0.0016, 12.0, 12.0),
+    'sand':   (0.035, 1.6e4, 4.20, 180.0, 0.85, 0.88, 0.0015, 14.0, 10.0),
+    'soil':   (0.070, 2.0e4, 3.60, 650.0, 1.15, 0.92, 0.0020, 11.0, 12.0),
+    'mud':    (0.120, 9.0e3, 4.60, 420.0, 0.80, 0.58, 0.0022,  9.0, 11.0),
+    'gravel': (0.095, 3.8e4, 1.80,  60.0, 0.55, 0.80, 0.0075, 30.0, 26.0),
+    'grass':  (0.025, 2.8e4, 1.15, 260.0, 1.10, 0.95, 0.0016, 12.0, 12.0),
 }
 
 # Exact left<->right tendon swap indices within 12 tendons (6 segments x [L, R])
 _V2_TENDON_SWAP_12 = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10)
-_V2_MIRROR_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
+_V2_MIRROR_CACHE: dict[tuple[torch.device, int, int, int], tuple[torch.Tensor, ...]] = {}
 
 
-def _get_v2_mirror_tables(dev: torch.device, n_terrains: int = len(V2_TERRAIN_NAMES)) -> tuple[torch.Tensor, ...]:
-    key = (dev, int(n_terrains))
+def _get_v2_mirror_tables(
+    dev: torch.device,
+    n_terrains: int = len(V2_TERRAIN_NAMES),
+    est_size: int = 7,
+    extra_priv: int = 0,
+) -> tuple[torch.Tensor, ...]:
+    key = (dev, int(n_terrains), int(est_size), int(extra_priv))
     cached = _V2_MIRROR_CACHE.get(key)
     if cached is not None:
         return cached
@@ -109,15 +122,18 @@ def _get_v2_mirror_tables(dev: torch.device, n_terrains: int = len(V2_TERRAIN_NA
     lat_s = [1.0] * 12 + [-1.0] * 5
 
     # 7D est_target layout: [vx, vy, wz, rut, yaw_head, rolling, slip]
-    est_s = [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0]
+    # 11D adds even-symmetric [roll_front, roll_rear, slip_front, slip_rear]
+    est_base = [1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0]
+    est_s = est_base + [1.0] * max(0, int(est_size) - 7)
 
-    # Privileged layout (20 + n_terrains):
-    #   0..6: est_target (7)              -> est_s
+    # Privileged layout (20 + n_terrains [+ extra_priv even front/rear features]):
+    #   0..6: est_base (7)                -> est_base
     #   7..(7+n_t-1): terrain_weights     -> +1
     #   ..(+5): physical scalars (5)      -> +1
     #   ..(+4): [vx, vy, y_com, yaw]      -> (+1, -1, -1, -1)
     #   ..(+4): [rut, tension, up_z, fz]  -> +1
-    priv_s = est_s + [1.0] * (5 + int(n_terrains)) + [1.0, -1.0, -1.0, -1.0] + [1.0] * 4
+    #   ..(+extra_priv): front/rear feats -> +1
+    priv_s = est_base + [1.0] * (5 + int(n_terrains)) + [1.0, -1.0, -1.0, -1.0] + [1.0] * (4 + max(0, int(extra_priv)))
 
     tbl = (
         torch.tensor(obs_p, device=dev, dtype=torch.long),
@@ -137,9 +153,13 @@ def mirror_v2_batch(
     est_tgt: torch.Tensor,
     latent: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact left-right Z2 reflection for 71D/17D v2 actor observations and targets."""
-    n_terrains = max(1, int(priv.shape[-1]) - 20)
-    obs_p, obs_s, priv_s, est_s, lat_p, lat_s = _get_v2_mirror_tables(obs.device, n_terrains=n_terrains)
+    """Exact left-right Z2 reflection for 71D/17D v2 actor observations and 7D/11D est targets."""
+    est_size = int(est_tgt.shape[-1])
+    extra_priv = 10 if est_size == 11 else 0
+    n_terrains = max(1, int(priv.shape[-1]) - 20 - extra_priv)
+    obs_p, obs_s, priv_s, est_s, lat_p, lat_s = _get_v2_mirror_tables(
+        obs.device, n_terrains=n_terrains, est_size=est_size, extra_priv=extra_priv,
+    )
     m_obs = obs.index_select(-1, obs_p) * obs_s.to(dtype=obs.dtype)
     m_priv = priv * priv_s.to(dtype=priv.dtype)
     m_est = est_tgt * est_s.to(dtype=est_tgt.dtype)
@@ -200,10 +220,25 @@ class V2MultiTerrainRLEnv:
         domain_rand: bool = True,
         noise: bool = True,
         seed: int = 2026,
+        dr_mode: str | None = None,
+        dr_cfg: DomainRandConfig | None = None,
+        heterogeneous_train: bool = False,
+        per_plate_spatial: bool = True,
+        segmented_est: bool = False,
+        physics_backend: str = 'gpu_core',
+        use_lidar: bool = False,
+        compound_obstacles: bool = False,
+        lidar_grid_shape: tuple[int, int] = (12, 8),
     ) -> None:
+        if physics_backend not in ('gpu_core', 'rom_hyper'):
+            raise ValueError(f"physics_backend must be 'gpu_core' or 'rom_hyper', got {physics_backend!r}")
+        self.physics_backend = str(physics_backend)
         self.n = int(n)
         self.device = torch.device(device)
-        self.dtype = torch.float64
+        self.dtype = torch.float32 if self.physics_backend == 'rom_hyper' else torch.float64
+        self.use_lidar = bool(use_lidar)
+        self.compound_obstacles = bool(compound_obstacles)
+        self.lidar_grid_shape: tuple[int, int] = (int(lidar_grid_shape[0]), int(lidar_grid_shape[1]))
         self.policy_dt = float(policy_dt_s)
         self.sensor_dt = float(sensor_dt_s)
         self.physics_dt = float(physics_dt_s)
@@ -213,15 +248,30 @@ class V2MultiTerrainRLEnv:
         self.reward_mode = str(reward_mode)
         self.terrain_names: tuple[str, ...] = tuple(V2_TERRAIN_NAMES if terrain_names is None else terrain_names)
         self.n_terrains: int = len(self.terrain_names)
-        self.privileged_size = 20 + self.n_terrains
+        self.segmented_est = bool(segmented_est)
+        self.est_size = 11 if self.segmented_est else 7
+        self.privileged_size = (30 if self.segmented_est else 20) + self.n_terrains
         self.rigid_only = bool(rigid_only)
+        self.heterogeneous_train = bool(heterogeneous_train)
+        self.per_plate_spatial = bool(per_plate_spatial)
+        if dr_mode is None:
+            self.dr_mode = 'terrain_only' if domain_rand else 'none'
+        else:
+            if dr_mode not in ('none', 'terrain_only', 'full'):
+                raise ValueError(f"dr_mode must be 'none', 'terrain_only', or 'full', got {dr_mode!r}")
+            self.dr_mode = str(dr_mode)
+        self.domain_rand = (self.dr_mode != 'none')
+        self.dr_cfg: DomainRandConfig = (
+            DomainRandConfig.v9_needle_clutch(enabled=(self.dr_mode == 'full'))
+            if dr_cfg is None else dr_cfg
+        )
+        self._dr_scale: float = 1.0
         self.steps_per_tick = max(1, round(self.sensor_dt / self.physics_dt))
         self.ticks_per_action = max(1, round(self.policy_dt / self.sensor_dt))
         self.episode_steps = max(1, round(float(episode_seconds) / self.policy_dt))
         self._sw_lo = max(10, round(3.0 / self.policy_dt))
         self._sw_hi = max(self._sw_lo + 2, round(4.5 / self.policy_dt))
         self.noise = bool(noise)
-        self.domain_rand = bool(domain_rand)
 
         manifest, _ = _load_v2_assets()
         self.manifest = manifest
@@ -237,19 +287,52 @@ class V2MultiTerrainRLEnv:
             yaw_action_limit_deg=self.yaw_action_limit_deg,
         )
 
-        self.core = GPUCore(
-            count=6,
-            batch=self.n,
-            dt=self.physics_dt,
-            device=self.device,
-            dtype=self.dtype,
-            ground_contact=True,
-            plate_solver='fused_cuda',
-            inputs_dir=V2_MESH_DIR,
-            hardware=self.hw,
-            elements_per_strip=8,
-        )
+        if self.physics_backend == 'rom_hyper':
+            self.core = RomHyperCore(
+                count=6,
+                batch=self.n,
+                dt=self.physics_dt,
+                device=self.device,
+                dtype=torch.float32,
+                ground_contact=True,
+                inputs_dir=V2_MESH_DIR,
+                hardware=self.hw,
+                tangent_interval=4,
+            )
+        else:
+            self.core = GPUCore(
+                count=6,
+                batch=self.n,
+                dt=self.physics_dt,
+                device=self.device,
+                dtype=self.dtype,
+                ground_contact=True,
+                plate_solver='fused_cuda' if self.device.type == 'cuda' else 'segment_lu',
+                inputs_dir=V2_MESH_DIR,
+                hardware=self.hw,
+                elements_per_strip=8,
+            )
+        self._active_plates_t = torch.tensor((0, 2, 4, 6, 8, 10, 11), device=self.device, dtype=torch.long)
+        self._front_plates_t = torch.tensor((8, 10, 11), device=self.device, dtype=torch.long)
+        self._rear_plates_t = torch.tensor((0, 2, 4), device=self.device, dtype=torch.long)
         self._align_cad_mounts_and_rest(manifest)
+
+        self.lidar_sensor: V2Mid360HeightmapSensor | None = None
+        self.last_heightmap: torch.Tensor | None = None
+        if self.use_lidar:
+            self.lidar_sensor = V2Mid360HeightmapSensor(
+                grid_shape=self.lidar_grid_shape,
+                x_range=(0.12, 1.44),
+                y_half=0.42,
+                wheel_bot_z_rel_plate_m=float(manifest['wheel_bot_z_rel_plate_m']),
+                device=self.device,
+                dtype=torch.float32,
+            )
+            self.last_heightmap = torch.zeros(
+                (self.n, 1, self.lidar_grid_shape[0], self.lidar_grid_shape[1]),
+                device=self.device,
+                dtype=torch.float32,
+            )
 
         self.rng = torch.Generator(device=self.device).manual_seed(int(seed))
         self.profile_mat = torch.tensor(
@@ -271,12 +354,44 @@ class V2MultiTerrainRLEnv:
         self.yaw_gain = 1.0 - math.exp(-self.sensor_dt / max(self.hw.yaw_filter_tau_s, 1e-4))
         self.yaw_slew = self.hw.yaw_slew_rad_s * self.sensor_dt
 
-        # Mode & terrain switch scheduling
+        # Cached nominal actuator limits for full DR ramping
+        self._base_servo_tlim = float(self.hw.servo_torque_limit_nm)
+        self._base_servo_slim = float(self.hw.servo_speed_limit_rad_s)
+        self._base_yaw_tlim = float(self.hw.yaw_torque_limit_nm)
+        self._base_yaw_slim = float(self.hw.yaw_speed_limit_rad_s)
+        self._base_yaw_kp = float(self.hw.yaw_kp_nm_rad)
+        self._base_yaw_kd = float(self.hw.yaw_kd_nms_rad)
+
+        # Per-env actuator filter/slew, latency ring buffer, sensor/IMU biases & push cadence
+        self.servo_gain_env = torch.full((self.n, 1), self.servo_gain, device=self.device, dtype=self.dtype)
+        self.servo_slew_env = torch.full((self.n, 1), self.servo_slew, device=self.device, dtype=self.dtype)
+        self.yaw_gain_env = torch.full((self.n, 1), self.yaw_gain, device=self.device, dtype=self.dtype)
+        self.yaw_slew_env = torch.full((self.n, 1), self.yaw_slew, device=self.device, dtype=self.dtype)
+
+        self._delay_slots = max(1, int(self.dr_cfg.max_action_delay_ticks)) + 1
+        self._ten_delay_buf = torch.full((self.n, self._delay_slots, 12), self.ten_neutral, device=self.device, dtype=self.dtype)
+        self._yaw_delay_buf = torch.zeros((self.n, self._delay_slots, 5), device=self.device, dtype=self.dtype)
+        self._action_delay_ticks = torch.zeros(self.n, device=self.device, dtype=torch.long)
+        self._env_arange = torch.arange(self.n, device=self.device, dtype=torch.long)
+        self._delay_ptr = 0
+
+        self._ten_bias = torch.zeros((self.n, 12), device=self.device, dtype=self.dtype)
+        self._yaw_bias = torch.zeros((self.n, 5), device=self.device, dtype=self.dtype)
+        self._gyro_bias = torch.zeros((self.n, 3), device=self.device, dtype=self.dtype)
+        self._imu_tilt_R = torch.eye(3, device=self.device, dtype=self.dtype).unsqueeze(0).repeat(self.n, 1, 1)
+        self._push_steps = max(1, round(self.dr_cfg.push_interval_s / self.policy_dt)) if self.dr_cfg.push_interval_s > 0 else 0
+
+        # Mode & terrain switch scheduling (incl. per-plate spatial crossing curriculum)
         self.terrain_id = torch.zeros(self.n, device=self.device, dtype=torch.long)
         self.terrain_weights = torch.zeros((self.n, self.n_terrains), device=self.device, dtype=self.dtype)
         self.terrain_weights[:, 0] = 1.0
+        self.plate_terrain_weights = torch.zeros((self.n, 12, self.n_terrains), device=self.device, dtype=self.dtype)
+        self.plate_terrain_weights[:, :, 0] = 1.0
         self.switch_env = torch.zeros(self.n, device=self.device, dtype=torch.bool)
         self.next_switch_step = torch.zeros(self.n, device=self.device, dtype=torch.long)
+        self.spatial_cross_env = torch.zeros(self.n, device=self.device, dtype=torch.bool)
+        self._sc_tids = torch.zeros((self.n, 3), device=self.device, dtype=torch.long)
+        self._sc_bounds = torch.zeros((self.n, 2), device=self.device, dtype=self.dtype)
         self.dr_terr_scale = torch.ones((self.n, 9), device=self.device, dtype=self.dtype)
         self.spatial_zone_bounds: tuple[float, ...] | None = None
         self.forced_terrain_id: int | None = None
@@ -295,10 +410,16 @@ class V2MultiTerrainRLEnv:
         self.last_vx = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         self.last_vy = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         self.last_slip_ratio = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        self.last_slip_front = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        self.last_slip_rear = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        self.last_roll_front = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        self.last_roll_rear = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         self.last_rut_m = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         self.last_power_w = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         self.v_cmd = torch.full((self.n,), 0.22, device=self.device, dtype=self.dtype)
         self.history = torch.zeros((self.n, self.history_len, self.frame_size), device=self.device, dtype=torch.float32)
+        self._hist_tmp = torch.zeros_like(self.history)
+        self._branchless_done_reset = False
 
         self.reset()
 
@@ -310,25 +431,34 @@ class V2MultiTerrainRLEnv:
         c.guides[:, 0] = 0.0
         c.env_dynamics[:, 4] = float(self.hw.tendon_slack_m)
 
-        # Match exact CAD wheel contact bottom (-0.07823 m) with GPUCore 0.018 m wheel radius
-        z_mount = float(manifest['wheel_bot_z_rel_plate_m']) + 0.018  # -0.06023 m
+        # Match exact CAD wheel contact bottom (-0.07823 m) with calibrated wheel_radius_m (0.0115 m)
+        wheel_r = float(self.hw.wheel_radius_m)
+        z_mount = float(manifest['wheel_bot_z_rel_plate_m']) + wheel_r
         y_half = float(manifest.get('wheel_track_half_y_m', 0.02748))
         new_mounts = torch.zeros((12, 2, 3), device=self.device, dtype=self.dtype)
         for p in range(11):
-            new_mounts[p, 0] = c.tensor([-0.0425 if (p % 2 == 0) else 0.0425, +y_half, z_mount])
-            new_mounts[p, 1] = c.tensor([-0.0425 if (p % 2 == 0) else 0.0425, -y_half, z_mount])
+            if p % 2 == 0:
+                new_mounts[p, 0] = c.tensor([-0.0425, +y_half, z_mount])
+                new_mounts[p, 1] = c.tensor([-0.0425, -y_half, z_mount])
+            else:
+                # Park unused odd-plate mounts above ground so only the 12 real wheels + 2 casters contact
+                new_mounts[p, 0] = c.tensor([0.0, +y_half, 0.50])
+                new_mounts[p, 1] = c.tensor([0.0, -y_half, 0.50])
         # Head PA12 integrated bracket twin CY-15A omni ball casters (p=11)
         casters = manifest.get(
             'front_casters_rel_p11_m',
             [[-0.11120, 0.03000, -0.070607], [-0.11120, -0.03000, -0.070607]],
         )
-        z_front = float(manifest.get('front_caster_bot_z_rel_plate_m', manifest['wheel_bot_z_rel_plate_m'])) + 0.018
+        z_front = float(manifest.get('front_caster_bot_z_rel_plate_m', manifest['wheel_bot_z_rel_plate_m'])) + wheel_r
         new_mounts[11, 0] = c.tensor([float(casters[0][0]), float(casters[0][1]), z_front])
         new_mounts[11, 1] = c.tensor([float(casters[1][0]), float(casters[1][1]), z_front])
         c.mounts.copy_(new_mounts)
-        c._mounts_c = c.mounts.contiguous()
-        c._anchors_c = c.anchors.contiguous()
-        c._guides_c = c.guides.contiguous()
+        if hasattr(c, '_mounts_c'):
+            c._mounts_c = c.mounts.contiguous()
+            c._anchors_c = c.anchors.contiguous()
+            c._guides_c = c.guides.contiguous()
+        if hasattr(c, 'refresh_static_consts'):
+            c.refresh_static_consts()
 
         # Shift rest elevation so wheels rest cleanly on z = 0 without initial drop shock
         rest_bot_z = float(c.rest[0, 0, 2].item()) + float(manifest['wheel_bot_z_rel_plate_m'])
@@ -339,7 +469,10 @@ class V2MultiTerrainRLEnv:
         c.target.fill_(math.radians(float(self.hw.servo_neutral_deg)))
         c.servo.copy_(c.target)
         for _ in range(80):
-            c.advance_steps(self.steps_per_tick)
+            if self.physics_backend == 'rom_hyper':
+                c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
+            else:
+                c.advance_steps(self.steps_per_tick)
             _apply_overhang_gravity_torques(c, self.sensor_dt)
         c.v.zero_()
         c.spin.zero_()
@@ -350,6 +483,12 @@ class V2MultiTerrainRLEnv:
         # Store single settled template centered at (0, 0) in XY with wheel_bot ~ 0
         self._settled_x0 = c.x[0].clone()
         self._settled_ten0 = c.tension[0].clone()
+        if self.device.type == 'cuda' and c.plate_solver == 'fused_cuda':
+            c.capture(self.steps_per_tick)
+
+    def set_dr_scale(self, alpha: float) -> None:
+        """Set linear DR curriculum ramp factor in [0.0, 1.0]."""
+        self._dr_scale = max(0.0, min(1.0, float(alpha)))
 
     def set_spatial_zones(self, zone_bounds_x: tuple[float, ...] | None) -> None:
         """Enable deterministic X-axis spatial zones (3 bounds for 4-zone, or 4 bounds for 5-zone)."""
@@ -361,30 +500,198 @@ class V2MultiTerrainRLEnv:
         else:
             self.forced_terrain_id = self.terrain_names.index(terrain_name)
 
-    def _apply_terrain_profile(self, weights: torch.Tensor) -> None:
-        """Apply convex terrain mixture ``[B, n_terrains]`` (or ideal rigid floor when ``rigid_only``)."""
-        self.terrain_weights.copy_(weights)
+    def get_heightmap(self) -> torch.Tensor:
+        if self.last_heightmap is None:
+            return torch.zeros(
+                (self.n, 1, self.lidar_grid_shape[0], self.lidar_grid_shape[1]),
+                device=self.device,
+                dtype=torch.float32,
+            )
+        return self.last_heightmap.clone()
+
+    def _update_heightmap(self) -> None:
+        if self.lidar_sensor is not None and self.last_heightmap is not None:
+            hm = self.lidar_sensor.sense(
+                self.core.x[:, 11, :7],
+                self.core.ground_geom,
+                self.core.obs_field,
+                noise=self.noise,
+                rng=self.rng,
+            )
+            self.last_heightmap.copy_(hm)
+
+    def set_deterministic_compound_course(self) -> None:
+        """Set reproducible geometric curb + staggered boulders + pothole ahead of the settled head."""
+        x_h0 = float(self._settled_x0[11, 0].item())
+        obs = torch.zeros((self.n, 16), device=self.device, dtype=self.dtype)
+        # Slot 0: low plateau/curb (+2.6 cm)
+        obs[:, 0] = 0.026
+        obs[:, 1] = x_h0 - 0.55
+        obs[:, 2] = x_h0 - 1.35
+        obs[:, 3] = 24.0
+        # Slot 1: boulder mound (+3.8 cm) slightly left
+        r1 = 0.13
+        obs[:, 4] = 0.038
+        obs[:, 5] = x_h0 - 0.85
+        obs[:, 6] = 0.10
+        obs[:, 7] = 0.5 / (r1 * r1)
+        # Slot 2: boulder mound (+3.6 cm) staggered right
+        r2 = 0.13
+        obs[:, 8] = 0.036
+        obs[:, 9] = x_h0 - 1.55
+        obs[:, 10] = -0.11
+        obs[:, 11] = 0.5 / (r2 * r2)
+        # Slot 3: shallow pothole (-2.2 cm)
+        r3 = 0.14
+        obs[:, 12] = -0.022
+        obs[:, 13] = x_h0 - 2.00
+        obs[:, 14] = 0.05
+        obs[:, 15] = 0.5 / (r3 * r3)
+        self.core.obs_field.copy_(obs)
+        self._update_heightmap()
+
+    def _sample_obs_field(self, mask: torch.Tensor) -> None:
+        m2 = mask[:, None]
+        if self.compound_obstacles and (not self.rigid_only):
+            x_h0 = float(self._settled_x0[11, 0].item())
+            obs_new = torch.zeros((self.n, 16), device=self.device, dtype=self.dtype)
+            # Slot 0: plateau/curb
+            obs_new[:, 0] = self._rand_u((self.n,), 0.020, 0.036)
+            xs0 = x_h0 - self._rand_u((self.n,), 0.45, 0.85)
+            xe0 = xs0 - self._rand_u((self.n,), 0.55, 0.90)
+            obs_new[:, 1] = xs0
+            obs_new[:, 2] = xe0
+            obs_new[:, 3] = 24.0
+            # Slot 1: boulder 1
+            r1 = self._rand_u((self.n,), 0.10, 0.16)
+            cy1 = self._rand_u((self.n,), -0.22, 0.22)
+            obs_new[:, 4] = self._rand_u((self.n,), 0.025, 0.045)
+            obs_new[:, 5] = x_h0 - self._rand_u((self.n,), 0.55, 1.15)
+            obs_new[:, 6] = cy1
+            obs_new[:, 7] = 0.5 / (r1 * r1)
+            # Slot 2: boulder 2 (staggered opposite side)
+            r2 = self._rand_u((self.n,), 0.10, 0.16)
+            sgn1 = torch.where(cy1 >= 0.0, torch.ones_like(cy1), -torch.ones_like(cy1))
+            obs_new[:, 8] = self._rand_u((self.n,), 0.025, 0.045)
+            obs_new[:, 9] = x_h0 - self._rand_u((self.n,), 1.20, 1.95)
+            obs_new[:, 10] = -sgn1 * self._rand_u((self.n,), 0.06, 0.22)
+            obs_new[:, 11] = 0.5 / (r2 * r2)
+            # Slot 3: pothole or mound 3
+            r3 = self._rand_u((self.n,), 0.11, 0.17)
+            obs_new[:, 12] = self._rand_u((self.n,), -0.026, 0.036)
+            obs_new[:, 13] = x_h0 - self._rand_u((self.n,), 1.65, 2.35)
+            obs_new[:, 14] = self._rand_u((self.n,), -0.20, 0.20)
+            obs_new[:, 15] = 0.5 / (r3 * r3)
+            self.core.obs_field.copy_(torch.where(m2, obs_new, self.core.obs_field))
+        else:
+            self.core.obs_field.masked_fill_(m2, 0.0)
+
+    def _clamp_profile_9(self, p: torch.Tensor) -> torch.Tensor:
+        return torch.stack((
+            p[..., 0].clamp(0.005, 0.42),
+            p[..., 1].clamp(3.5e3, 2.5e5),
+            p[..., 2].clamp(1.0, 7.0),
+            p[..., 3].clamp(0.0, 1200.0),
+            p[..., 4].clamp(0.02, 1.65),
+            p[..., 5].clamp(0.20, 1.05),
+            p[..., 6].clamp(0.0, 0.010),
+            p[..., 7].clamp(4.0, 40.0),
+            p[..., 8].clamp(4.0, 40.0),
+        ), dim=-1)
+
+    def _apply_terrain_profile(self, weights: torch.Tensor, env_mask: torch.Tensor | None = None) -> None:
+        """Apply homogeneous convex terrain mixture ``[B, n_terrains]`` (or ideal rigid floor when ``rigid_only``)."""
         if self.rigid_only:
             p = self.rigid_profile[None, :].expand(self.n, -1)
         else:
             p = weights @ self.profile_mat
             if self.domain_rand:
                 p = p * self.dr_terr_scale
-        self.core.env_terrain[:, 0] = p[:, 0].clamp(0.02, 0.42)
-        self.core.env_terrain[:, 1] = p[:, 1].clamp(3.5e3, 2.5e5)
-        self.core.env_terrain[:, 2] = p[:, 2].clamp(1.0, 7.0)
-        self.core.env_terrain[:, 3] = p[:, 3].clamp(0.0, 1200.0)
-        self.core.env_terrain[:, 4] = p[:, 4].clamp(0.02, 1.65)
-        self.core.wheel_mu[:, 0, 0] = p[:, 5].clamp(0.20, 1.05)
-        self.core.ground_geom[:, 0:2] = 0.0
-        self.core.ground_geom[:, 2] = p[:, 6].clamp(0.0, 0.010)
-        self.core.ground_geom[:, 3] = p[:, 7].clamp(4.0, 40.0)
-        self.core.ground_geom[:, 4] = p[:, 8].clamp(4.0, 40.0)
+        p_c = self._clamp_profile_9(p)
+        p_b = p_c[:, None, :].expand(-1, 12, -1)
+        w_b = weights[:, None, :].expand(-1, 12, -1)
+        if env_mask is None:
+            self.terrain_weights.copy_(weights)
+            self.plate_terrain_weights.copy_(w_b)
+            self.core.plate_terrain.copy_(p_b)
+            self.core.use_plate_terrain.fill_(False)
+            self.core.env_terrain.copy_(p_c[:, 0:5])
+            self.core.wheel_mu[:, 0, 0].copy_(p_c[:, 5])
+            self.core.ground_geom[:, 2:5].copy_(p_c[:, 6:9])
+            self.last_roll_front.copy_(p_c[:, 0])
+            self.last_roll_rear.copy_(p_c[:, 0])
+        else:
+            m2 = env_mask[:, None]
+            m3 = env_mask[:, None, None]
+            self.terrain_weights.copy_(torch.where(m2, weights, self.terrain_weights))
+            self.plate_terrain_weights.copy_(torch.where(m3, w_b, self.plate_terrain_weights))
+            self.core.plate_terrain.copy_(torch.where(m3, p_b, self.core.plate_terrain))
+            self.core.use_plate_terrain.masked_fill_(env_mask, False)
+            self.core.env_terrain.copy_(torch.where(m2, p_c[:, 0:5], self.core.env_terrain))
+            self.core.wheel_mu[:, 0, 0].copy_(torch.where(env_mask, p_c[:, 5], self.core.wheel_mu[:, 0, 0]))
+            self.core.ground_geom[:, 2:5].copy_(torch.where(m2, p_c[:, 6:9], self.core.ground_geom[:, 2:5]))
+            self.last_roll_front.copy_(torch.where(env_mask, p_c[:, 0], self.last_roll_front))
+            self.last_roll_rear.copy_(torch.where(env_mask, p_c[:, 0], self.last_roll_rear))
+
+    def _apply_plate_terrain_profile(self, plate_weights: torch.Tensor, env_mask: torch.Tensor | None = None) -> None:
+        """Apply true per-plate heterogeneous terrain mixture ``[B, 12, n_terrains]``."""
+        if self.rigid_only:
+            p_plate = self.rigid_profile[None, None, :].expand(self.n, 12, -1)
+        else:
+            p_plate = torch.einsum('bpk,kd->bpd', plate_weights, self.profile_mat)
+            if self.domain_rand:
+                p_plate = p_plate * self.dr_terr_scale[:, None, :]
+        p_c = self._clamp_profile_9(p_plate)
+        p_mean = p_c.mean(dim=1)
+        w_mean = plate_weights.mean(dim=1)
+        roll_f = p_c[:, 8:12, 0].mean(dim=1)
+        roll_r = p_c[:, 0:4, 0].mean(dim=1)
+        if env_mask is None:
+            self.plate_terrain_weights.copy_(plate_weights)
+            self.terrain_weights.copy_(w_mean)
+            self.core.plate_terrain.copy_(p_c)
+            self.core.use_plate_terrain.fill_(not self.rigid_only)
+            self.core.env_terrain.copy_(p_mean[:, 0:5])
+            self.core.wheel_mu[:, 0, 0].copy_(p_mean[:, 5])
+            self.core.ground_geom[:, 2:5].copy_(p_mean[:, 6:9])
+            self.last_roll_front.copy_(roll_f)
+            self.last_roll_rear.copy_(roll_r)
+        else:
+            m2 = env_mask[:, None]
+            m3 = env_mask[:, None, None]
+            self.plate_terrain_weights.copy_(torch.where(m3, plate_weights, self.plate_terrain_weights))
+            self.terrain_weights.copy_(torch.where(m2, w_mean, self.terrain_weights))
+            self.core.plate_terrain.copy_(torch.where(m3, p_c, self.core.plate_terrain))
+            if not self.rigid_only:
+                self.core.use_plate_terrain.masked_fill_(env_mask, True)
+            self.core.env_terrain.copy_(torch.where(m2, p_mean[:, 0:5], self.core.env_terrain))
+            self.core.wheel_mu[:, 0, 0].copy_(torch.where(env_mask, p_mean[:, 5], self.core.wheel_mu[:, 0, 0]))
+            self.core.ground_geom[:, 2:5].copy_(torch.where(m2, p_mean[:, 6:9], self.core.ground_geom[:, 2:5]))
+            self.last_roll_front.copy_(torch.where(env_mask, roll_f, self.last_roll_front))
+            self.last_roll_rear.copy_(torch.where(env_mask, roll_r, self.last_roll_rear))
+
+    def _update_training_spatial_plate_terrain(self) -> None:
+        """Branchlessly assign per-plate X-axis crossing terrains (tid0 -> xb1 -> tid1 -> xb2 -> tid2)."""
+        px = self.core.x[:, :12, 0]
+        hw_b = 0.04
+        xb1 = self._sc_bounds[:, 0:1]
+        xb2 = self._sc_bounds[:, 1:2]
+        w0 = torch.clamp((px - (xb1 - hw_b)) / (2.0 * hw_b), 0.0, 1.0)
+        w2 = torch.clamp(((xb2 + hw_b) - px) / (2.0 * hw_b), 0.0, 1.0)
+        w1 = (1.0 - w0 - w2).clamp_min(0.0)
+        oh0 = F.one_hot(self._sc_tids[:, 0], num_classes=self.n_terrains).to(dtype=self.dtype)[:, None, :]
+        oh1 = F.one_hot(self._sc_tids[:, 1], num_classes=self.n_terrains).to(dtype=self.dtype)[:, None, :]
+        oh2 = F.one_hot(self._sc_tids[:, 2], num_classes=self.n_terrains).to(dtype=self.dtype)[:, None, :]
+        plate_w = w0[..., None] * oh0 + w1[..., None] * oh1 + w2[..., None] * oh2
+        plate_w = plate_w / plate_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        self._apply_plate_terrain_profile(plate_w, env_mask=self.spatial_cross_env)
+        new_tid = plate_w.mean(dim=1).argmax(dim=-1)
+        self.terrain_id.copy_(torch.where(self.spatial_cross_env, new_tid, self.terrain_id))
 
     def _update_spatial_zone_weights(self) -> None:
         assert self.spatial_zone_bounds is not None
         px = self.core.x[:, :12, 0]  # [B, 12], moving from 0 toward -X
-        hw_b = 0.06
+        hw_b = 0.04 if self.per_plate_spatial else 0.06
         if len(self.spatial_zone_bounds) == 3:
             xb1, xb2, xb3 = (float(v) for v in self.spatial_zone_bounds)
             w_sand = torch.clamp((px - (xb1 - hw_b)) / (2.0 * hw_b), 0.0, 1.0)
@@ -392,10 +699,10 @@ class V2MultiTerrainRLEnv:
             w_soil = torch.clamp((px - (xb2 - hw_b)) / (2.0 * hw_b), 0.0, 1.0) * (1.0 - w_sand)
             w_grav = (1.0 - w_sand - w_soil - w_grass).clamp_min(0.0)
             if self.n_terrains == 4:
-                weights = torch.stack((w_sand, w_soil, w_grav, w_grass), dim=-1).mean(dim=1)
+                plate_w = torch.stack((w_sand, w_soil, w_grav, w_grass), dim=-1)
             else:
                 w_mud = torch.zeros_like(w_sand)
-                weights = torch.stack((w_sand, w_soil, w_mud, w_grav, w_grass), dim=-1).mean(dim=1)
+                plate_w = torch.stack((w_sand, w_soil, w_mud, w_grav, w_grass), dim=-1)
         elif len(self.spatial_zone_bounds) == 4 and self.n_terrains == 5:
             xb1, xb2, xb3, xb4 = (float(v) for v in self.spatial_zone_bounds)
             w_sand = torch.clamp((px - (xb1 - hw_b)) / (2.0 * hw_b), 0.0, 1.0)
@@ -403,14 +710,27 @@ class V2MultiTerrainRLEnv:
             w_soil = torch.clamp((px - (xb2 - hw_b)) / (2.0 * hw_b), 0.0, 1.0) * (1.0 - w_sand)
             w_mud = torch.clamp((px - (xb3 - hw_b)) / (2.0 * hw_b), 0.0, 1.0) * (1.0 - w_sand - w_soil).clamp_min(0.0)
             w_grav = (1.0 - w_sand - w_soil - w_mud - w_grass).clamp_min(0.0)
-            weights = torch.stack((w_sand, w_soil, w_mud, w_grav, w_grass), dim=-1).mean(dim=1)
+            plate_w = torch.stack((w_sand, w_soil, w_mud, w_grav, w_grass), dim=-1)
         else:
             raise ValueError(
                 f'Expected 3 (or 4 for 5 terrains) spatial zone boundaries, got {len(self.spatial_zone_bounds)}'
             )
-        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
-        self._apply_terrain_profile(weights)
-        self.terrain_id.copy_(weights.argmax(dim=-1))
+        plate_w = plate_w / plate_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        if self.per_plate_spatial:
+            self._apply_plate_terrain_profile(plate_w)
+            self.terrain_id.copy_(plate_w.mean(dim=1).argmax(dim=-1))
+        else:
+            weights = plate_w.mean(dim=1)
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            self._apply_terrain_profile(weights)
+            self.terrain_id.copy_(weights.argmax(dim=-1))
+
+    def _rand_u(self, shape: tuple[int, ...], lo: float, hi: float) -> torch.Tensor:
+        return lo + (hi - lo) * torch.rand(shape, generator=self.rng, device=self.device, dtype=self.dtype)
+
+    def _lerp_u(self, nom: float, lo: float, hi: float, shape: tuple[int, ...]) -> torch.Tensor:
+        u = self._rand_u(shape, lo, hi)
+        return nom + self._dr_scale * (u - nom)
 
     def _zero_reset(self, mask: torch.Tensor) -> None:
         c = self.core
@@ -428,24 +748,155 @@ class V2MultiTerrainRLEnv:
         c.soil_sinkage.copy_(torch.where(m3, torch.zeros_like(c.soil_sinkage), c.soil_sinkage))
         c.tension.copy_(torch.where(m3, self._settled_ten0[None].expand(self.n, -1, -1), c.tension))
         c.support.copy_(torch.where(m3, torch.zeros_like(c.support), c.support))
-        c.failed.fill_(False)
+        c.failed.masked_fill_(mask.any(), False)
 
-        if self.domain_rand:
-            jitter = 1.0 + 0.12 * (2.0 * torch.rand((self.n, 9), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
+        # Reset latency ring buffers to neutral for done envs
+        self._ten_delay_buf.copy_(torch.where(m3, self.ten_neutral, self._ten_delay_buf))
+        self._yaw_delay_buf.copy_(torch.where(m3, torch.zeros_like(self._yaw_delay_buf), self._yaw_delay_buf))
+
+        alpha = float(self._dr_scale)
+        if self.domain_rand and alpha > 0.0:
+            jitter = 1.0 + (0.12 * alpha) * (2.0 * torch.rand((self.n, 9), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
             self.dr_terr_scale.copy_(torch.where(m2, jitter, self.dr_terr_scale))
-            m_jit = 1.0 + 0.08 * (2.0 * torch.rand((self.n,), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
+            if self.dr_mode == 'full':
+                lo_m, hi_m = self.dr_cfg.mass_scale_range
+                m_jit = self._lerp_u(1.0, lo_m, hi_m, (self.n,))
+            else:
+                m_jit = 1.0 + (0.08 * alpha) * (2.0 * torch.rand((self.n,), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
             c.mass_scale.copy_(torch.where(mask, m_jit, c.mass_scale))
         else:
-            self.dr_terr_scale.fill_(1.0)
-            c.mass_scale.fill_(1.0)
+            self.dr_terr_scale.copy_(torch.where(m2, torch.ones_like(self.dr_terr_scale), self.dr_terr_scale))
+            c.mass_scale.copy_(torch.where(mask, torch.ones_like(c.mass_scale), c.mass_scale))
+
+        # Reset / randomize all 8 env_dynamics hardware non-idealities, actuator dynamics, delay, biases & slopes
+        if self.dr_mode == 'full' and alpha > 0.0:
+            dr = self.dr_cfg
+            deg2rad = math.pi / 180.0
+            bl_r = self._lerp_u(float(c.ratchet_backlash), dr.ratchet_backlash_deg_range[0] * deg2rad, dr.ratchet_backlash_deg_range[1] * deg2rad, (self.n,))
+            sm_r = self._lerp_u(float(c.wheel_static_mu_ratio), dr.wheel_static_mu_ratio_range[0], dr.wheel_static_mu_ratio_range[1], (self.n,))
+            pr_r = self._lerp_u(float(c.wheel_patch_radius), dr.wheel_patch_radius_range[0], dr.wheel_patch_radius_range[1], (self.n,))
+            cp_r = self._lerp_u(float(c.tendon_capstan_mu_theta), dr.capstan_mu_theta_range[0], dr.capstan_mu_theta_range[1], (self.n,))
+            sl_base = float(self.hw.tendon_slack_m)
+            sl_r = self._lerp_u(sl_base, sl_base - dr.tendon_slack_jitter_m, sl_base + dr.tendon_slack_jitter_m, (self.n,))
+            ys_r = self._lerp_u(float(c.yaw_static_friction), dr.yaw_static_friction_range[0], dr.yaw_static_friction_range[1], (self.n,))
+            db_r = self._lerp_u(float(c.servo_deadband), dr.servo_deadband_deg_range[0] * deg2rad, dr.servo_deadband_deg_range[1] * deg2rad, (self.n,))
+            cd_r = self._lerp_u(float(c.wheel_clutch_drag_nm), dr.clutch_drag_nm_range[0], dr.clutch_drag_nm_range[1], (self.n,))
+            dyn_new = torch.stack((bl_r, sm_r, pr_r, cp_r, sl_r, ys_r, db_r, cd_r), dim=-1)
+            c.env_dynamics.copy_(torch.where(m2, dyn_new, c.env_dynamics))
+
+            pm_jit = 1.0 + (dr.plate_mass_jitter * alpha) * (2.0 * torch.rand((self.n, 12), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
+            c.plate_masses.copy_(torch.where(m2, c.plate_masses_base[None, :] * pm_jit, c.plate_masses))
+            rb_new = self._lerp_u(float(c.rayleigh_beta), dr.rayleigh_beta_range[0], dr.rayleigh_beta_range[1], (self.n,))
+            c.rayleigh_beta_env.copy_(torch.where(mask, rb_new, c.rayleigh_beta_env))
+
+            tq_sc = self._lerp_u(1.0, dr.torque_scale_range[0], dr.torque_scale_range[1], (self.n,))
+            sp_sc = self._lerp_u(1.0, dr.speed_scale_range[0], dr.speed_scale_range[1], (self.n,))
+            kp_sc = self._lerp_u(1.0, dr.yaw_kp_scale_range[0], dr.yaw_kp_scale_range[1], (self.n,))
+            kd_sc = self._lerp_u(1.0, dr.yaw_kd_scale_range[0], dr.yaw_kd_scale_range[1], (self.n,))
+            tau_sv_sc = self._lerp_u(1.0, dr.filter_tau_scale_range[0], dr.filter_tau_scale_range[1], (self.n,))
+            tau_yw_sc = self._lerp_u(1.0, dr.filter_tau_scale_range[0], dr.filter_tau_scale_range[1], (self.n,))
+
+            c.servo_torque_limit.copy_(torch.where(mask, self._base_servo_tlim * tq_sc, c.servo_torque_limit))
+            c.yaw_torque_limit.copy_(torch.where(mask, self._base_yaw_tlim * tq_sc, c.yaw_torque_limit))
+            c.servo_speed_limit.copy_(torch.where(mask, self._base_servo_slim * sp_sc, c.servo_speed_limit))
+            c.yaw_speed_limit.copy_(torch.where(mask, self._base_yaw_slim * sp_sc, c.yaw_speed_limit))
+            c.yaw_kp.copy_(torch.where(mask, self._base_yaw_kp * kp_sc, c.yaw_kp))
+            c.yaw_kd.copy_(torch.where(mask, self._base_yaw_kd * kd_sc, c.yaw_kd))
+
+            sv_gain_new = (1.0 - torch.exp(-self.sensor_dt / (self.hw.servo_filter_tau_s * tau_sv_sc).clamp_min(1e-4)))[:, None]
+            yw_gain_new = (1.0 - torch.exp(-self.sensor_dt / (self.hw.yaw_filter_tau_s * tau_yw_sc).clamp_min(1e-4)))[:, None]
+            self.servo_gain_env.copy_(torch.where(m2, sv_gain_new, self.servo_gain_env))
+            self.yaw_gain_env.copy_(torch.where(m2, yw_gain_new, self.yaw_gain_env))
+            self.servo_slew_env.copy_(torch.where(m2, (self.servo_slew * sp_sc)[:, None], self.servo_slew_env))
+            self.yaw_slew_env.copy_(torch.where(m2, (self.yaw_slew * sp_sc)[:, None], self.yaw_slew_env))
+
+            max_dt = max(1, int(dr.max_action_delay_ticks))
+            has_del = torch.rand((self.n,), generator=self.rng, device=self.device) < (dr.action_delay_prob * alpha)
+            del_val = torch.randint(1, max_dt + 1, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            self._action_delay_ticks.copy_(torch.where(mask, torch.where(has_del, del_val, torch.zeros_like(del_val)), self._action_delay_ticks))
+
+            jb = dr.joint_bias_deg * deg2rad * alpha
+            self._ten_bias.copy_(torch.where(m2, self._rand_u((self.n, 12), -jb, jb), self._ten_bias))
+            self._yaw_bias.copy_(torch.where(m2, self._rand_u((self.n, 5), -jb, jb), self._yaw_bias))
+            gb = dr.gyro_bias_rad_s * alpha
+            self._gyro_bias.copy_(torch.where(m2, self._rand_u((self.n, 3), -gb, gb), self._gyro_bias))
+            tb = dr.gravity_tilt_bias_deg * deg2rad * alpha
+            r_ang = self._rand_u((self.n,), -tb, tb)
+            p_ang = self._rand_u((self.n,), -tb, tb)
+            cr, sr = torch.cos(r_ang), torch.sin(r_ang)
+            cp, sp = torch.cos(p_ang), torch.sin(p_ang)
+            z0 = torch.zeros_like(cr)
+            R_tilt = torch.stack((
+                torch.stack((cp, z0, sp), dim=-1),
+                torch.stack((sr * sp, cr, -sr * cp), dim=-1),
+                torch.stack((-cr * sp, sr, cr * cp), dim=-1),
+            ), dim=-2)
+            self._imu_tilt_R.copy_(torch.where(m3, R_tilt, self._imu_tilt_R))
+
+            if (self.spatial_zone_bounds is None) and (self.forced_terrain_id is None) and (not self.rigid_only):
+                sl_rad = math.radians(min(float(dr.ground_slope_deg_max), 2.0) * alpha)
+                s_lim = math.tan(sl_rad)
+                slopes = self._rand_u((self.n, 2), -s_lim, s_lim)
+                c.ground_geom[:, 0:2].copy_(torch.where(m2, slopes, c.ground_geom[:, 0:2]))
+                c.align_pose_to_ground(mask)
+            else:
+                c.ground_geom[:, 0:2].copy_(torch.where(m2, torch.zeros_like(c.ground_geom[:, 0:2]), c.ground_geom[:, 0:2]))
+        else:
+            dyn_nom = c.tensor([
+                c.ratchet_backlash, c.wheel_static_mu_ratio, c.wheel_patch_radius,
+                c.tendon_capstan_mu_theta, float(self.hw.tendon_slack_m),
+                c.yaw_static_friction, c.servo_deadband, c.wheel_clutch_drag_nm,
+            ])[None, :].expand(self.n, -1)
+            c.env_dynamics.copy_(torch.where(m2, dyn_nom, c.env_dynamics))
+            c.plate_masses.copy_(torch.where(m2, c.plate_masses_base[None, :].expand(self.n, -1), c.plate_masses))
+            c.rayleigh_beta_env.copy_(torch.where(mask, torch.full_like(c.rayleigh_beta_env, float(c.rayleigh_beta)), c.rayleigh_beta_env))
+            c.servo_torque_limit.copy_(torch.where(mask, torch.full_like(c.servo_torque_limit, self._base_servo_tlim), c.servo_torque_limit))
+            c.yaw_torque_limit.copy_(torch.where(mask, torch.full_like(c.yaw_torque_limit, self._base_yaw_tlim), c.yaw_torque_limit))
+            c.servo_speed_limit.copy_(torch.where(mask, torch.full_like(c.servo_speed_limit, self._base_servo_slim), c.servo_speed_limit))
+            c.yaw_speed_limit.copy_(torch.where(mask, torch.full_like(c.yaw_speed_limit, self._base_yaw_slim), c.yaw_speed_limit))
+            c.yaw_kp.copy_(torch.where(mask, torch.full_like(c.yaw_kp, self._base_yaw_kp), c.yaw_kp))
+            c.yaw_kd.copy_(torch.where(mask, torch.full_like(c.yaw_kd, self._base_yaw_kd), c.yaw_kd))
+            self.servo_gain_env.copy_(torch.where(m2, torch.full_like(self.servo_gain_env, self.servo_gain), self.servo_gain_env))
+            self.yaw_gain_env.copy_(torch.where(m2, torch.full_like(self.yaw_gain_env, self.yaw_gain), self.yaw_gain_env))
+            self.servo_slew_env.copy_(torch.where(m2, torch.full_like(self.servo_slew_env, self.servo_slew), self.servo_slew_env))
+            self.yaw_slew_env.copy_(torch.where(m2, torch.full_like(self.yaw_slew_env, self.yaw_slew), self.yaw_slew_env))
+            self._action_delay_ticks.masked_fill_(mask, 0)
+            self._ten_bias.masked_fill_(m2, 0.0)
+            self._yaw_bias.masked_fill_(m2, 0.0)
+            self._gyro_bias.masked_fill_(m2, 0.0)
+            eye3 = torch.eye(3, device=self.device, dtype=self.dtype)[None, :, :].expand(self.n, -1, -1)
+            self._imu_tilt_R.copy_(torch.where(m3, eye3, self._imu_tilt_R))
+            c.ground_geom[:, 0:2].copy_(torch.where(m2, torch.zeros_like(c.ground_geom[:, 0:2]), c.ground_geom[:, 0:2]))
 
         if self.forced_terrain_id is not None:
             new_tid = torch.full((self.n,), int(self.forced_terrain_id), device=self.device, dtype=torch.long)
             self.switch_env.fill_(False)
+            self.spatial_cross_env.fill_(False)
+        elif self.heterogeneous_train and (self.spatial_zone_bounds is None) and (not self.rigid_only):
+            # 3-way curriculum: 45% per-plate spatial crossing, 25% abrupt switch, 30% homogeneous
+            u_mode = torch.rand((self.n,), generator=self.rng, device=self.device)
+            sc_new = u_mode < 0.45
+            sw_new = (u_mode >= 0.45) & (u_mode < 0.70)
+            self.spatial_cross_env.copy_(torch.where(mask, sc_new, self.spatial_cross_env))
+            self.switch_env.copy_(torch.where(mask, sw_new, self.switch_env))
+            sw_gap = torch.randint(self._sw_lo, self._sw_hi, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            self.next_switch_step.copy_(torch.where(mask, sw_gap, self.next_switch_step))
+
+            new_tid = torch.randint(0, self.n_terrains, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            off1 = torch.randint(1, self.n_terrains, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            off2 = torch.randint(1, self.n_terrains, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            tid1 = (new_tid + off1) % self.n_terrains
+            tid2 = (tid1 + off2) % self.n_terrains
+            sc_tids_new = torch.stack((new_tid, tid1, tid2), dim=-1)
+            self._sc_tids.copy_(torch.where(m2, sc_tids_new, self._sc_tids))
+            xb1 = -self._rand_u((self.n,), 0.35, 0.75)
+            xb2 = xb1 - self._rand_u((self.n,), 0.65, 1.15)
+            self._sc_bounds.copy_(torch.where(m2, torch.stack((xb1, xb2), dim=-1), self._sc_bounds))
         else:
             new_tid = torch.randint(0, self.n_terrains, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
             sw_new = (torch.rand((self.n,), generator=self.rng, device=self.device) < 0.55) & (not self.rigid_only)
             self.switch_env.copy_(torch.where(mask, sw_new, self.switch_env))
+            self.spatial_cross_env.copy_(torch.where(mask, torch.zeros_like(self.spatial_cross_env), self.spatial_cross_env))
             sw_gap = torch.randint(self._sw_lo, self._sw_hi, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
             self.next_switch_step.copy_(torch.where(mask, sw_gap, self.next_switch_step))
         self.terrain_id.copy_(torch.where(mask, new_tid, self.terrain_id))
@@ -453,8 +904,12 @@ class V2MultiTerrainRLEnv:
         if self.spatial_zone_bounds is not None:
             self._update_spatial_zone_weights()
         else:
+            non_sc_mask = mask & (~self.spatial_cross_env)
             w = F.one_hot(self.terrain_id, num_classes=self.n_terrains).to(dtype=self.dtype)
-            self._apply_terrain_profile(w)
+            self._apply_terrain_profile(w, env_mask=non_sc_mask)
+            if self.heterogeneous_train and (self.forced_terrain_id is None) and (not self.rigid_only):
+                self._update_training_spatial_plate_terrain()
+        self._sample_obs_field(mask)
 
         self.step_count.masked_fill_(mask, 0)
         self.prev_action.masked_fill_(m2, 0.0)
@@ -470,6 +925,8 @@ class V2MultiTerrainRLEnv:
         self.last_vx.masked_fill_(mask, 0.0)
         self.last_vy.masked_fill_(mask, 0.0)
         self.last_slip_ratio.masked_fill_(mask, 0.0)
+        self.last_slip_front.masked_fill_(mask, 0.0)
+        self.last_slip_rear.masked_fill_(mask, 0.0)
         self.last_rut_m.masked_fill_(mask, 0.0)
         self.last_power_w.masked_fill_(mask, 0.0)
 
@@ -485,11 +942,30 @@ class V2MultiTerrainRLEnv:
         return ten_des, yaw_des, u
 
     def _step_actuator_tick(self, ten_des: torch.Tensor, yaw_des: torch.Tensor) -> None:
-        """Apply first-order servo filter gain FIRST, then enforce angular slew rate limit."""
-        d_t = (self.servo_gain * (ten_des - self.core.target)).clamp(-self.servo_slew, self.servo_slew)
+        """Apply ring-buffer comms latency, first-order servo filter gain, then slew rate limit."""
+        ptr = self._delay_ptr
+        self._ten_delay_buf[:, ptr].copy_(ten_des)
+        self._yaw_delay_buf[:, ptr].copy_(yaw_des)
+        read_idx = (ptr - self._action_delay_ticks) % self._delay_slots
+        ten_eff = self._ten_delay_buf[self._env_arange, read_idx]
+        yaw_eff = self._yaw_delay_buf[self._env_arange, read_idx]
+        self._delay_ptr = (ptr + 1) % self._delay_slots
+
+        d_t = (self.servo_gain_env * (ten_eff - self.core.target)).clamp(-self.servo_slew_env, self.servo_slew_env)
         self.core.target.add_(d_t).clamp_(self.ten_lo, self.ten_hi)
-        d_y = (self.yaw_gain * (yaw_des - self.core.yaw)).clamp(-self.yaw_slew, self.yaw_slew)
+        d_y = (self.yaw_gain_env * (yaw_eff - self.core.yaw)).clamp(-self.yaw_slew_env, self.yaw_slew_env)
         self.core.yaw.add_(d_y).clamp_(-self.yaw_span, self.yaw_span)
+
+    def _update_dq_only(self) -> None:
+        c = self.core
+        R = matrix(c.x[:, :12, 3:7])
+        rel = R[:, 1:10:2].transpose(-1, -2) @ R[:, 2:11:2]
+        q_yaw = torch.atan2(rel[..., 1, 0], rel[..., 0, 0])
+        q_ten = c.servo
+        self.dq_ten.mul_(0.65).add_(0.35 * (q_ten - self.prev_ten) / self.sensor_dt)
+        self.dq_yaw.mul_(0.65).add_(0.35 * (q_yaw - self.prev_yaw) / self.sensor_dt)
+        self.prev_ten.copy_(q_ten)
+        self.prev_yaw.copy_(q_yaw)
 
     def _compute_sensors_and_targets(self, *, update_dq: bool = True) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         c = self.core
@@ -510,13 +986,19 @@ class V2MultiTerrainRLEnv:
         gyro = torch.einsum('bij,bj->bi', R_h.transpose(-1, -2), c.v[:, 11, 3:6])
         proj_g = -R_h[:, 2, :]
 
+        # Apply persistent per-episode sensor/IMU biases & mounting tilt before white noise
+        q_ten_b = q_ten + self._ten_bias
+        q_yaw_b = q_yaw + self._yaw_bias
+        gyro_b = torch.einsum('bij,bj->bi', self._imu_tilt_R, gyro) + self._gyro_bias
+        proj_gb = torch.einsum('bij,bj->bi', self._imu_tilt_R, proj_g)
+
         if self.noise:
-            q_ten_n = q_ten + 0.002 * torch.randn(q_ten.shape, generator=self.rng, device=self.device, dtype=self.dtype)
-            q_yaw_n = q_yaw + 0.002 * torch.randn(q_yaw.shape, generator=self.rng, device=self.device, dtype=self.dtype)
-            gyro_n = gyro + 0.010 * torch.randn(gyro.shape, generator=self.rng, device=self.device, dtype=self.dtype)
-            proj_gn = proj_g + 0.005 * torch.randn(proj_g.shape, generator=self.rng, device=self.device, dtype=self.dtype)
+            q_ten_n = q_ten_b + 0.002 * torch.randn(q_ten.shape, generator=self.rng, device=self.device, dtype=self.dtype)
+            q_yaw_n = q_yaw_b + 0.002 * torch.randn(q_yaw.shape, generator=self.rng, device=self.device, dtype=self.dtype)
+            gyro_n = gyro_b + 0.010 * torch.randn(gyro.shape, generator=self.rng, device=self.device, dtype=self.dtype)
+            proj_gn = proj_gb + 0.005 * torch.randn(proj_g.shape, generator=self.rng, device=self.device, dtype=self.dtype)
         else:
-            q_ten_n, q_yaw_n, gyro_n, proj_gn = q_ten, q_yaw, gyro, proj_g
+            q_ten_n, q_yaw_n, gyro_n, proj_gn = q_ten_b, q_yaw_b, gyro_b, proj_gb
 
         q_ten_norm = (q_ten_n - self.ten_neutral) / self.ten_span
         dq_ten_norm = (self.dq_ten / 3.5).clamp(-3.0, 3.0)
@@ -533,9 +1015,9 @@ class V2MultiTerrainRLEnv:
             gyro_n, proj_gn, self.prev_action, cmd,
         ), dim=-1).float()  # [B, 71]
 
-        # Ground-truth proprioceptive estimator supervision [7] matching _est_post activations
+        # Ground-truth proprioceptive estimator supervision [7] or segmented [11] matching _est_post activations
         yaw_head = torch.atan2(-R[:, 11, 1, 0], -R[:, 11, 0, 0])
-        est_tgt = torch.stack((
+        est_base = torch.stack((
             (self.filt_vel[:, 0] / 0.25).clamp(-2.0, 2.0),
             (self.filt_vel[:, 1] / 0.15).clamp(-2.0, 2.0),
             (self.filt_vel[:, 2] / 0.50).clamp(-2.0, 2.0),
@@ -544,12 +1026,22 @@ class V2MultiTerrainRLEnv:
             (c.env_terrain[:, 0] / 0.30).clamp(0.0, 1.0),
             (self.last_slip_ratio / 1.20).clamp(0.0, 1.0),
         ), dim=-1).float()
+        if self.segmented_est:
+            est_seg = torch.stack((
+                (self.last_roll_front / 0.30).clamp(0.0, 1.0),
+                (self.last_roll_rear / 0.30).clamp(0.0, 1.0),
+                (self.last_slip_front / 1.20).clamp(0.0, 1.0),
+                (self.last_slip_rear / 1.20).clamp(0.0, 1.0),
+            ), dim=-1).float()
+            est_tgt = torch.cat((est_base, est_seg), dim=-1)
+        else:
+            est_tgt = est_base
 
         up_z = R[:, :, 2, 2].mean(dim=-1)
         fz_norm = c.support.sum(dim=(1, 2)) / 36.8
         ten_mean = c.tension.mean(dim=(1, 2)) / 40.0
         priv = torch.cat((
-            est_tgt,
+            est_base,
             self.terrain_weights.float(),
             (c.wheel_mu[:, 0, 0] / 1.0).float().unsqueeze(-1),
             (c.env_terrain[:, 0] / 0.35).float().unsqueeze(-1),
@@ -564,19 +1056,33 @@ class V2MultiTerrainRLEnv:
             ten_mean.float().unsqueeze(-1),
             up_z.float().unsqueeze(-1),
             fz_norm.float().unsqueeze(-1),
-        ), dim=-1)  # [B, 24]
+        ), dim=-1)
+        if self.segmented_est:
+            mu_f = (c.plate_terrain[:, 8:12, 5].mean(dim=1) / 1.0).float()
+            mu_r = (c.plate_terrain[:, 0:4, 5].mean(dim=1) / 1.0).float()
+            hck_f = (torch.log10(c.plate_terrain[:, 8:12, 1].mean(dim=1).clamp_min(1.0)) / 6.0).float()
+            hck_r = (torch.log10(c.plate_terrain[:, 0:4, 1].mean(dim=1).clamp_min(1.0)) / 6.0).float()
+            rut_f = (c.soil_sinkage.index_select(1, self._front_plates_t).mean(dim=(1, 2)) / 0.010).float()
+            rut_r = (c.soil_sinkage.index_select(1, self._rear_plates_t).mean(dim=(1, 2)) / 0.010).float()
+            priv_seg = torch.cat((
+                est_seg,
+                torch.stack((mu_f, mu_r, hck_f, hck_r, rut_f, rut_r), dim=-1),
+            ), dim=-1)  # 10D -> total 30 + n_terrains
+            priv = torch.cat((priv, priv_seg), dim=-1)
         return frame, priv, est_tgt, com
 
     def reset(self, mask: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if mask is None:
             mask = torch.ones(self.n, device=self.device, dtype=torch.bool)
-        if bool(mask.any()):
             self._zero_reset(mask)
-        frame, priv, est_tgt, _ = self._compute_sensors_and_targets()
-        if mask.all():
+            frame, priv, est_tgt, _ = self._compute_sensors_and_targets()
+            self._update_heightmap()
             self.history.copy_(frame[:, None, :].expand(-1, self.history_len, -1))
-        elif bool(mask.any()):
-            self.history[mask] = frame[mask][:, None, :].expand(-1, self.history_len, -1)
+            return self.history.clone(), priv, est_tgt
+        self._zero_reset(mask)
+        frame, priv, est_tgt, _ = self._compute_sensors_and_targets()
+        self._update_heightmap()
+        self.history.copy_(torch.where(mask[:, None, None], frame[:, None, :], self.history))
         return self.history.clone(), priv, est_tgt
 
     def step_with_targets(
@@ -601,24 +1107,32 @@ class V2MultiTerrainRLEnv:
 
         com_before = c.x[:, :12, :3].mean(dim=1).clone()
         slip_acc = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        slip_f_acc = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        slip_r_acc = torch.zeros(self.n, device=self.device, dtype=self.dtype)
         power_acc = torch.zeros(self.n, device=self.device, dtype=self.dtype)
-        last_frame = None
 
         for _ in range(self.ticks_per_action):
             if self.spatial_zone_bounds is not None:
                 self._update_spatial_zone_weights()
+            elif self.heterogeneous_train and (self.forced_terrain_id is None) and (not self.rigid_only):
+                self._update_training_spatial_plate_terrain()
             self._step_actuator_tick(ten_des, yaw_des)
 
-            c.advance_steps(self.steps_per_tick)
+            if self.physics_backend == 'rom_hyper':
+                c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
+            else:
+                c.advance_steps(self.steps_per_tick)
             _apply_overhang_gravity_torques(c, self.sensor_dt)
 
-            slip_mag = torch.linalg.vector_norm(c.last_slip, dim=-1).mean(dim=(1, 2))
-            slip_acc.add_(slip_mag)
-            ten_p = (c.tension.reshape(self.n, 12, 2).mean(dim=-1) * self.dq_ten.abs() * 0.0235).sum(dim=-1)
+            slip_plate = torch.linalg.vector_norm(c.last_slip, dim=-1)  # [B, 12, 2]
+            slip_acc.add_(slip_plate.index_select(1, self._active_plates_t).mean(dim=(1, 2)))
+            slip_f_acc.add_(slip_plate.index_select(1, self._front_plates_t).mean(dim=(1, 2)))
+            slip_r_acc.add_(slip_plate.index_select(1, self._rear_plates_t).mean(dim=(1, 2)))
+            ten_p = (c.tension.reshape(self.n, 12, 2).sum(dim=-1) * self.dq_ten.abs() * 0.0235).sum(dim=-1)
             yaw_p = (c.last_yaw_torque.abs() * self.dq_yaw.abs()).sum(dim=-1)
             power_acc.add_(ten_p + yaw_p)
 
-            self._compute_sensors_and_targets(update_dq=True)
+            self._update_dq_only()
 
         com_after = c.x[:, :12, :3].mean(dim=1)
         vx_fwd = -(com_after[:, 0] - com_before[:, 0]) / self.policy_dt
@@ -629,11 +1143,17 @@ class V2MultiTerrainRLEnv:
         vel_inst = torch.stack((vx_fwd, vy_lat, wz_head), dim=-1)
         self.filt_vel.mul_(0.60).add_(0.40 * vel_inst)
 
-        mean_slip = slip_acc / float(self.ticks_per_action)
-        slip_ratio = (mean_slip / (vx_fwd.abs() + 0.06)).clamp(0.0, 2.5)
-        rut_m = c.soil_sinkage.mean(dim=(1, 2))
-        power_w = power_acc / float(self.ticks_per_action)
+        inv_ticks = 1.0 / float(self.ticks_per_action)
+        inv_denom = vx_fwd.abs() + 0.06
+        mean_slip = slip_acc * inv_ticks
+        slip_ratio = (mean_slip / inv_denom).clamp(0.0, 2.5)
+        slip_f_ratio = ((slip_f_acc * inv_ticks) / inv_denom).clamp(0.0, 2.5)
+        slip_r_ratio = ((slip_r_acc * inv_ticks) / inv_denom).clamp(0.0, 2.5)
+        rut_m = c.soil_sinkage.index_select(1, self._active_plates_t).mean(dim=(1, 2))
+        power_w = power_acc * inv_ticks
         self.last_slip_ratio.copy_(slip_ratio)
+        self.last_slip_front.copy_(slip_f_ratio)
+        self.last_slip_rear.copy_(slip_r_ratio)
         self.last_rut_m.copy_(rut_m)
         self.last_power_w.copy_(power_w)
 
@@ -644,17 +1164,19 @@ class V2MultiTerrainRLEnv:
         act_delta_sq = (a_eff - prev_act).square().mean(dim=-1)
 
         if self.reward_mode == 'min_cot':
-            cot_inst = (power_w / (36.76 * vx_fwd.clamp_min(0.05))).clamp(0.0, 8.0)
-            cot_pen = torch.where(vx_fwd > 0.03, cot_inst, torch.full_like(cot_inst, 4.0))
+            cot_inst = (power_w / (36.76 * vx_fwd.clamp_min(0.05))).clamp(0.0, 12.0)
+            cot_pen = torch.where(vx_fwd > 0.03, cot_inst, torch.full_like(cot_inst, 6.0))
+            sat_pen = (a_eff.abs() - 0.82).clamp_min(0.0).square().mean(dim=-1)
             reward = (0.25 * (
                 16.5 * vx_fwd.clamp(-0.06, 0.26)
                 + 0.25
-                - 0.75 * cot_pen
-                - 0.025 * power_w.clamp(0.0, 30.0)
+                - 0.45 * cot_pen
+                - 0.015 * power_w.clamp(0.0, 45.0)
                 - 0.45 * slip_ratio
                 - 0.80 * y_com.abs().clamp_max(0.5)
                 - 0.40 * yaw_head.abs().clamp_max(1.0)
                 - 0.14 * act_delta_sq
+                - 1.40 * sat_pen
                 - 0.60 * (1.0 - up_z).clamp_min(0.0)
             )).float()
         else:
@@ -670,34 +1192,55 @@ class V2MultiTerrainRLEnv:
             )).float()
 
         self.step_count += 1
-        non_finite = (~torch.isfinite(c.x).all(dim=(1, 2))) | (~torch.isfinite(c.v).all(dim=(1, 2))) | c.failed
+        failed_flag = c.failed if c.failed.ndim == 1 else torch.zeros(self.n, device=self.device, dtype=torch.bool)
+        non_finite = (~torch.isfinite(c.x).all(dim=(1, 2))) | (~torch.isfinite(c.v).all(dim=(1, 2))) | failed_flag
         fallen = (up_z < 0.72) | (com_after[:, 2] < 0.01) | (com_after[:, 2] > 0.35)
         terminated = non_finite | fallen
         truncated = (self.step_count >= self.episode_steps) & (~terminated)
 
-        # Mid-episode terrain switching (forces fast <0.4 s online adaptation during training)
+        # Periodic external velocity push disturbances under full DR (branchless GPU update)
+        if (self.dr_mode == 'full') and (self._push_steps > 0) and (self._dr_scale > 0.0):
+            push_due = (self.step_count > 0) & ((self.step_count % self._push_steps) == 0) & (~(terminated | truncated))
+            push_hit = push_due & (torch.rand((self.n,), generator=self.rng, device=self.device) < self.dr_cfg.push_prob)
+            dv_xy_max = float(self.dr_cfg.push_xy_vel_max) * self._dr_scale
+            dw_max = float(self.dr_cfg.push_yaw_vel_max) * self._dr_scale
+            dv_xy = self._rand_u((self.n, 2), -dv_xy_max, dv_xy_max)
+            dw_z = self._rand_u((self.n,), -dw_max, dw_max)
+            c.v[:, :12, 0:2].add_(torch.where(push_hit[:, None, None], dv_xy[:, None, :], 0.0))
+            c.v[:, :12, 5].add_(torch.where(push_hit[:, None], dw_z[:, None], 0.0))
+
+        # Mid-episode terrain switching (branchless GPU update, excludes spatial crossing envs)
         if (self.spatial_zone_bounds is None) and (self.forced_terrain_id is None) and (not self.rigid_only):
-            due_sw = self.switch_env & (self.step_count >= self.next_switch_step) & (~(terminated | truncated))
-            if bool(due_sw.any()):
-                n_t = self.n_terrains
-                offset = torch.randint(1, n_t, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
-                switched = (self.terrain_id + offset) % n_t
-                self.terrain_id.copy_(torch.where(due_sw, switched, self.terrain_id))
-                sw_gap = torch.randint(self._sw_lo, self._sw_hi, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
-                self.next_switch_step.copy_(torch.where(due_sw, self.step_count + sw_gap, self.next_switch_step))
-                w_sw = F.one_hot(self.terrain_id, num_classes=n_t).to(dtype=self.dtype)
-                self._apply_terrain_profile(w_sw)
+            due_sw = self.switch_env & (~self.spatial_cross_env) & (self.step_count >= self.next_switch_step) & (~(terminated | truncated))
+            n_t = self.n_terrains
+            offset = torch.randint(1, n_t, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            switched = (self.terrain_id + offset) % n_t
+            self.terrain_id.copy_(torch.where(due_sw, switched, self.terrain_id))
+            sw_gap = torch.randint(self._sw_lo, self._sw_hi, (self.n,), generator=self.rng, device=self.device, dtype=torch.long)
+            self.next_switch_step.copy_(torch.where(due_sw, self.step_count + sw_gap, self.next_switch_step))
+            w_sw = F.one_hot(self.terrain_id, num_classes=n_t).to(dtype=self.dtype)
+            self._apply_terrain_profile(w_sw, env_mask=due_sw)
 
         reward = torch.where(terminated, torch.full_like(reward, -3.0), reward)
         done_mask = terminated | truncated
         last_frame, priv, est_tgt, _ = self._compute_sensors_and_targets(update_dq=False)
-        self.history[:, :-1].copy_(self.history[:, 1:].clone())
-        self.history[:, -1].copy_(last_frame)
-        if bool(done_mask.any()):
-            _, priv_r, est_r = self.reset(done_mask)
+        self._hist_tmp[:, :-1].copy_(self.history[:, 1:])
+        self._hist_tmp[:, -1].copy_(last_frame)
+        self.history, self._hist_tmp = self._hist_tmp, self.history
+        if self._branchless_done_reset:
+            self._zero_reset(done_mask)
+            frame_r, priv_r, est_r, _ = self._compute_sensors_and_targets(update_dq=False)
+            self.history.copy_(torch.where(done_mask[:, None, None], frame_r[:, None, :], self.history))
+            priv = torch.where(done_mask[:, None], priv_r, priv)
+            est_tgt = torch.where(done_mask[:, None], est_r, est_tgt)
+        elif bool(done_mask.any()):
+            self._zero_reset(done_mask)
+            frame_r, priv_r, est_r, _ = self._compute_sensors_and_targets(update_dq=False)
+            self.history.copy_(torch.where(done_mask[:, None, None], frame_r[:, None, :], self.history))
             priv = torch.where(done_mask[:, None], priv_r, priv)
             est_tgt = torch.where(done_mask[:, None], est_r, est_tgt)
         obs_next = self.history.clone()
+        self._update_heightmap()
 
         info = {
             'vx_fwd': vx_fwd.detach(),
@@ -710,6 +1253,8 @@ class V2MultiTerrainRLEnv:
             'terrain_weights': self.terrain_weights.detach(),
             'y_com': y_com.detach(),
         }
+        if self.use_lidar and self.last_heightmap is not None:
+            info['heightmap'] = self.last_heightmap.clone()
         return obs_next, priv, est_tgt, reward, terminated, truncated, info
 
     def step(
@@ -748,11 +1293,395 @@ class V2RLTrainConfig:
     reward_mode: str = 'min_cot'
     rigid_only: bool = False
     terrain_count: int = 5
+    dr_mode: str = 'terrain_only'
+    dr_ramp_rollouts: int = 20
+    heterogeneous_train: bool = False
+    segmented_est: bool = False
+    physics_backend: str = 'gpu_core'
+    use_lidar: bool = False
+    compound_obstacles: bool = False
+    modality_mode: str = 'gated_fusion'
+
+
+def _policy_action(model: nn.Module, obs: torch.Tensor, hm: torch.Tensor | None = None) -> torch.Tensor:
+    if isinstance(model, ProprioceptiveExteroceptiveActorCritic):
+        return model.action(obs, hm)
+    return model.action(obs)
+
+
+@torch.no_grad()
+def evaluate_v2_compound_suite(
+    model: nn.Module,
+    *,
+    device: str | torch.device = 'cuda',
+    terrain_names: tuple[str, ...] = V2_TERRAIN_NAMES_4,
+    yaw_action_limit_deg: float = 29.0,
+    reward_mode: str = 'min_cot',
+    segmented_est: bool = True,
+    eval_seconds: float = 12.0,
+    physics_backend: str = 'gpu_core',
+) -> dict[str, Any]:
+    """Evaluate proprioceptive or gated-fusion policy on flat heterogeneous crossing vs compound obstacles."""
+    model.eval()
+    t_names = tuple(terrain_names)
+    bounds_x = (-0.55, -1.15, -1.75) if len(t_names) == 4 else (-0.45, -0.90, -1.35, -1.80)
+    use_lidar = isinstance(model, ProprioceptiveExteroceptiveActorCritic)
+    results: dict[str, Any] = {}
+    for label, with_obs in (('flat_heterogeneous', False), ('compound_obstacles', True)):
+        ev = V2MultiTerrainRLEnv(
+            n=1, device=device, episode_seconds=eval_seconds + 2.0,
+            yaw_action_limit_deg=yaw_action_limit_deg, reward_mode=reward_mode,
+            terrain_names=t_names, dr_mode='none', per_plate_spatial=True,
+            segmented_est=segmented_est, noise=False, seed=99,
+            physics_backend=physics_backend, use_lidar=use_lidar,
+            compound_obstacles=False,
+        )
+        ev.set_spatial_zones(bounds_x)
+        obs, _, _ = ev.reset()
+        if with_obs:
+            ev.set_deterministic_compound_course()
+        hm = ev.get_heightmap() if use_lidar else None
+        steps = round(float(eval_seconds) / ev.policy_dt)
+        warmup = max(1, round(1.0 / ev.policy_dt))
+        vx_sum = 0.0
+        pow_sum = 0.0
+        gate_sum = 0.0
+        gate_cnt = 0
+        alive = True
+        x0 = float(ev.core.x[0, :12, 0].mean().item())
+        for st in range(steps):
+            if hasattr(model, 'action_with_diagnostics'):
+                act, _, g_m = model.action_with_diagnostics(obs, hm)
+                if st >= warmup:
+                    gate_sum += float(g_m.mean().item())
+                    gate_cnt += 1
+            else:
+                act = _policy_action(model, obs, hm)
+            obs, _, _, _, term, _, info = ev.step(act)
+            if use_lidar:
+                hm = info['heightmap']
+            if st >= warmup:
+                vx_sum += float(info['vx_fwd'].item())
+                pow_sum += float(info['power_w'].item())
+            if bool(term[0].item()):
+                alive = False
+                break
+        x1 = float(ev.core.x[0, :12, 0].mean().item())
+        n_s = max(1, st + 1 - warmup)
+        vx_m = vx_sum / n_s
+        pow_m = pow_sum / n_s
+        entry: dict[str, Any] = {
+            'dist_m': round(-(x1 - x0), 4),
+            'vx_cm_s': round(vx_m * 100.0, 2),
+            'cot': round(pow_m / max(36.76 * max(vx_m, 0.01), 1e-4), 3),
+            'survival': alive,
+        }
+        if gate_cnt > 0:
+            entry['gate_mean'] = round(gate_sum / gate_cnt, 4)
+        results[label] = entry
+    model.train()
+    return results
+
+
+@torch.no_grad()
+def benchmark_rom_vs_fullfem(
+    model: nn.Module | None = None,
+    *,
+    device: str | torch.device = 'cuda',
+    terrain_names: tuple[str, ...] = V2_TERRAIN_NAMES,
+    eval_seconds: float = 8.0,
+    batch_sizes: tuple[int, ...] = (256, 512),
+    segmented_est: bool = False,
+) -> dict[str, Any]:
+    """Compare 6-segment ``RomHyperCore`` (FP32) vs ``GPUCore`` (FP64) accuracy and throughput Pareto."""
+    dev = torch.device(device)
+    t_names = tuple(terrain_names)
+    n_t = len(t_names)
+    use_lidar = model is not None and isinstance(model, ProprioceptiveExteroceptiveActorCritic)
+    if model is not None:
+        model.eval()
+
+    def _run_accuracy(backend: str) -> dict[str, Any]:
+        ev = V2MultiTerrainRLEnv(
+            n=n_t, device=dev, episode_seconds=eval_seconds + 2.0,
+            terrain_names=t_names, dr_mode='none', noise=False,
+            segmented_est=segmented_est, physics_backend=backend,
+            use_lidar=use_lidar, seed=99,
+        )
+        ev.terrain_id.copy_(torch.arange(n_t, device=dev, dtype=torch.long))
+        obs, _, _ = ev.reset()
+        ev.terrain_id.copy_(torch.arange(n_t, device=dev, dtype=torch.long))
+        ev.switch_env.fill_(False)
+        ev._apply_terrain_profile(F.one_hot(ev.terrain_id, num_classes=n_t).to(dtype=ev.dtype))
+        hm = ev.get_heightmap() if use_lidar else None
+
+        steps = round(float(eval_seconds) / ev.policy_dt)
+        warmup = max(1, round(1.5 / ev.policy_dt))
+        n_eval = max(1, steps - warmup)
+        vx_sum = torch.zeros(n_t, device=dev)
+        pow_sum = torch.zeros(n_t, device=dev)
+        rut_sum = torch.zeros(n_t, device=dev)
+        x0 = ev.core.x[:, :12, 0].mean(dim=1).clone()
+        seg_phases = torch.arange(6, device=dev, dtype=torch.float32) * (math.pi / 3.0)
+
+        for st in range(steps):
+            if model is not None:
+                act = _policy_action(model, obs, hm)
+                obs, _, _, _, _, _, info = ev.step(act)
+            else:
+                ph = 2.0 * math.pi * (st * ev.policy_dt) / 2.0
+                wave = 0.72 * torch.sin(ph + seg_phases)
+                ten = wave.repeat_interleave(2)[None, :].expand(n_t, 12)
+                yaw = torch.zeros((n_t, 5), device=dev, dtype=torch.float32)
+                act = torch.cat((ten, yaw), dim=-1)
+                ten_des = (ev.ten_neutral + ten.to(dtype=ev.dtype) * ev.ten_span).clamp(ev.ten_lo, ev.ten_hi)
+                yaw_des = yaw.to(dtype=ev.dtype)
+                obs, _, _, _, _, _, info = ev.step_with_targets(ten_des, yaw_des, action_raw=act)
+            if use_lidar:
+                hm = info['heightmap']
+            if st >= warmup:
+                vx_sum += info['vx_fwd'].float()
+                pow_sum += info['power_w'].float()
+                rut_sum += info['rut_m'].float()
+        x1 = ev.core.x[:, :12, 0].mean(dim=1)
+        per_t: dict[str, Any] = {}
+        for i, name in enumerate(t_names):
+            vx_i = float(vx_sum[i].item() / n_eval)
+            pow_i = float(pow_sum[i].item() / n_eval)
+            rut_mm = float(rut_sum[i].item() / n_eval) * 1000.0
+            per_t[name] = {
+                'vx_cm_s': round(vx_i * 100.0, 2),
+                'dist_m': round(float(-(x1[i] - x0[i]).item()), 4),
+                'cot': round(pow_i / max(36.76 * max(vx_i, 0.01), 1e-4), 3),
+                'rut_mm': round(rut_mm, 3),
+            }
+        # Spatial per-plate crossing check
+        ev_sp = V2MultiTerrainRLEnv(
+            n=1, device=dev, episode_seconds=eval_seconds + 2.0,
+            terrain_names=V2_TERRAIN_NAMES_4, dr_mode='none', noise=False,
+            per_plate_spatial=True, segmented_est=segmented_est,
+            physics_backend=backend, use_lidar=use_lidar, seed=99,
+        )
+        ev_sp.set_spatial_zones((-0.45, -0.90, -1.35))
+        obs_sp, _, _ = ev_sp.reset()
+        hm_sp = ev_sp.get_heightmap() if use_lidar else None
+        x0_sp = float(ev_sp.core.x[0, :12, 0].mean().item())
+        vx_sp = 0.0
+        for st in range(steps):
+            if model is not None:
+                act_sp = _policy_action(model, obs_sp, hm_sp)
+                obs_sp, _, _, _, term_sp, _, info_sp = ev_sp.step(act_sp)
+            else:
+                ph = 2.0 * math.pi * (st * ev_sp.policy_dt) / 2.0
+                wave = 0.72 * torch.sin(ph + seg_phases)
+                ten = wave.repeat_interleave(2)[None, :]
+                yaw = torch.zeros((1, 5), device=dev, dtype=torch.float32)
+                act_sp = torch.cat((ten, yaw), dim=-1)
+                ten_des = (ev_sp.ten_neutral + ten.to(dtype=ev_sp.dtype) * ev_sp.ten_span).clamp(ev_sp.ten_lo, ev_sp.ten_hi)
+                obs_sp, _, _, _, term_sp, _, info_sp = ev_sp.step_with_targets(ten_des, yaw.to(dtype=ev_sp.dtype), action_raw=act_sp)
+            if use_lidar:
+                hm_sp = info_sp['heightmap']
+            if st >= warmup:
+                vx_sp += float(info_sp['vx_fwd'].item())
+            if bool(term_sp[0].item()):
+                break
+        x1_sp = float(ev_sp.core.x[0, :12, 0].mean().item())
+        return {
+            'per_terrain': per_t,
+            'spatial_dist_m': round(-(x1_sp - x0_sp), 4),
+            'spatial_vx_cm_s': round((vx_sp / max(1, st + 1 - warmup)) * 100.0, 2),
+        }
+
+    acc_fem = _run_accuracy('gpu_core')
+    acc_rom = _run_accuracy('rom_hyper')
+
+    parity: dict[str, Any] = {}
+    for name in t_names:
+        f_vx = acc_fem['per_terrain'][name]['vx_cm_s']
+        r_vx = acc_rom['per_terrain'][name]['vx_cm_s']
+        f_rut = acc_fem['per_terrain'][name]['rut_mm']
+        r_rut = acc_rom['per_terrain'][name]['rut_mm']
+        parity[name] = {
+            'dvx_cm_s': round(r_vx - f_vx, 2),
+            'vx_rel_err_pct': round(abs(r_vx - f_vx) / max(abs(f_vx), 1.0) * 100.0, 2),
+            'drut_mm': round(r_rut - f_rut, 3),
+        }
+
+    throughput: dict[str, Any] = {}
+    for B in batch_sizes:
+        row: dict[str, Any] = {}
+        for backend in ('gpu_core', 'rom_hyper'):
+            ev = V2MultiTerrainRLEnv(
+                n=int(B), device=dev, terrain_names=t_names,
+                dr_mode='full', heterogeneous_train=True, per_plate_spatial=True,
+                segmented_est=True, physics_backend=backend, seed=2026,
+            )
+            ev.reset()
+            act = torch.zeros((int(B), ev.action_size), device=dev, dtype=torch.float32)
+            for _ in range(3):
+                ev.step(act)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            n_bench = 10
+            for _ in range(n_bench):
+                ev.step(act)
+            torch.cuda.synchronize()
+            ms = (time.perf_counter() - t0) * 1000.0 / n_bench
+            # Also raw physics advance_steps timing (60 substeps = 1 policy step)
+            torch.cuda.synchronize()
+            tp0 = time.perf_counter()
+            for _ in range(n_bench):
+                if backend == 'rom_hyper':
+                    ev.core.advance_steps(ev.steps_per_tick * ev.ticks_per_action, flat_no_pipe=False)
+                else:
+                    for _ in range(ev.ticks_per_action):
+                        ev.core.advance_steps(ev.steps_per_tick)
+            torch.cuda.synchronize()
+            phys_ms = (time.perf_counter() - tp0) * 1000.0 / n_bench
+            row[backend] = {
+                'step_ms': round(ms, 2),
+                'phys_ms': round(phys_ms, 2),
+                'env_steps_per_s': round(float(B) * 1000.0 / max(ms, 1e-4), 1),
+            }
+            del ev
+            torch.cuda.empty_cache()
+        row['e2e_speedup'] = round(row['gpu_core']['step_ms'] / max(row['rom_hyper']['step_ms'], 1e-4), 2)
+        row['phys_speedup'] = round(row['gpu_core']['phys_ms'] / max(row['rom_hyper']['phys_ms'], 1e-4), 2)
+        throughput[f'B={B}'] = row
+
+    return {
+        'mode': 'policy' if model is not None else 'open_loop_gait',
+        'accuracy_gpu_core_fp64': acc_fem,
+        'accuracy_rom_hyper_fp32': acc_rom,
+        'parity': parity,
+        'throughput': throughput,
+    }
+
+
+@torch.no_grad()
+def evaluate_v2_dissertation_suite(
+    model: nn.Module,
+    *,
+    device: str | torch.device = 'cuda',
+    terrain_names: tuple[str, ...] = V2_TERRAIN_NAMES_4,
+    yaw_action_limit_deg: float = 29.0,
+    reward_mode: str = 'min_cot',
+    segmented_est: bool = False,
+    stress_envs: int = 32,
+    eval_seconds: float = 10.0,
+    physics_backend: str = 'gpu_core',
+) -> dict[str, Any]:
+    """Run 3-part dissertation benchmark: isolated nominal, true per-plate spatial crossing, and full-DR stress."""
+    model.eval()
+    t_names = tuple(terrain_names)
+    use_lidar = isinstance(model, ProprioceptiveExteroceptiveActorCritic)
+    iso = evaluate_v2_4terrains(
+        model, device=device, eval_seconds=eval_seconds,
+        yaw_action_limit_deg=yaw_action_limit_deg, reward_mode=reward_mode,
+        terrain_names=t_names, physics_backend=physics_backend,
+    )
+
+    # 2. True per-plate 4-terrain spatial boundary crossing (-0.55, -1.15, -1.75)
+    ev_sp = V2MultiTerrainRLEnv(
+        n=1, device=device, episode_seconds=17.0,
+        yaw_action_limit_deg=yaw_action_limit_deg, reward_mode=reward_mode,
+        terrain_names=t_names, domain_rand=False, noise=False,
+        dr_mode='none', per_plate_spatial=True, segmented_est=segmented_est,
+        physics_backend=physics_backend, use_lidar=use_lidar, seed=99,
+    )
+    bounds_x = (-0.55, -1.15, -1.75) if len(t_names) == 4 else (-0.45, -0.90, -1.35, -1.80)
+    ev_sp.set_spatial_zones(bounds_x)
+    obs_sp, _, _ = ev_sp.reset()
+    hm_sp = ev_sp.get_heightmap() if use_lidar else None
+    sp_steps = round(15.0 / ev_sp.policy_dt)
+    sp_warmup = max(1, round(1.0 / ev_sp.policy_dt))
+    sp_vx_sum = 0.0
+    sp_pow_sum = 0.0
+    sp_max_fr_diff = 0.0
+    zones_seen: set[int] = set()
+    x0 = float(ev_sp.core.x[0, :12, 0].mean().item())
+    for st in range(sp_steps):
+        act_sp = _policy_action(model, obs_sp, hm_sp)
+        obs_sp, _, _, _, term_sp, _, info_sp = ev_sp.step(act_sp)
+        if use_lidar:
+            hm_sp = info_sp['heightmap']
+        com_x = float(ev_sp.core.x[0, :12, 0].mean().item())
+        z_idx = int(sum(com_x < b for b in bounds_x))
+        zones_seen.add(z_idx)
+        fr_diff = float((ev_sp.last_roll_front[0] - ev_sp.last_roll_rear[0]).abs().item())
+        if fr_diff > sp_max_fr_diff:
+            sp_max_fr_diff = fr_diff
+        if st >= sp_warmup:
+            sp_vx_sum += float(info_sp['vx_fwd'].item())
+            sp_pow_sum += float(info_sp['power_w'].item())
+        if bool(term_sp[0].item()):
+            break
+    x1 = float(ev_sp.core.x[0, :12, 0].mean().item())
+    n_sp = max(1, st + 1 - sp_warmup)
+    sp_vx_mean = sp_vx_sum / n_sp
+    sp_pow_mean = sp_pow_sum / n_sp
+    spatial_res = {
+        'dist_m': round(-(x1 - x0), 4),
+        'vx_cm_s': round(sp_vx_mean * 100.0, 2),
+        'cot': round(sp_pow_mean / max(36.76 * max(sp_vx_mean, 0.01), 1e-4), 3),
+        'zones_reached': len(zones_seen),
+        'max_front_rear_roll_diff': round(sp_max_fr_diff, 4),
+    }
+
+    # 3. Full hardware non-idealities + 20-40 ms delay + biases + push stress test
+    n_s = max(1, int(stress_envs))
+    ev_st = V2MultiTerrainRLEnv(
+        n=n_s, device=device, episode_seconds=eval_seconds + 2.0,
+        yaw_action_limit_deg=yaw_action_limit_deg, reward_mode=reward_mode,
+        terrain_names=t_names, dr_mode='full', heterogeneous_train=True,
+        per_plate_spatial=True, segmented_est=segmented_est, noise=True,
+        physics_backend=physics_backend, use_lidar=use_lidar, seed=2027,
+    )
+    obs_st, _, _ = ev_st.reset()
+    hm_st = ev_st.get_heightmap() if use_lidar else None
+    st_steps = round(float(eval_seconds) / ev_st.policy_dt)
+    alive = torch.ones(n_s, device=ev_st.device, dtype=torch.bool)
+    vx_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
+    pow_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
+    slip_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
+    cnt_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
+    for st in range(st_steps):
+        act_st = _policy_action(model, obs_st, hm_st)
+        obs_st, _, _, _, term_st, _, info_st = ev_st.step(act_st)
+        if use_lidar:
+            hm_st = info_st['heightmap']
+        if st >= sp_warmup:
+            af = alive.float()
+            vx_acc += info_st['vx_fwd'].float() * af
+            pow_acc += info_st['power_w'].float() * af
+            slip_acc += info_st['slip_ratio'].float() * af
+            cnt_acc += af
+        alive &= (~term_st)
+    denom = cnt_acc.clamp_min(1.0)
+    vx_per = vx_acc / denom
+    pow_per = pow_acc / denom
+    slip_per = slip_acc / denom
+    st_vx_mean = float(vx_per.mean().item())
+    st_pow_mean = float(pow_per.mean().item())
+    stress_res = {
+        'envs': n_s,
+        'survival_pct': round(float(alive.float().mean().item()) * 100.0, 2),
+        'mean_vx_cm_s': round(st_vx_mean * 100.0, 2),
+        'mean_cot': round(st_pow_mean / max(36.76 * max(st_vx_mean, 0.01), 1e-4), 3),
+        'mean_slip_pct': round(float(slip_per.mean().item()) * 100.0, 2),
+    }
+
+    model.train()
+    return {
+        'isolated': iso,
+        'spatial_crossing': spatial_res,
+        'stress_full_dr': stress_res,
+    }
 
 
 @torch.no_grad()
 def evaluate_v2_4terrains(
-    model: ProprioceptiveEstimatorActorCritic,
+    model: nn.Module,
     *,
     device: str | torch.device = 'cuda',
     eval_seconds: float = 10.0,
@@ -760,25 +1689,31 @@ def evaluate_v2_4terrains(
     reward_mode: str = 'min_cot',
     terrain_names: tuple[str, ...] | None = None,
     include_rigid_eval: bool = False,
+    eval_env: V2MultiTerrainRLEnv | None = None,
+    physics_backend: str = 'gpu_core',
 ) -> dict[str, Any]:
     """Deterministic single-terrain benchmarks comparing RL policy across all active terrains."""
     model.eval()
     t_names = tuple(V2_TERRAIN_NAMES if terrain_names is None else terrain_names)
     n_t = len(t_names)
-    ev = V2MultiTerrainRLEnv(
+    use_lidar = isinstance(model, ProprioceptiveExteroceptiveActorCritic)
+    ev = eval_env if eval_env is not None else V2MultiTerrainRLEnv(
         n=n_t, device=device, episode_seconds=eval_seconds + 2.0,
         yaw_action_limit_deg=yaw_action_limit_deg, reward_mode=reward_mode,
-        terrain_names=t_names, domain_rand=False, noise=False, seed=99,
+        terrain_names=t_names, domain_rand=False, noise=False,
+        physics_backend=physics_backend, use_lidar=use_lidar, seed=99,
     )
     ev.terrain_id.copy_(torch.arange(n_t, device=ev.device, dtype=torch.long))
     obs, _, _ = ev.reset()
-    for tid in range(n_t):
-        ev.terrain_id[tid] = tid
+    ev.terrain_id.copy_(torch.arange(n_t, device=ev.device, dtype=torch.long))
+    ev.switch_env.fill_(False)
     ev._apply_terrain_profile(F.one_hot(ev.terrain_id, num_classes=n_t).to(dtype=ev.dtype))
+    hm = ev.get_heightmap() if use_lidar else None
 
     steps = round(float(eval_seconds) / ev.policy_dt)
     warmup = max(1, round(1.5 / ev.policy_dt))
-    ten_hist = []
+    n_eval = max(1, steps - warmup)
+    ten_buf = torch.empty((n_eval, n_t, 12), device=ev.device, dtype=torch.float32)
     vx_sum = torch.zeros(n_t, device=ev.device)
     slip_sum = torch.zeros(n_t, device=ev.device)
     pow_sum = torch.zeros(n_t, device=ev.device)
@@ -786,21 +1721,22 @@ def evaluate_v2_4terrains(
     yaw_sq_sum = torch.zeros(n_t, device=ev.device)
     x_start = ev.core.x[:, :12, 0].mean(dim=1).clone()
 
+    rad2deg = 180.0 / math.pi
     for st in range(steps):
-        act = model.action(obs)
+        act = _policy_action(model, obs, hm)
         obs, _, _, _, _, _, info = ev.step(act)
-        ten_deg = (ev.core.servo * 180.0 / math.pi).detach().cpu().numpy()
+        if use_lidar:
+            hm = info['heightmap']
         if st >= warmup:
-            ten_hist.append(ten_deg)
+            ten_buf[st - warmup].copy_(ev.core.servo * rad2deg)
             vx_sum += info['vx_fwd'].float()
             slip_sum += info['slip_ratio'].float()
             pow_sum += info['power_w'].float()
             t_sum += ev.core.tension.abs().mean(dim=(1, 2)).float()
-            yaw_sq_sum += (ev.core.yaw * (180.0 / math.pi)).square().mean(dim=-1).float()
+            yaw_sq_sum += (ev.core.yaw * rad2deg).square().mean(dim=-1).float()
 
     x_end = ev.core.x[:, :12, 0].mean(dim=1)
-    n_eval = max(1, steps - warmup)
-    ten_arr = np.stack(ten_hist, axis=0)  # [T, n_t, 12]
+    ten_arr = ten_buf.detach().cpu().numpy()  # [T, n_t, 12]
     per_t: dict[str, Any] = {}
     mean_vx = 0.0
     mean_cot = 0.0
@@ -839,14 +1775,18 @@ def evaluate_v2_4terrains(
         ev_r = V2MultiTerrainRLEnv(
             n=1, device=device, episode_seconds=eval_seconds + 2.0,
             yaw_action_limit_deg=yaw_action_limit_deg, reward_mode=reward_mode,
-            terrain_names=t_names, rigid_only=True, domain_rand=False, noise=False, seed=99,
+            terrain_names=t_names, rigid_only=True, domain_rand=False, noise=False,
+            physics_backend=physics_backend, use_lidar=use_lidar, seed=99,
         )
         obs_r, _, _ = ev_r.reset()
+        hm_r = ev_r.get_heightmap() if use_lidar else None
         vx_r_acc = 0.0
         pow_r_acc = 0.0
         for st in range(steps):
-            act_r = model.action(obs_r)
+            act_r = _policy_action(model, obs_r, hm_r)
             obs_r, _, _, _, _, _, info_r = ev_r.step(act_r)
+            if use_lidar:
+                hm_r = info_r['heightmap']
             if st >= warmup:
                 vx_r_acc += float(info_r['vx_fwd'].item())
                 pow_r_acc += float(info_r['power_w'].item())
@@ -866,24 +1806,48 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
     torch.manual_seed(cfg.seed)
 
     t_names = V2_TERRAIN_NAMES_4 if int(cfg.terrain_count) == 4 else V2_TERRAIN_NAMES
+    use_lidar = bool(cfg.use_lidar)
     env = V2MultiTerrainRLEnv(
         n=cfg.envs, device=dev,
         yaw_action_limit_deg=cfg.yaw_action_limit_deg,
         reward_mode=cfg.reward_mode,
         terrain_names=t_names,
         rigid_only=bool(cfg.rigid_only),
-        domain_rand=True, noise=True, seed=cfg.seed,
+        domain_rand=(cfg.dr_mode != 'none'),
+        dr_mode=cfg.dr_mode,
+        heterogeneous_train=bool(cfg.heterogeneous_train),
+        segmented_est=bool(cfg.segmented_est),
+        physics_backend=str(cfg.physics_backend),
+        use_lidar=use_lidar,
+        compound_obstacles=bool(cfg.compound_obstacles),
+        noise=True, seed=cfg.seed,
     )
-    model = ProprioceptiveEstimatorActorCritic(
-        frame_size=env.frame_size,
-        history_len=env.history_len,
-        privileged_size=env.privileged_size,
-        est_size=env.est_size,
-        action_size=env.action_size,
-        initial_std=cfg.initial_std,
-        mean_bound=cfg.mean_bound,
-    ).to(dev)
-    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5)
+    if cfg.dr_mode == 'full' and cfg.dr_ramp_rollouts > 0:
+        env.set_dr_scale(1.0 / max(1, int(cfg.dr_ramp_rollouts)))
+    if use_lidar:
+        model: nn.Module = ProprioceptiveExteroceptiveActorCritic(
+            frame_size=env.frame_size,
+            history_len=env.history_len,
+            privileged_size=env.privileged_size,
+            est_size=env.est_size,
+            action_size=env.action_size,
+            map_shape=env.lidar_grid_shape,
+            modality_mode=str(cfg.modality_mode),
+            initial_std=cfg.initial_std,
+            mean_bound=cfg.mean_bound,
+        ).to(dev)
+    else:
+        model = ProprioceptiveEstimatorActorCritic(
+            frame_size=env.frame_size,
+            history_len=env.history_len,
+            privileged_size=env.privileged_size,
+            est_size=env.est_size,
+            action_size=env.action_size,
+            initial_std=cfg.initial_std,
+            mean_bound=cfg.mean_bound,
+        ).to(dev)
+    opt = torch.optim.Adam(model.parameters(), lr=cfg.lr, eps=1e-5, fused=(dev.type == 'cuda'))
+    eval_env_cache: V2MultiTerrainRLEnv | None = None
 
     lr_cur = float(cfg.lr)
     best_score = -1e9
@@ -911,6 +1875,7 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
         print(f'[InitWeights] Warm-started from {cfg.init_weights} (logstd >= log(0.32))', flush=True)
 
     obs, priv, est_tgt = env.reset()
+    hmap = env.get_heightmap() if use_lidar else None
     t0 = time.perf_counter()
 
     # Rollout storage
@@ -918,6 +1883,10 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
     b_obs = torch.empty((T, N, env.history_len, env.frame_size), device=dev, dtype=torch.float32)
     b_priv = torch.empty((T, N, env.privileged_size), device=dev, dtype=torch.float32)
     b_est_t = torch.empty((T, N, env.est_size), device=dev, dtype=torch.float32)
+    b_hmap = (
+        torch.empty((T, N, 1, env.lidar_grid_shape[0], env.lidar_grid_shape[1]), device=dev, dtype=torch.float32)
+        if use_lidar else None
+    )
     b_lat = torch.empty((T, N, env.action_size), device=dev, dtype=torch.float32)
     b_logp = torch.empty((T, N), device=dev, dtype=torch.float32)
     b_val = torch.empty((T, N), device=dev, dtype=torch.float32)
@@ -927,13 +1896,20 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
     b_trunc = torch.empty((T, N), device=dev, dtype=torch.bool)
 
     for r in range(start_rollout + 1, cfg.rollouts + 1):
+        if cfg.dr_mode == 'full' and cfg.dr_ramp_rollouts > 0:
+            env.set_dr_scale(min(1.0, float(r) / float(max(1, int(cfg.dr_ramp_rollouts)))))
         model.eval()
         with torch.no_grad():
-            vx_acc = 0.0
+            vx_acc_t = torch.zeros((), device=dev, dtype=torch.float32)
             for t in range(T):
-                model.obs_norm.update(obs[:, -1, :])
-                model.priv_norm.update(priv)
-                act, lat, logp, val = model.sample(obs, priv)
+                if use_lidar:
+                    model.update_norms(obs[:, -1, :], priv, hmap)
+                    act, lat, logp, val = model.sample(obs, priv, hmap)
+                    b_hmap[t].copy_(hmap)
+                else:
+                    model.obs_norm.update(obs[:, -1, :])
+                    model.priv_norm.update(priv)
+                    act, lat, logp, val = model.sample(obs, priv)
                 b_obs[t].copy_(obs)
                 b_priv[t].copy_(priv)
                 b_est_t[t].copy_(est_tgt)
@@ -945,8 +1921,12 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
                 b_rew[t].copy_(rew)
                 b_term[t].copy_(term)
                 b_trunc[t].copy_(trunc)
-                b_next_val[t].copy_(model.value(obs, priv))
-                vx_acc += float(info['vx_fwd'].mean().item())
+                if use_lidar:
+                    hmap = info['heightmap']
+                    b_next_val[t].copy_(model.value(obs, priv, hmap))
+                else:
+                    b_next_val[t].copy_(model.value(obs, priv))
+                vx_acc_t.add_(info['vx_fwd'].float().mean())
 
         adv, ret = advantages(b_rew, b_val, b_next_val, b_term, b_trunc, gamma=cfg.gamma, lam=cfg.gae_lambda)
         # Flatten + Z2 mirror augmentation (exact 2x symmetric batch)
@@ -963,6 +1943,12 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
         all_priv = torch.cat((f_priv, m_priv), dim=0)
         all_est_t = torch.cat((f_est_t, m_est), dim=0)
         all_lat = torch.cat((f_lat, m_lat), dim=0)
+        if use_lidar and b_hmap is not None:
+            f_hmap = b_hmap.reshape(-1, 1, env.lidar_grid_shape[0], env.lidar_grid_shape[1])
+            m_hmap = V2Mid360HeightmapSensor.mirror_heightmap(f_hmap)
+            all_hmap: torch.Tensor | None = torch.cat((f_hmap, m_hmap), dim=0)
+        else:
+            all_hmap = None
         all_logp = torch.cat((f_logp, f_logp), dim=0)
         all_adv = torch.cat((f_adv, f_adv), dim=0)
         all_adv = (all_adv - all_adv.mean()) / (all_adv.std() + 1e-8)
@@ -971,8 +1957,8 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
         M_tot = int(all_obs.shape[0])
         mb_sz = max(64, M_tot // cfg.minibatches)
         model.train()
-        kl_acc = 0.0
-        est_loss_acc = 0.0
+        kl_acc_t = torch.zeros((), device=dev, dtype=torch.float32)
+        est_loss_t = torch.zeros((), device=dev, dtype=torch.float32)
         n_upd = 0
 
         for _ in range(cfg.epochs):
@@ -980,7 +1966,14 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
             for s0 in range(0, M_tot, mb_sz):
                 idx = perm[s0 : s0 + mb_sz]
                 with torch.amp.autocast('cuda', dtype=torch.bfloat16):
-                    new_logp, ent, val_p, _, est_p = model.evaluate_full(all_obs[idx], all_priv[idx], all_lat[idx])
+                    if use_lidar and all_hmap is not None:
+                        new_logp, ent, val_p, _, est_p = model.evaluate_full(
+                            all_obs[idx], all_priv[idx], all_lat[idx], all_hmap[idx],
+                        )
+                    else:
+                        new_logp, ent, val_p, _, est_p = model.evaluate_full(
+                            all_obs[idx], all_priv[idx], all_lat[idx],
+                        )
                     ratio = (new_logp - all_logp[idx]).exp()
                     pg1 = -all_adv[idx] * ratio
                     pg2 = -all_adv[idx] * ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps)
@@ -995,12 +1988,12 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
                 opt.step()
 
                 with torch.no_grad():
-                    kl = float((all_logp[idx] - new_logp).mean().abs().item())
-                    kl_acc += kl
-                    est_loss_acc += float(est_loss.item())
+                    kl_acc_t.add_((all_logp[idx] - new_logp).mean().abs().float())
+                    est_loss_t.add_(est_loss.detach().float())
                     n_upd += 1
 
-        mean_kl = kl_acc / max(n_upd, 1)
+        mean_kl = float(kl_acc_t.item()) / max(n_upd, 1)
+        mean_est_loss = float(est_loss_t.item()) / max(n_upd, 1)
         if mean_kl > 1.5 * cfg.target_kl:
             lr_cur = max(cfg.min_lr, lr_cur / 1.35)
         elif mean_kl < 0.5 * cfg.target_kl:
@@ -1009,24 +2002,37 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
             pg['lr'] = lr_cur
 
         mean_rew = float(b_rew.mean().item())
-        mean_vx_cm = (vx_acc / float(T)) * 100.0
+        mean_vx_cm = (float(vx_acc_t.item()) / float(T)) * 100.0
         entry: dict[str, Any] = {
             'rollout': r,
             'mean_reward': round(mean_rew, 4),
             'mean_vx_cm_s': round(mean_vx_cm, 2),
-            'est_mse': round(est_loss_acc / max(n_upd, 1), 5),
+            'est_mse': round(mean_est_loss, 5),
             'kl': round(mean_kl, 5),
             'lr': round(lr_cur, 7),
             'wall_s': round(time.perf_counter() - t0, 1),
         }
 
         if (r % cfg.eval_every == 0) or (r == cfg.rollouts):
+            # Always zero-shot verify on full FP64 GPUCore!
+            if eval_env_cache is None:
+                eval_env_cache = V2MultiTerrainRLEnv(
+                    n=len(t_names), device=dev, episode_seconds=12.0,
+                    yaw_action_limit_deg=cfg.yaw_action_limit_deg,
+                    reward_mode=cfg.reward_mode,
+                    terrain_names=t_names, domain_rand=False, dr_mode='none',
+                    segmented_est=bool(cfg.segmented_est),
+                    physics_backend='gpu_core', use_lidar=use_lidar,
+                    noise=False, seed=99,
+                )
             ev_res = evaluate_v2_4terrains(
                 model, device=dev, eval_seconds=10.0,
                 yaw_action_limit_deg=cfg.yaw_action_limit_deg,
                 reward_mode=cfg.reward_mode,
                 terrain_names=t_names,
                 include_rigid_eval=bool(cfg.rigid_only),
+                eval_env=eval_env_cache,
+                physics_backend='gpu_core',
             )
             entry['eval'] = ev_res
             mean_vx_ev = float(ev_res['mean_vx_cm_s'])
@@ -1062,6 +2068,14 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
                 'reward_mode': str(cfg.reward_mode),
                 'rigid_only': bool(cfg.rigid_only),
                 'terrain_names': list(t_names),
+                'dr_mode': str(cfg.dr_mode),
+                'heterogeneous_train': bool(cfg.heterogeneous_train),
+                'segmented_est': bool(cfg.segmented_est),
+                'physics_backend': str(cfg.physics_backend),
+                'use_lidar': use_lidar,
+                'compound_obstacles': bool(cfg.compound_obstacles),
+                'modality_mode': str(cfg.modality_mode),
+                'lidar_grid_shape': list(env.lidar_grid_shape),
             }
             torch.save(ckpt_payload, out_dir / 'latest.pt')
             if is_best:
@@ -1109,6 +2123,14 @@ def main() -> None:
     ap.add_argument('--reward-mode', choices=('min_cot', 'speed'), default='min_cot')
     ap.add_argument('--terrains', type=int, choices=(4, 5), default=5)
     ap.add_argument('--rigid-only', action='store_true')
+    ap.add_argument('--dr-mode', choices=('none', 'terrain_only', 'full'), default='terrain_only')
+    ap.add_argument('--dr-ramp-rollouts', type=int, default=20)
+    ap.add_argument('--heterogeneous-train', action='store_true')
+    ap.add_argument('--segmented-est', action='store_true')
+    ap.add_argument('--physics-backend', choices=('gpu_core', 'rom_hyper'), default='gpu_core')
+    ap.add_argument('--use-lidar', action='store_true')
+    ap.add_argument('--compound-obstacles', action='store_true')
+    ap.add_argument('--modality-mode', choices=('gated_fusion', 'proprio_only', 'lidar_only'), default='gated_fusion')
     args = ap.parse_args()
     cfg = V2RLTrainConfig(
         out_dir=args.out_dir,
@@ -1122,6 +2144,14 @@ def main() -> None:
         reward_mode=args.reward_mode,
         rigid_only=bool(args.rigid_only),
         terrain_count=int(args.terrains),
+        dr_mode=args.dr_mode,
+        dr_ramp_rollouts=int(args.dr_ramp_rollouts),
+        heterogeneous_train=bool(args.heterogeneous_train),
+        segmented_est=bool(args.segmented_est),
+        physics_backend=args.physics_backend,
+        use_lidar=bool(args.use_lidar),
+        compound_obstacles=bool(args.compound_obstacles),
+        modality_mode=args.modality_mode,
     )
     train_v2_multiterrain_rl(cfg)
 

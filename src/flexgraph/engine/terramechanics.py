@@ -176,6 +176,8 @@ def _compute_clean_sand_hf(
     B = mpm.batch
     dev = mpm.device
     dt_t = mpm.dtype
+    dx_h = (x1 - x0) / float(nx)
+    dy_h = (y1 - y0) / float(ny)
 
     px = mpm.x[..., 0]
     py = mpm.x[..., 1]
@@ -183,13 +185,65 @@ def _compute_clean_sand_hf(
     in_b = (px >= x0) & (px < x1) & (py >= y0) & (py < y1)
     if z_max_surface is not None:
         in_b = in_b & (pz <= float(z_max_surface))
-    fx = (px - x0) / max(x1 - x0, 1e-9) * nx
-    fy = (py - y0) / max(y1 - y0, 1e-9) * ny
-    ix = torch.floor(fx).long().clamp(0, nx - 1)
-    iy = torch.floor(fy).long().clamp(0, ny - 1)
-    vals_in = torch.where(in_b, pz, torch.full_like(pz, sentinel))
-    hf_raw = torch.full((B, nx * ny), sentinel, device=dev, dtype=dt_t)
-    hf_raw.scatter_reduce_(1, ix * ny + iy, vals_in, reduce='amax', include_self=True)
+    if fill_empty:
+        # 1. Exclude ballistic upward grains and reject jump-apex splash grains (vz ~ 0)
+        #    using a coarse ~1*dx surface grid before fine 3x3 dome splatting.
+        in_hf = in_b & (mpm.v[..., 2] <= 0.15)
+        nx_c = max(4, min(nx, int(round((x1 - x0) / max(float(mpm.dx), 1e-4)))))
+        ny_c = max(4, min(ny, int(round((y1 - y0) / max(float(mpm.dx), 1e-4)))))
+        fxc = (px - x0) / max(x1 - x0, 1e-9) * nx_c
+        fyc = (py - y0) / max(y1 - y0, 1e-9) * ny_c
+        ixc_p = torch.floor(fxc).long().clamp(0, nx_c - 1)
+        iyc_p = torch.floor(fyc).long().clamp(0, ny_c - 1)
+        hfc_raw = torch.full((B, nx_c * ny_c), sentinel, device=dev, dtype=dt_t)
+        hfc_raw.scatter_reduce_(
+            1, ixc_p * ny_c + iyc_p, torch.where(in_hf, pz, torch.full_like(pz, sentinel)),
+            reduce='amax', include_self=True,
+        )
+        hfc = hfc_raw.reshape(B, 1, nx_c, ny_c)
+        val_c = (hfc > sentinel + 0.5).to(dt_t)
+        nan_c = torch.full_like(hfc, float('nan'))
+        hfc_nan = torch.where(val_c > 0.5, hfc, nan_c)
+        hfc_pad = F.pad(hfc_nan, (1, 1, 1, 1), mode='replicate')
+        pat_c = hfc_pad.unfold(2, 3, 1).unfold(3, 3, 1).reshape(B, 1, nx_c, ny_c, 9)
+        n_val_c = torch.isfinite(pat_c).sum(dim=-1)
+        med_c = torch.nanmedian(pat_c, dim=-1).values
+        keep_c = (n_val_c >= 2) & torch.isfinite(med_c)
+        hfc_cap = torch.where(keep_c, med_c + 0.0025, torch.full_like(hfc, float('inf')))
+        hfc_cap_flat = hfc_cap.reshape(B, nx_c * ny_c)
+        p_cap = hfc_cap_flat.gather(1, ixc_p * ny_c + iyc_p)
+        in_hf = in_hf & (pz <= p_cap)
+
+        # 2. Symmetric 3x3 grain-dome splat eliminates Poisson empty-top-layer pinholes
+        hf_raw = torch.full((B, nx * ny), sentinel, device=dev, dtype=dt_t)
+        fx = (px - x0) / max(x1 - x0, 1e-9) * nx - 0.5
+        fy = (py - y0) / max(y1 - y0, 1e-9) * ny - 0.5
+        ix_c = torch.round(fx).long()
+        iy_c = torch.round(fy).long()
+        r_grain = max(0.75 * float(mpm.dx), 0.90 * max(dx_h, dy_h))
+        r2_max = r_grain * r_grain
+        sent_t = torch.full_like(pz, sentinel)
+        for ox in (-1, 0, 1):
+            ix = ix_c + ox
+            ddx = (fx - ix.to(fx.dtype)) * dx_h
+            ok_x = in_hf & (ix >= 0) & (ix < nx)
+            ix_cl = ix.clamp(0, nx - 1) * ny
+            for oy in (-1, 0, 1):
+                iy = iy_c + oy
+                ddy = (fy - iy.to(fy.dtype)) * dy_h
+                d2 = ddx * ddx + ddy * ddy
+                ok = ok_x & (iy >= 0) & (iy < ny) & (d2 <= r2_max)
+                z_dome = pz - 0.35 * torch.sqrt(d2.clamp_min(0.0))
+                vals_s = torch.where(ok, z_dome, sent_t)
+                hf_raw.scatter_reduce_(1, ix_cl + iy.clamp(0, ny - 1), vals_s, reduce='amax', include_self=True)
+    else:
+        hf_raw = torch.full((B, nx * ny), sentinel, device=dev, dtype=dt_t)
+        fx = (px - x0) / max(x1 - x0, 1e-9) * nx
+        fy = (py - y0) / max(y1 - y0, 1e-9) * ny
+        ix = torch.floor(fx).long().clamp(0, nx - 1)
+        iy = torch.floor(fy).long().clamp(0, ny - 1)
+        vals_in = torch.where(in_b, pz, torch.full_like(pz, sentinel))
+        hf_raw.scatter_reduce_(1, ix * ny + iy, vals_in, reduce='amax', include_self=True)
     hf = hf_raw.reshape(B, 1, nx, ny)
 
     valid = (hf > sentinel + 0.5).to(dt_t)
@@ -230,21 +284,20 @@ def _compute_clean_sand_hf(
         vals = torch.where(m_work > 0.5, v_work, torch.full_like(v_work, float(z_floor)))
         raw_mask = m_work.squeeze(1)
 
-    # Despike isolated single-bin upward splash needles while keeping sunken 19 mm grooves razor-sharp
+    # Despike isolated single-bin upward splash needles and pinholes while keeping multi-cell ruts sharp
     if smooth_passes > 0:
         for _ in range(int(smooth_passes)):
             v_pad = F.pad(vals, (1, 1, 1, 1), mode='replicate')
-            nbr_mean = F.conv2d(v_pad, k3)
             if fill_empty:
-                # Clamp ONLY sharp upward single-grain spikes > 4 mm above neighbors; NEVER fill sunken ruts!
-                vals = torch.minimum(vals, nbr_mean + 0.004)
+                nbr_med = v_pad.unfold(2, 3, 1).unfold(3, 3, 1).reshape(B, 1, nx, ny, 9).median(dim=-1).values
+                vals = torch.minimum(vals, nbr_med + 0.0015)
+                vals = torch.maximum(vals, nbr_med - 0.0045)
             else:
+                nbr_mean = F.conv2d(v_pad, k3)
                 # Only lightly smooth occupied sand cells so pile rim stays sharp against bare floor
                 m_f = raw_mask.unsqueeze(1)
                 vals = torch.where(m_f > 0.5, 0.65 * vals + 0.35 * nbr_mean, vals)
 
-    dx_h = (x1 - x0) / float(nx)
-    dy_h = (y1 - y0) / float(ny)
     xs = torch.linspace(x0 + 0.5 * dx_h, x1 - 0.5 * dx_h, nx, device=dev, dtype=dt_t)
     ys = torch.linspace(y0 + 0.5 * dy_h, y1 - 0.5 * dy_h, ny, device=dev, dtype=dt_t)
     return vals.squeeze(1), xs, ys, raw_mask

@@ -76,13 +76,15 @@ def _make_v2_hardware(manifest: dict[str, Any]) -> HardwareConfig:
         stress_free_bow_m=float(manifest.get('stress_free_bow_m', 0.0237)),
         strip_chord_m=float(manifest.get('intra_spacing_m', 0.0860)),
         plate_stop_gap_m=0.048,
-        tendon_slack_m=-0.010,
+        tendon_rest_base_m=float(manifest.get('intra_spacing_m', 0.0860)),
+        tendon_slack_m=-0.004,
         plate_masses_kg=(0.48, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.26, 0.68),
-        servo_torque_limit_nm=2.5,
-        yaw_torque_limit_nm=2.0,
+        servo_torque_limit_nm=1.77,
+        yaw_torque_limit_nm=1.77,
         yaw_kp_nm_rad=12.0,
         yaw_kd_nms_rad=0.15,
         wheel_mass_kg=0.012,
+        wheel_radius_m=float(manifest.get('wheel_radius_m', 0.0115)),
     )
 
 
@@ -106,7 +108,7 @@ def _init_v2_rig(
         device=device,
         dtype=torch.float64,
         ground_contact=False,
-        plate_solver='segment_lu',
+        plate_solver='fused_cuda' if device.type == 'cuda' else 'segment_lu',
         inputs_dir=V2_MESH_DIR,
         hardware=hw,
         elements_per_strip=8,
@@ -116,8 +118,13 @@ def _init_v2_rig(
     core.anchors[:, 0] = -0.004
     core.guides[:, 0] = 0.0
     core.env_dynamics[:, 4] = float(hw.tendon_slack_m)
+    if core.plate_solver == 'fused_cuda':
+        core._anchors_c = core.anchors.contiguous()
+        core._guides_c = core.guides.contiguous()
 
     core_steps = max(1, int(round(float(coupling_dt) / float(core_dt))))
+    if core.device.type == 'cuda' and core.plate_solver == 'fused_cuda':
+        core.capture(core_steps)
     dt_tick = float(core_steps) * float(core_dt)
     weight_n = float(-core.mass_action(core.gravity)[0, :, 2].sum().item())
 
@@ -205,6 +212,17 @@ def _init_v2_rig(
         device=device, dtype=core.dtype,
     )
 
+    grass_body_radii_24 = torch.zeros((batch, 24), device=device, dtype=torch.float32)
+    grass_body_radii_24[:, :12] = 0.048
+    grass_cap_a_loc = torch.tensor(
+        [[-0.030, 0.0, -0.012], [0.012, 0.0, -0.010]], device=device, dtype=torch.float32,
+    ).contiguous()
+    grass_cap_b_loc = torch.tensor(
+        [[-0.125, 0.0, -0.004], [0.062, 0.0, -0.010]], device=device, dtype=torch.float32,
+    ).contiguous()
+    grass_cap_r = torch.tensor([0.044, 0.044], device=device, dtype=torch.float32).contiguous()
+    grass_cap_owner = torch.tensor([11, 0], device=device, dtype=torch.int32).contiguous()
+
     return {
         'manifest': manifest,
         'params': params,
@@ -215,6 +233,11 @@ def _init_v2_rig(
         'weight_n': weight_n,
         'strip_nodes_np': strip_nodes_np,
         'strip_knot_ids_t': torch.tensor(strip_nodes_np[:, (0, 2, 4, 6, 8)], device=device, dtype=torch.long),
+        'strip_pa_ids': torch.tensor(strip_nodes_np[:, 0], device=device, dtype=torch.long),
+        'strip_pb_ids': torch.tensor(strip_nodes_np[:, -1], device=device, dtype=torch.long),
+        'strip_mid_ids': torch.tensor(strip_nodes_np[:, (2, 4, 6)], device=device, dtype=torch.long),
+        'clamp_off_a': core.transforms[:, 0, 0, :3].to(torch.float32).contiguous(),
+        'clamp_off_b': core.transforms[:, -1, 1, :3].to(torch.float32).contiguous(),
         'sc_r': torch.full((192,), float(strip_capsule_radius_m), device=device, dtype=torch.float32),
         'sc_oa': torch.tensor(sc_oa, device=device, dtype=torch.int32),
         'sc_ob': torch.tensor(sc_ob, device=device, dtype=torch.int32),
@@ -229,6 +252,11 @@ def _init_v2_rig(
         'box_half': box_half_14,
         'box_aniso': box_aniso_14,
         'zero_radii_24': torch.zeros((batch, 24), device=device, dtype=torch.float32),
+        'grass_body_radii_24': grass_body_radii_24.contiguous(),
+        'grass_cap_a_loc': grass_cap_a_loc,
+        'grass_cap_b_loc': grass_cap_b_loc,
+        'grass_cap_r': grass_cap_r,
+        'grass_cap_owner': grass_cap_owner,
         'couple_mass_24': couple_mass_24,
         'rest_wheel_bot_z': rest_wheel_bot_z,
         'wheel_mounts_rel': np.stack(
@@ -257,6 +285,29 @@ def _zero_core_state(core: GPUCore) -> None:
     core.failed.fill_(False)
 
 
+def _init_core_for_policy(core: GPUCore, hw: HardwareConfig, rig: dict[str, Any]) -> float:
+    """Pre-settle 90 deg neutral tendons in zero gravity to match RL starting posture."""
+    neutral = math.radians(float(hw.servo_neutral_deg))
+    core.target.fill_(neutral)
+    core.servo.fill_(neutral)
+    g_bak = core.gravity.clone()
+    core.gravity.zero_()
+    step_sz = int(rig['core_steps'])
+    n_iter = max(1, round(40.0 / float(step_sz)))
+    for _ in range(n_iter):
+        core.advance_steps(step_sz)
+    core.gravity.copy_(g_bak)
+    core.v.zero_()
+    core.spin.zero_()
+    core.angle.zero_()
+    core.memory.zero_()
+    core.ratchet_play.zero_()
+    core.soil_sinkage.zero_()
+    core.failed.fill_(False)
+    w_poses, _, _ = _compute_wheel_poses_and_boxes(core, rig)
+    return float((w_poses[0, :, 2].min() - float(hw.wheel_radius_m)).item())
+
+
 def _compute_wheel_poses_and_boxes(
     core: GPUCore,
     rig: dict[str, Any],
@@ -269,8 +320,12 @@ def _compute_wheel_poses_and_boxes(
     q_seg = q_seg / torch.linalg.vector_norm(q_seg, dim=-1, keepdim=True).clamp_min(1e-9)
 
     q_w = q_seg[:, rig['wheel_seg_ids_t'], :]
-    p_w = core.x[:, rig['wheel_mid_nids_t'], :3] + quat_rotate(q_w, rig['delta_w_loc'][None])
-    v_w = core.v[:, rig['wheel_mid_nids_t'], :].to(torch.float32)
+    dr_w = quat_rotate(q_w, rig['delta_w_loc'][None])
+    p_w = core.x[:, rig['wheel_mid_nids_t'], :3] + dr_w
+    w_seg = 0.5 * (core.v[:, 0:12:2, 3:6] + core.v[:, 1:12:2, 3:6])
+    w_w = w_seg[:, rig['wheel_seg_ids_t'], :]
+    v_w_lin = core.v[:, rig['wheel_mid_nids_t'], :3] + torch.cross(w_w, dr_w, dim=-1)
+    v_w = torch.cat((v_w_lin, w_w), dim=-1).to(torch.float32).contiguous()
     q_w32 = q_w.to(torch.float32).contiguous()
     p_w32 = p_w.to(torch.float32).contiguous()
     wheel_poses = torch.cat((p_w32, q_w32), dim=-1).contiguous()
@@ -289,12 +344,34 @@ def _build_live_strip_capsules(
     core: GPUCore,
     rig: dict[str, Any],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build all 192 virtual-work strip capsules directly from live ``GPUCore`` beam nodes."""
+    """Build all 192 virtual-work strip capsules directly from live ``GPUCore`` beam nodes & 48.5 mm clamps."""
     B = core.batch
-    knots = core.x[:, rig['strip_knot_ids_t'], :3].to(torch.float32)  # [B, 48, 5, 3]
+    pa_ids = rig['strip_pa_ids']
+    pb_ids = rig['strip_pb_ids']
+    xa = core.x[:, pa_ids, :3].to(torch.float32) + quat_rotate(
+        core.x[:, pa_ids, 3:7].to(torch.float32), rig['clamp_off_a'][None]
+    )
+    xb = core.x[:, pb_ids, :3].to(torch.float32) + quat_rotate(
+        core.x[:, pb_ids, 3:7].to(torch.float32), rig['clamp_off_b'][None]
+    )
+    xm = core.x[:, rig['strip_mid_ids'], :3].to(torch.float32)  # [B, 48, 3, 3]
+    knots = torch.cat((xa[:, :, None, :], xm, xb[:, :, None, :]), dim=2)  # [B, 48, 5, 3]
     sc_a = knots[:, :, :-1, :].reshape(B, 192, 3).contiguous()
     sc_b = knots[:, :, 1:, :].reshape(B, 192, 3).contiguous()
     return sc_a, sc_b, rig['sc_r'], rig['sc_oa'], rig['sc_ob'], rig['sc_u0'], rig['sc_u1']
+
+
+def _build_live_grass_hull_capsules(
+    core: GPUCore,
+    rig: dict[str, Any],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Transform head PA12/battery/LiDAR & tail battery overhang capsules into world frame."""
+    owners = rig['grass_cap_owner'].long()
+    p_o = core.x[:, owners, :3].to(torch.float32)
+    q_o = core.x[:, owners, 3:7].to(torch.float32)
+    cap_a = (p_o + quat_rotate(q_o, rig['grass_cap_a_loc'][None])).contiguous()
+    cap_b = (p_o + quat_rotate(q_o, rig['grass_cap_b_loc'][None])).contiguous()
+    return cap_a, cap_b, rig['grass_cap_r'], rig['grass_cap_owner']
 
 
 def _transfer_24_to_12_wrench(
@@ -319,16 +396,43 @@ def _transfer_24_to_12_wrench(
     return w_12
 
 
+_CLAMP_STAT_KEYS: tuple[str, ...] = (
+    'n_force_clamped',
+    'n_torque_clamped',
+    'n_dv_clamped',
+    'n_dw_clamped',
+    'raw_force_l2',
+    'applied_force_l2',
+    'raw_impulse_l2',
+    'applied_impulse_l2',
+)
+_OVERHANG_CONST_CACHE: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _flush_clamp_stats(stats_gpu: torch.Tensor) -> dict[str, float]:
+    vals = stats_gpu.detach().cpu().tolist()
+    return {k: float(v) for k, v in zip(_CLAMP_STAT_KEYS, vals)}
+
+
+def _clip_vec3(v: torch.Tensor, cap: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Isotropic L2-norm safety clip preserving force/torque direction."""
+    n = torch.linalg.vector_norm(v, dim=-1, keepdim=True)
+    cap_f = float(cap)
+    scale = (cap_f / n.clamp_min(1e-12)).clamp_max(1.0)
+    return v * scale, n.squeeze(-1) > cap_f
+
+
 def _apply_n_plate_wrench_impulse(
     core: GPUCore,
     wrench_12: torch.Tensor,
     dt_c: float,
     *,
-    force_clip: float = 55.0,
-    torque_clip: float = 5.0,
-    max_dv_lin: float = 0.35,
-    max_dv_ang: float = 2.5,
+    force_clip: float = 120.0,
+    torque_clip: float = 12.0,
+    max_dv_lin: float = 1.0,
+    max_dv_ang: float = 12.0,
     stats_out: dict[str, float] | None = None,
+    stats_gpu: torch.Tensor | None = None,
 ) -> None:
     """Symplectic velocity impulse ``dv = M^-1 * wrench * dt_c`` on all ``P=12`` rigid plates."""
     P = core.P
@@ -336,12 +440,12 @@ def _apply_n_plate_wrench_impulse(
     w_c = wrench_12.to(core.dtype)
     f_raw = w_c[:, :P, :3]
     tau_raw = w_c[:, :P, 3:6]
-    f = f_raw.clamp(-force_clip, force_clip)
-    tau = tau_raw.clamp(-torque_clip, torque_clip)
+    f, f_over = _clip_vec3(f_raw, force_clip)
+    tau, tau_over = _clip_vec3(tau_raw, torque_clip)
 
     m_plate = (core.plate_masses * core.mass_scale[:, None]).clamp_min(1e-4)
     dv_lin_raw = f * ((1.0 / m_plate)[:, :, None] * dt_f)
-    dv_lin = dv_lin_raw.clamp(-max_dv_lin, max_dv_lin)
+    dv_lin, dv_over = _clip_vec3(dv_lin_raw, max_dv_lin)
 
     R = quat_to_mat(core.x[:, :P, 3:7])
     I_scale = (m_plate / 0.28).clamp_min(1e-4)
@@ -349,16 +453,27 @@ def _apply_n_plate_wrench_impulse(
     tau_loc = (R.transpose(-1, -2) @ tau[..., None])[..., 0]
     dw_loc = tau_loc * (inv_I_diag * dt_f)
     dv_ang_raw = (R @ dw_loc[..., None])[..., 0]
-    dv_ang = dv_ang_raw.clamp(-max_dv_ang, max_dv_ang)
+    dv_ang, dw_over = _clip_vec3(dv_ang_raw, max_dv_ang)
 
-    if stats_out is not None:
+    if stats_gpu is not None:
+        raw_imp = f_raw * dt_f
+        app_imp = m_plate[:, :, None] * dv_lin
+        stats_gpu[0].add_(f_over.sum(dtype=stats_gpu.dtype))
+        stats_gpu[1].add_(tau_over.sum(dtype=stats_gpu.dtype))
+        stats_gpu[2].add_(dv_over.sum(dtype=stats_gpu.dtype))
+        stats_gpu[3].add_(dw_over.sum(dtype=stats_gpu.dtype))
+        stats_gpu[4].add_(torch.linalg.vector_norm(f_raw))
+        stats_gpu[5].add_(torch.linalg.vector_norm(f))
+        stats_gpu[6].add_(torch.linalg.vector_norm(raw_imp))
+        stats_gpu[7].add_(torch.linalg.vector_norm(app_imp))
+    elif stats_out is not None:
         raw_imp = f_raw * dt_f
         app_imp = m_plate[:, :, None] * dv_lin
         updates = {
-            'n_force_clamped': float((f_raw.abs() > float(force_clip)).sum().item()),
-            'n_torque_clamped': float((tau_raw.abs() > float(torque_clip)).sum().item()),
-            'n_dv_clamped': float((dv_lin_raw.abs() > float(max_dv_lin)).sum().item()),
-            'n_dw_clamped': float((dv_ang_raw.abs() > float(max_dv_ang)).sum().item()),
+            'n_force_clamped': float(f_over.sum().item()),
+            'n_torque_clamped': float(tau_over.sum().item()),
+            'n_dv_clamped': float(dv_over.sum().item()),
+            'n_dw_clamped': float(dw_over.sum().item()),
             'raw_force_l2': float(torch.linalg.vector_norm(f_raw).item()),
             'applied_force_l2': float(torch.linalg.vector_norm(f).item()),
             'raw_impulse_l2': float(torch.linalg.vector_norm(raw_imp).item()),
@@ -378,16 +493,24 @@ def _apply_overhang_gravity_torques(core: GPUCore, dt_c: float) -> None:
     I_scale = (m_plate / 0.28).clamp_min(1e-4)
     inv_I_diag = 1.0 / (I_scale[:, :, None] * core.plate_inertia_diag[None, None, :]).clamp_min(1e-6)
 
+    key = (core.device, core.dtype)
+    consts = _OVERHANG_CONST_CACHE.get(key)
+    if consts is None:
+        r_loc = torch.tensor(
+            [[0.0135, 0.0, 0.0], [-0.0639, 0.0, 0.0]], device=core.device, dtype=core.dtype,
+        )
+        g_w = torch.tensor([0.0, 0.0, -9.81], device=core.device, dtype=core.dtype).view(1, 1, 3)
+        consts = (r_loc, g_w)
+        _OVERHANG_CONST_CACHE[key] = consts
+    r_loc, g_w_base = consts
+
     R_ends = quat_to_mat(core.x[:, (0, 11), 3:7])  # [B, 2, 3, 3]
-    r_loc = torch.tensor(
-        [[0.0135, 0.0, 0.0], [-0.0639, 0.0, 0.0]], device=core.device, dtype=core.dtype,
-    )
     r_w = (R_ends @ r_loc[None, :, :, None])[..., 0]
-    g_w = torch.tensor([0.0, 0.0, -9.81], device=core.device, dtype=core.dtype).view(1, 1, 3).expand_as(r_w)
+    g_w = g_w_base.expand_as(r_w)
     tau_w = torch.cross(r_w, g_w, dim=-1)
     tau_loc = (R_ends.transpose(-1, -2) @ tau_w[..., None])[..., 0]
     dw_loc = tau_loc * (inv_I_diag[:, (0, 11), :] * dt_f)
-    dv_ang = (R_ends @ dw_loc[..., None])[..., 0].clamp(-2.5, 2.5)
+    dv_ang, _ = _clip_vec3((R_ends @ dw_loc[..., None])[..., 0], 12.0)
     core.v[:, (0, 11), 3:6].add_(dv_ang)
 
 
@@ -569,10 +692,16 @@ class _V2RLPolicyController:
         self.servo_slew = 10.5 * self.sensor_dt_s
         self.yaw_gain = 1.0 - math.exp(-self.sensor_dt_s / 0.035)
         self.yaw_slew = 7.5 * self.sensor_dt_s
+        self.wn_servo = 22.0
+        self.wn_yaw = 18.0
+        self.max_servo_rate = 9.5
+        self.max_yaw_rate = 6.5
 
         self.prev_action = torch.zeros((1, self.action_size), device=device, dtype=self.dtype)
         self.servo_des = torch.full((1, 12), self.ten_neutral, device=device, dtype=self.dtype)
         self.yaw_des = torch.zeros((1, 5), device=device, dtype=self.dtype)
+        self._v_tgt = torch.zeros((1, 12), device=device, dtype=self.dtype)
+        self._v_yw = torch.zeros((1, 5), device=device, dtype=self.dtype)
         self.prev_ten = torch.full((1, 12), self.ten_neutral, device=device, dtype=self.dtype)
         self.prev_yaw = torch.zeros((1, 5), device=device, dtype=self.dtype)
         self.dq_ten = torch.zeros((1, 12), device=device, dtype=self.dtype)
@@ -617,6 +746,8 @@ class _V2RLPolicyController:
         self.prev_action.zero_()
         self.servo_des.fill_(self.ten_neutral)
         self.yaw_des.zero_()
+        self._v_tgt.zero_()
+        self._v_yw.zero_()
         self.prev_ten.copy_(core.servo)
         R = matrix(core.x[:, :12, 3:7])
         rel = R[:, 1:10:2].transpose(-1, -2) @ R[:, 2:11:2]
@@ -640,16 +771,21 @@ class _V2RLPolicyController:
         self.yaw_des.copy_((u[:, 12:17] * self.yaw_span).clamp(-self.yaw_span, self.yaw_span))
         self.prev_action.copy_(u)
 
-    def _step_actuator(self, core: GPUCore) -> None:
-        d_t = (self.servo_gain * (self.servo_des - core.target)).clamp(-self.servo_slew, self.servo_slew)
-        core.target.add_(d_t).clamp_(self.ten_lo, self.ten_hi)
-        d_y = (self.yaw_gain * (self.yaw_des - core.yaw)).clamp(-self.yaw_slew, self.yaw_slew)
-        core.yaw.add_(d_y).clamp_(-self.yaw_span, self.yaw_span)
+    def _step_actuator(self, core: GPUCore, dt_tick: float) -> None:
+        dt_f = float(dt_tick)
+        a_t = (self.wn_servo * self.wn_servo) * (self.servo_des - core.target) - (2.0 * self.wn_servo) * self._v_tgt
+        self._v_tgt.add_(a_t * dt_f).clamp_(-self.max_servo_rate, self.max_servo_rate)
+        core.target.add_(self._v_tgt * dt_f).clamp_(self.ten_lo, self.ten_hi)
+        a_y = (self.wn_yaw * self.wn_yaw) * (self.yaw_des - core.yaw) - (2.0 * self.wn_yaw) * self._v_yw
+        self._v_yw.add_(a_y * dt_f).clamp_(-self.max_yaw_rate, self.max_yaw_rate)
+        core.yaw.add_(self._v_yw * dt_f).clamp_(-self.yaw_span, self.yaw_span)
 
     def step_tick(self, core: GPUCore, dt_tick: float, sim_time_s: float, settle_s: float) -> None:
         if sim_time_s < settle_s:
             core.target.fill_(self.ten_neutral)
             core.yaw.zero_()
+            self._v_tgt.zero_()
+            self._v_yw.zero_()
             return
 
         if not self._active_started:
@@ -661,15 +797,13 @@ class _V2RLPolicyController:
             frame0 = self._build_frame(core, update_dq=False)
             self.history.copy_(frame0[:, None, :].expand(-1, self.history_len, -1))
             self._select_action()
-            self._step_actuator(core)
             self._sensor_acc = 0.0
             self._policy_acc = 0.0
-            return
 
+        self._step_actuator(core, dt_tick)
         self._sensor_acc += float(dt_tick)
         if self._sensor_acc >= self.sensor_dt_s - 1e-9:
             self._sensor_acc -= self.sensor_dt_s
-            self._step_actuator(core)
             frame = self._build_frame(core, update_dq=True)
 
             self._policy_acc += self.sensor_dt_s
@@ -683,43 +817,59 @@ class _V2RLPolicyController:
 class _WorkTracker:
     """Shared mechanical work, CoT, power & posture balance accumulator across terrain tasks."""
 
+    @staticmethod
+    def _actual_yaw(core: GPUCore) -> torch.Tensor:
+        R = matrix(core.x[0:1, :12, 3:7])[0]
+        rel = R[1:10:2].transpose(-1, -2) @ R[2:11:2]
+        return torch.atan2(rel[..., 1, 0], rel[..., 0, 0])
+
     def __init__(self, core: GPUCore) -> None:
         self.prev_sv = core.servo[0].clone()
-        self.prev_yw = core.yaw[0].clone()
-        self.work_tendon_j = 0.0
-        self.work_yaw_j = 0.0
+        self.prev_yw = self._actual_yaw(core).clone()
+        self._work_tendon_t = torch.zeros((), device=core.device, dtype=torch.float64)
+        self._work_yaw_t = torch.zeros((), device=core.device, dtype=torch.float64)
         self.active_s = 0.0
+
+    @property
+    def work_tendon_j(self) -> float:
+        return float(self._work_tendon_t.item())
+
+    @property
+    def work_yaw_j(self) -> float:
+        return float(self._work_yaw_t.item())
 
     def reset(self, core: GPUCore) -> None:
         self.prev_sv.copy_(core.servo[0])
-        self.prev_yw.copy_(core.yaw[0])
-        self.work_tendon_j = 0.0
-        self.work_yaw_j = 0.0
+        self.prev_yw.copy_(self._actual_yaw(core))
+        self._work_tendon_t.zero_()
+        self._work_yaw_t.zero_()
         self.active_s = 0.0
 
     def accumulate(self, core: GPUCore, dt_tick: float, active: bool) -> None:
+        cur_yw = self._actual_yaw(core)
         if active:
             d_sv = (core.servo[0] - self.prev_sv).abs()
-            d_yw = (core.yaw[0] - self.prev_yw).abs()
-            ten_mean = core.tension[0].reshape(12, 2).mean(dim=-1)
-            self.work_tendon_j += float((ten_mean * d_sv * 0.0235).sum().item())
-            self.work_yaw_j += float((core.last_yaw_torque[0].abs() * d_yw).sum().item())
+            d_yw = (cur_yw - self.prev_yw).abs()
+            ten_sum = core.tension[0].reshape(12, 2).sum(dim=-1)
+            self._work_tendon_t.add_((ten_sum * d_sv * 0.0235).sum())
+            self._work_yaw_t.add_((core.last_yaw_torque[0].abs() * d_yw).sum())
             self.active_s += float(dt_tick)
         self.prev_sv.copy_(core.servo[0])
-        self.prev_yw.copy_(core.yaw[0])
+        self.prev_yw.copy_(cur_yw)
 
     def metrics(self, weight_n: float, dist_m: float, control_mode: str) -> dict[str, Any]:
-        work_tot = self.work_tendon_j + self.work_yaw_j
+        work_ten, work_yaw = float(self._work_tendon_t.item()), float(self._work_yaw_t.item())
+        work_tot = work_ten + work_yaw
         denom = max(float(weight_n) * max(float(dist_m), 0.05), 1e-4)
         return {
             'control_mode': str(control_mode),
-            'work_tendon_j': float(self.work_tendon_j),
-            'work_yaw_j': float(self.work_yaw_j),
+            'work_tendon_j': work_ten,
+            'work_yaw_j': work_yaw,
             'work_total_j': float(work_tot),
             'mean_power_w': float(work_tot / max(self.active_s, 1e-4)),
             'cot': float(work_tot / denom),
-            'cot_tendon': float(self.work_tendon_j / denom),
-            'cot_yaw': float(self.work_yaw_j / denom),
+            'cot_tendon': float(work_ten / denom),
+            'cot_yaw': float(work_yaw / denom),
         }
 
 
@@ -777,6 +927,8 @@ class V2SandCfg:
     cohesion: float = 0.0002
     grid_damp: float = 5.5
     sdf_mu: float = 0.90
+    body_k: float | None = 180.0
+    body_c: float | None = 1.6
     wheel_half_extents: tuple[float, float, float] = (0.0205, 0.0145, 0.0340)
     aniso_mu: tuple[float, float, float] = (0.005, 1.0, 0.95)
     strip_capsule_radius_m: float = 0.004
@@ -816,6 +968,8 @@ class V2CohesiveSoilCfg(V2SandCfg):
     cohesion: float = 0.0
     grid_damp: float = 5.2
     sdf_mu: float = 0.95
+    body_k: float | None = 160.0
+    body_c: float | None = 1.4
     wheel_half_extents: tuple[float, float, float] = (0.0165, 0.0120, 0.0340)
     aniso_mu: tuple[float, float, float] = (0.006, 1.0, 0.95)
     strip_mu: float = 0.03
@@ -836,6 +990,8 @@ class V2MudCfg(V2SandCfg):
     cohesion: float = 0.0
     grid_damp: float = 8.8
     sdf_mu: float = 0.85
+    body_k: float | None = 140.0
+    body_c: float | None = 1.8
     wheel_half_extents: tuple[float, float, float] = (0.0185, 0.0135, 0.0340)
     aniso_mu: tuple[float, float, float] = (0.015, 0.70, 0.64)
     strip_mu: float = 0.055
@@ -913,11 +1069,12 @@ class V2SandSoilTask:
         self._hf_x: torch.Tensor | None = None
         self._hf_y: torch.Tensor | None = None
         self._fz_trace: list[float] = []
-        self._up_z_sum = 0.0
+        self._fz_buf: list[torch.Tensor] = []
+        self._up_z_sum_t = torch.zeros((), device=self.device, dtype=torch.float64)
         self._up_z_count = 0
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
-        self._clamp_stats: dict[str, float] = {}
+        self._clamp_stats_gpu = torch.zeros(8, device=self.device, dtype=torch.float64)
         self._work_tracker = _WorkTracker(self.core)
         self.reset()
 
@@ -935,7 +1092,8 @@ class V2SandSoilTask:
         pts0 = self.mpm.x[0]
         foot = (pts0[:, 0] >= x_lo) & (pts0[:, 0] <= x_hi) & (pts0[:, 1].abs() <= 0.12)
         z_surf0 = float(torch.quantile(pts0[foot, 2], 0.985).item())
-        self.core.x[:, :, 2] += (z_surf0 + 0.25 * float(c.dx) - self._rig['rest_wheel_bot_z'])
+        cur_bot_z = _init_core_for_policy(self.core, self.hardware, self._rig) if self.policy_ctrl is not None else self._rig['rest_wheel_bot_z']
+        self.core.x[:, :, 2] += (z_surf0 + 0.0005 - cur_bot_z)
 
         self._wrench_24.zero_()
         self._wrench_12.zero_()
@@ -952,15 +1110,16 @@ class V2SandSoilTask:
         self._work_tracker.reset(self.core)
 
         self._fz_trace = []
-        self._up_z_sum = 0.0
+        self._fz_buf = []
+        self._up_z_sum_t.zero_()
         self._up_z_count = 0
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
-        self._clamp_stats = {}
+        self._clamp_stats_gpu.zero_()
 
     def compute_surface_hf(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         c = self.cfg
-        z_cap = float(c.z_top) + 0.025
+        z_cap = float(c.z_top) + 0.014
         inset = 0.005
         hf, xs, ys, mask = _compute_clean_sand_hf(
             self.mpm,
@@ -997,7 +1156,7 @@ class V2SandSoilTask:
                 body_x=bx, body_v=bv, body_radii=rig['zero_radii_24'], body_mass=rig['couple_mass_24'],
                 boxes=boxes, box_aniso_mu=rig['box_aniso'],
                 strip_capsules=strips, strip_mu=float(c.strip_mu),
-                body_restitution=0.0, wrench_out=self._wrench_24,
+                body_restitution=0.0, body_k=c.body_k, body_c=c.body_c, wrench_out=self._wrench_24,
             )
             w_12 = _transfer_24_to_12_wrench(self.core, self._wrench_24, w_poses[:, :, :3])
             self._wrench_12.copy_(w_12.to(torch.float32))
@@ -1006,8 +1165,8 @@ class V2SandSoilTask:
 
             _apply_n_plate_wrench_impulse(
                 self.core, w_12, self._dt_tick,
-                force_clip=55.0, torque_clip=5.0, max_dv_lin=0.35, max_dv_ang=2.5,
-                stats_out=self._clamp_stats,
+                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=12.0,
+                stats_gpu=self._clamp_stats_gpu,
             )
             _apply_overhang_gravity_torques(self.core, self._dt_tick)
             self.core.advance_steps(rig['core_steps'])
@@ -1015,9 +1174,9 @@ class V2SandSoilTask:
             self._work_tracker.accumulate(self.core, self._dt_tick, self.sim_time_s >= float(c.settle_s))
 
             if self.sim_time_s >= float(c.settle_s):
-                self._fz_trace.append(float(self.last_wrench[0, :, 2].sum().item()))
+                self._fz_buf.append(self.last_wrench[0, :, 2].sum())
                 R_pl = quat_to_mat(self.core.x[0, :12, 3:7])
-                self._up_z_sum += float(R_pl[:, 2, 2].mean().item())
+                self._up_z_sum_t.add_(R_pl[:, 2, 2].mean())
                 self._up_z_count += 1
 
     def update_clearance_sample(self) -> None:
@@ -1051,7 +1210,8 @@ class V2SandSoilTask:
         rut_mask = (hy_c.abs() >= 0.014) & (hy_c.abs() <= 0.044)
         rut_depth_mm = float((-dh_y[rut_mask]).max().item()) if bool(rut_mask.any()) else 0.0
 
-        fz_arr = np.asarray(self._fz_trace, dtype=np.float64)
+        fz_arr = torch.stack(self._fz_buf).detach().cpu().numpy().astype(np.float64) if self._fz_buf else np.zeros(0, dtype=np.float64)
+        self._fz_trace = fz_arr.tolist()
         mean_fz = float(fz_arr.mean()) if fz_arr.size > 0 else 0.0
         dist_m = float((self._init_mean_x[0] - self.core.x[0, :12, 0].mean()).item())
         self.update_clearance_sample()
@@ -1068,12 +1228,12 @@ class V2SandSoilTask:
             'fz_std_n': float(fz_arr.std()) if fz_arr.size > 0 else 0.0,
             'fz_rel_err': abs(mean_fz - self.robot_weight_n) / max(self.robot_weight_n, 1e-6),
             'forward_distance_m': dist_m,
-            'mean_up_z': self._up_z_sum / max(1, self._up_z_count),
+            'mean_up_z': float(self._up_z_sum_t.item()) / max(1, self._up_z_count),
             'mean_y_mm': float(self.core.x[0, :12, 1].mean().item() * 1000.0),
             'rut_depth_mm': rut_depth_mm,
             'min_head_clearance_mm': float(self._min_head_clr_mm),
             'min_tail_clearance_mm': float(self._min_tail_clr_mm),
-            'clamp_stats': dict(self._clamp_stats),
+            'clamp_stats': _flush_clamp_stats(self._clamp_stats_gpu),
             'finite': bool(self.mpm.check_finite() and torch.isfinite(self.core.x).all().item()),
             **self._work_tracker.metrics(
                 self.robot_weight_n,
@@ -1181,6 +1341,8 @@ class V2GravelCfg:
     linear_damp: float = 1.60
     angular_damp: float = 2.40
     body_mu: float = 0.65
+    body_k: float | None = 3000.0
+    body_c: float | None = 24.0
     strip_mu: float = 0.03
     wheel_half_extents: tuple[float, float, float] = (0.0210, 0.0145, 0.0360)
     aniso_mu: tuple[float, float, float] = (0.008, 1.0, 0.95)
@@ -1269,12 +1431,13 @@ class V2GravelTask:
         self._init_stone_pos = torch.zeros_like(self.dem.x)
         self._init_stone_q = torch.zeros_like(self.dem.q)
         self._fz_trace: list[float] = []
-        self._up_z_sum = 0.0
+        self._fz_buf: list[torch.Tensor] = []
+        self._up_z_sum_t = torch.zeros((), device=self.device, dtype=torch.float64)
         self._up_z_count = 0
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
         self._top_z0 = 0.0
-        self._clamp_stats: dict[str, float] = {}
+        self._clamp_stats_gpu = torch.zeros(8, device=self.device, dtype=torch.float64)
         self._work_tracker = _WorkTracker(self.core)
         self.reset()
 
@@ -1297,7 +1460,8 @@ class V2GravelTask:
         rad0 = self.dem.radii
         foot = (pts0[:, 0] >= x_lo) & (pts0[:, 0] <= x_hi) & (pts0[:, 1].abs() <= 0.12)
         self._top_z0 = float(torch.quantile((pts0[foot, 2] + rad0[foot]), 0.96).item())
-        self.core.x[:, :, 2] += (self._top_z0 + 0.001 - self._rig['rest_wheel_bot_z'])
+        cur_bot_z = _init_core_for_policy(self.core, self.hardware, self._rig) if self.policy_ctrl is not None else self._rig['rest_wheel_bot_z']
+        self.core.x[:, :, 2] += (self._top_z0 + 0.001 - cur_bot_z)
 
         self._wrench_24.zero_()
         self.last_wrench.zero_()
@@ -1309,11 +1473,12 @@ class V2GravelTask:
             self.policy_ctrl.reset(self.core)
         self._work_tracker.reset(self.core)
         self._fz_trace = []
-        self._up_z_sum = 0.0
+        self._fz_buf = []
+        self._up_z_sum_t.zero_()
         self._up_z_count = 0
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
-        self._clamp_stats = {}
+        self._clamp_stats_gpu.zero_()
 
     def update_clearance_sample(self) -> None:
         pts0 = self.dem.x[0]
@@ -1360,7 +1525,7 @@ class V2GravelTask:
                 body_x=bx, body_v=bv, body_radii=rig['zero_radii_24'], body_mass=rig['couple_mass_24'],
                 boxes=boxes, box_aniso_mu=rig['box_aniso'],
                 strip_capsules=strips, strip_mu=float(c.strip_mu),
-                body_mu=float(c.body_mu), body_restitution=0.0, wrench_out=self._wrench_24,
+                body_mu=float(c.body_mu), body_restitution=0.0, body_k=c.body_k, body_c=c.body_c, wrench_out=self._wrench_24,
             )
             w_12 = _transfer_24_to_12_wrench(self.core, self._wrench_24, w_poses[:, :, :3])
             self.last_wrench.copy_(w_12.to(torch.float32))
@@ -1368,8 +1533,8 @@ class V2GravelTask:
 
             _apply_n_plate_wrench_impulse(
                 self.core, w_12, self._dt_tick,
-                force_clip=55.0, torque_clip=5.0, max_dv_lin=0.35, max_dv_ang=2.5,
-                stats_out=self._clamp_stats,
+                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=12.0,
+                stats_gpu=self._clamp_stats_gpu,
             )
             _apply_overhang_gravity_torques(self.core, self._dt_tick)
             self.core.advance_steps(rig['core_steps'])
@@ -1377,9 +1542,9 @@ class V2GravelTask:
             self._work_tracker.accumulate(self.core, self._dt_tick, self.sim_time_s >= float(c.settle_s))
 
             if self.sim_time_s >= float(c.settle_s):
-                self._fz_trace.append(float(self.last_wrench[0, :, 2].sum().item()))
+                self._fz_buf.append(self.last_wrench[0, :, 2].sum())
                 R_pl = quat_to_mat(self.core.x[0, :12, 3:7])
-                self._up_z_sum += float(R_pl[:, 2, 2].mean().item())
+                self._up_z_sum_t.add_(R_pl[:, 2, 2].mean())
                 self._up_z_count += 1
 
     def summary(self) -> dict[str, Any]:
@@ -1388,7 +1553,8 @@ class V2GravelTask:
         q_dot = (self.dem.q[0] * self._init_stone_q[0]).sum(dim=-1).abs().clamp(-1.0, 1.0)
         rot_deg = torch.rad2deg(2.0 * torch.acos(q_dot))
 
-        fz_arr = np.asarray(self._fz_trace, dtype=np.float64)
+        fz_arr = torch.stack(self._fz_buf).detach().cpu().numpy().astype(np.float64) if self._fz_buf else np.zeros(0, dtype=np.float64)
+        self._fz_trace = fz_arr.tolist()
         mean_fz = float(fz_arr.mean()) if fz_arr.size > 0 else 0.0
         dist_m = float((self._init_mean_x[0] - self.core.x[0, :12, 0].mean()).item())
         self.update_clearance_sample()
@@ -1405,13 +1571,13 @@ class V2GravelTask:
             'fz_std_n': float(fz_arr.std()) if fz_arr.size > 0 else 0.0,
             'fz_rel_err': abs(mean_fz - self.robot_weight_n) / max(self.robot_weight_n, 1e-6),
             'forward_distance_m': dist_m,
-            'mean_up_z': self._up_z_sum / max(1, self._up_z_count),
+            'mean_up_z': float(self._up_z_sum_t.item()) / max(1, self._up_z_count),
             'mean_y_mm': float(self.core.x[0, :12, 1].mean().item() * 1000.0),
             'n_stones_moved_gt_5mm': int((disp_mm > 5.0).sum().item()),
             'mean_stone_rot_deg': float(rot_deg.mean().item()),
             'min_head_clearance_mm': float(self._min_head_clr_mm),
             'min_tail_clearance_mm': float(self._min_tail_clr_mm),
-            'clamp_stats': dict(self._clamp_stats),
+            'clamp_stats': _flush_clamp_stats(self._clamp_stats_gpu),
             'finite': bool(self.dem.check_finite() and torch.isfinite(self.core.x).all().item()),
             **self._work_tracker.metrics(
                 self.robot_weight_n,
@@ -1579,11 +1745,12 @@ class V2GrassTask:
         self._init_mean_x = torch.zeros((self.batch,), device=self.device, dtype=torch.float32)
         self._init_tail_x = torch.zeros((self.batch,), device=self.device, dtype=torch.float32)
         self._fz_trace: list[float] = []
-        self._up_z_sum = 0.0
+        self._fz_buf: list[torch.Tensor] = []
+        self._up_z_sum_t = torch.zeros((), device=self.device, dtype=torch.float64)
         self._up_z_count = 0
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
-        self._clamp_stats: dict[str, float] = {}
+        self._clamp_stats_gpu = torch.zeros(8, device=self.device, dtype=torch.float64)
         self._work_tracker = _WorkTracker(self.core)
         self.reset()
 
@@ -1592,7 +1759,8 @@ class V2GrassTask:
         _zero_core_state(self.core)
         self.core.x[:, :, 0] += (0.08 - float(self.core.x[0, 0, 0].item()))
         self.grass.reset()
-        self.core.x[:, :, 2] += (float(c.soil_z0) + 0.001 - self._rig['rest_wheel_bot_z'])
+        cur_bot_z = _init_core_for_policy(self.core, self.hardware, self._rig) if self.policy_ctrl is not None else self._rig['rest_wheel_bot_z']
+        self.core.x[:, :, 2] += (float(c.soil_z0) + 0.001 - cur_bot_z)
 
         self._wrench_24.zero_()
         self.last_wrench.zero_()
@@ -1605,11 +1773,12 @@ class V2GrassTask:
             self.policy_ctrl.reset(self.core)
         self._work_tracker.reset(self.core)
         self._fz_trace = []
-        self._up_z_sum = 0.0
+        self._fz_buf = []
+        self._up_z_sum_t.zero_()
         self._up_z_count = 0
         self._min_head_clr_mm = float('inf')
         self._min_tail_clr_mm = float('inf')
-        self._clamp_stats = {}
+        self._clamp_stats_gpu.zero_()
 
     def update_clearance_sample(self) -> None:
         c = self.cfg
@@ -1650,7 +1819,8 @@ class V2GrassTask:
 
             self.grass.step(
                 dt=self._dt_tick, substeps=c.turf_substeps,
-                body_x=bx, body_v=bv, body_radii=rig['zero_radii_24'], body_mass=rig['couple_mass_24'],
+                body_x=bx, body_v=bv, body_radii=rig['grass_body_radii_24'], body_mass=rig['couple_mass_24'],
+                capsules=_build_live_grass_hull_capsules(self.core, rig),
                 boxes=boxes, box_aniso_mu=rig['box_aniso'],
                 strip_capsules=strips, strip_mu=float(c.strip_mu),
                 include_rootmat_contact=True, wrench_out=self._wrench_24,
@@ -1661,8 +1831,8 @@ class V2GrassTask:
 
             _apply_n_plate_wrench_impulse(
                 self.core, w_12, self._dt_tick,
-                force_clip=55.0, torque_clip=5.0, max_dv_lin=0.35, max_dv_ang=2.5,
-                stats_out=self._clamp_stats,
+                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=12.0,
+                stats_gpu=self._clamp_stats_gpu,
             )
             _apply_overhang_gravity_torques(self.core, self._dt_tick)
             self.core.advance_steps(rig['core_steps'])
@@ -1670,9 +1840,9 @@ class V2GrassTask:
             self._work_tracker.accumulate(self.core, self._dt_tick, self.sim_time_s >= float(c.settle_s))
 
             if self.sim_time_s >= float(c.settle_s):
-                self._fz_trace.append(float(self.last_wrench[0, :, 2].sum().item()))
+                self._fz_buf.append(self.last_wrench[0, :, 2].sum())
                 R_pl = quat_to_mat(self.core.x[0, :12, 3:7])
-                self._up_z_sum += float(R_pl[:, 2, 2].mean().item())
+                self._up_z_sum_t.add_(R_pl[:, 2, 2].mean())
                 self._up_z_count += 1
 
     def summary(self) -> dict[str, Any]:
@@ -1696,7 +1866,8 @@ class V2GrassTask:
         wheel_bend = float(tip_tilt_deg[wheel_under].mean().item()) if int(wheel_under.sum()) > 0 else 0.0
         recovery_pct = 100.0 * max(0.0, h_w_wake - h_w_und) / max(h_und - h_w_und, 1e-4)
 
-        fz_arr = np.asarray(self._fz_trace, dtype=np.float64)
+        fz_arr = torch.stack(self._fz_buf).detach().cpu().numpy().astype(np.float64) if self._fz_buf else np.zeros(0, dtype=np.float64)
+        self._fz_trace = fz_arr.tolist()
         mean_fz = float(fz_arr.mean()) if fz_arr.size > 0 else 0.0
         dist_m = float((self._init_mean_x[0] - self.core.x[0, :12, 0].mean()).item())
         self.update_clearance_sample()
@@ -1713,13 +1884,13 @@ class V2GrassTask:
             'fz_std_n': float(fz_arr.std()) if fz_arr.size > 0 else 0.0,
             'fz_rel_err': abs(mean_fz - self.robot_weight_n) / max(self.robot_weight_n, 1e-6),
             'forward_distance_m': dist_m,
-            'mean_up_z': self._up_z_sum / max(1, self._up_z_count),
+            'mean_up_z': float(self._up_z_sum_t.item()) / max(1, self._up_z_count),
             'mean_y_mm': float(self.core.x[0, :12, 1].mean().item() * 1000.0),
             'wheel_track_bend_deg': wheel_bend,
             'wake_elastic_recovery_pct': min(100.0, recovery_pct),
             'min_head_clearance_mm': float(self._min_head_clr_mm),
             'min_tail_clearance_mm': float(self._min_tail_clr_mm),
-            'clamp_stats': dict(self._clamp_stats),
+            'clamp_stats': _flush_clamp_stats(self._clamp_stats_gpu),
             'finite': bool(self.grass.check_finite() and torch.isfinite(self.core.x).all().item()),
             **self._work_tracker.metrics(
                 self.robot_weight_n,

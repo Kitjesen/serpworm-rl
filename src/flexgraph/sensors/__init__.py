@@ -33,6 +33,11 @@ from flexgraph.sensors.raycaster import (
     is_gpu_sensors_available,
 )
 
+from flexgraph.sensors.v2_lidar_heightmap import (
+    V2Mid360HeightmapSensor,
+    eval_obs_field_torch,
+)
+
 __all__ = [
     'BVH_DEVICE_CUH',
     'DepthCameraResult',
@@ -46,6 +51,8 @@ __all__ = [
     'Lidar3DResult',
     'RayCastResult',
     'TactileSkinResult',
+    'V2Mid360HeightmapSensor',
+    'eval_obs_field_torch',
     'is_gpu_sensors_available',
     'make_box_mesh',
     'make_corrugated_pipe_mesh',

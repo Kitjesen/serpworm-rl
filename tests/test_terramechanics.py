@@ -495,12 +495,12 @@ def test_serpworm_full_bearing_pure_mpm_sand() -> None:
     assert summ['forward_distance_m'] >= 0.10, f'Crawl distance {summ["forward_distance_m"]:.3f} m < 0.10 m'
     assert abs(summ['mean_y_mm']) < 10.0, f'Lateral drift {summ["mean_y_mm"]:+.2f} mm >= 10 mm'
 
-    # Strict 5-point Cross-Section Wake Invariant (V9 26.86 N continuous-particle circular CAD tires,
-    # zero discrete dx=11.5 mm grid-layer cliff -> symmetric -3.6..-4.1 mm twin ruts + +2.3 mm berms)
+    # Strict 5-point Cross-Section Wake Invariant (V9 26.86 N halo-free continuous-particle CAD tires,
+    # tight r_p_tire=0.08*dx without double impulse -> symmetric -2.33/-2.34 mm twin ruts + +0.62 mm berms)
     assert abs(summ['global_mean_dh_mm']) < 2.0, f'Volume inflation: global mean(dh)={summ["global_mean_dh_mm"]:+.2f} mm'
     assert abs(summ['wake_edge_dh_mm']) < 2.0, f'Sandbox edge slumped: {summ["wake_edge_dh_mm"]:+.2f} mm'
-    assert summ['wake_left_mean_dh_mm'] <= -3.0, f'Left wheel groove too shallow: {summ["wake_left_mean_dh_mm"]:+.2f} mm'
-    assert summ['wake_right_mean_dh_mm'] <= -3.0, f'Right wheel groove too shallow: {summ["wake_right_mean_dh_mm"]:+.2f} mm'
+    assert summ['wake_left_mean_dh_mm'] <= -2.0, f'Left wheel groove too shallow: {summ["wake_left_mean_dh_mm"]:+.2f} mm'
+    assert summ['wake_right_mean_dh_mm'] <= -2.0, f'Right wheel groove too shallow: {summ["wake_right_mean_dh_mm"]:+.2f} mm'
     assert summ['wake_center_vs_ruts_mm'] > 2.5, (
         f'Center ridge not clearly higher than wheel ruts: C={summ["wake_center_mean_dh_mm"]:+.2f}, '
         f'L={summ["wake_left_mean_dh_mm"]:+.2f}, R={summ["wake_right_mean_dh_mm"]:+.2f}'

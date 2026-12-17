@@ -37,14 +37,18 @@ from flexgraph.sdf_world import ComposableSDFWorld
 
 __all__ = [
     'RustCudaModule',
+    'RustDemGpuDriver',
     'RustFeatherstoneBatchSolver',
     'RustFeatherstoneSolver',
+    'RustGrassGpuDriver',
+    'RustMpmGpuDriver',
     'RustNvrtcRuntime',
     'compile_cuda_kernel_rust',
     'compile_topology_rust',
     'find_flexgraph_ffi_lib',
     'graph_to_topology_input_dict',
     'is_rust_core_available',
+    'is_rust_terrain_gpu_available',
     'load_rust_core_ffi',
     'probe_rust_nvrtc',
     'run_rust_nvrtc_selftest',
@@ -74,6 +78,251 @@ class _FgFsStepDiag(ctypes.Structure):
         ('warm_start_hits', ctypes.c_size_t),
         ('max_penetration_m', ctypes.c_double),
         ('total_normal_impulse', ctypes.c_double),
+    ]
+
+
+class _FgGrassGpuStepParams(ctypes.Structure):
+    _fields_ = [
+        ('batch', ctypes.c_int32),
+        ('n_blades', ctypes.c_int32),
+        ('nx_s', ctypes.c_int32),
+        ('ny_s', ctypes.c_int32),
+        ('n_sub', ctypes.c_int32),
+        ('include_rootmat', ctypes.c_uint32),
+        ('has_ext_tip', ctypes.c_uint32),
+        ('soil_flat', ctypes.c_uint32),
+        ('_pad_g', ctypes.c_uint32),
+        ('n_b', ctypes.c_int32),
+        ('n_c', ctypes.c_int32),
+        ('n_box', ctypes.c_int32),
+        ('has_aniso', ctypes.c_int32),
+        ('n_sc', ctypes.c_int32),
+        ('dt_sub', ctypes.c_double),
+        ('dt_wrench', ctypes.c_double),
+        ('ox_s', ctypes.c_double),
+        ('oy_s', ctypes.c_double),
+        ('dx_s', ctypes.c_double),
+        ('dy_s', ctypes.c_double),
+        ('inv_dx_s', ctypes.c_double),
+        ('inv_dy_s', ctypes.c_double),
+        ('soil_z0', ctypes.c_double),
+        ('bw_k', ctypes.c_double),
+        ('bw_n', ctypes.c_double),
+        ('soil_damp', ctypes.c_double),
+        ('soil_col_mass_per_m2', ctypes.c_double),
+        ('mat_k_restore', ctypes.c_double),
+        ('mat_damp', ctypes.c_double),
+        ('plastic_yield_m', ctypes.c_double),
+        ('plastic_ratio', ctypes.c_double),
+        ('max_sink_m', ctypes.c_double),
+        ('soil_mu', ctypes.c_double),
+        ('strip_mu', ctypes.c_double),
+        ('blade_radius', ctypes.c_double),
+        ('blade_mass_kg', ctypes.c_double),
+        ('hinge_damp_ratio', ctypes.c_double),
+        ('k_contact', ctypes.c_double),
+        ('c_contact', ctypes.c_double),
+        ('mu_stem', ctypes.c_double),
+        ('plastic_yield_rad', ctypes.c_double),
+        ('plastic_gain', ctypes.c_double),
+        ('plastic_max_frac', ctypes.c_double),
+        ('max_tilt_rad', ctypes.c_double),
+        ('ext_tip_force', ctypes.c_uint64),
+        ('root_xy', ctypes.c_uint64),
+        ('blade_len', ctypes.c_uint64),
+        ('blade_ei', ctypes.c_uint64),
+        ('dpsi_nat', ctypes.c_uint64),
+        ('soil_z', ctypes.c_uint64),
+        ('soil_vz', ctypes.c_uint64),
+        ('soil_pl', ctypes.c_uint64),
+        ('dpsi', ctypes.c_uint64),
+        ('dpsi_dot', ctypes.c_uint64),
+        ('dpsi_pl', ctypes.c_uint64),
+        ('body_x', ctypes.c_uint64),
+        ('body_v', ctypes.c_uint64),
+        ('body_r', ctypes.c_uint64),
+        ('cap_a', ctypes.c_uint64),
+        ('cap_b', ctypes.c_uint64),
+        ('cap_r', ctypes.c_uint64),
+        ('cap_owner', ctypes.c_uint64),
+        ('box_p', ctypes.c_uint64),
+        ('box_q', ctypes.c_uint64),
+        ('box_h', ctypes.c_uint64),
+        ('box_owner', ctypes.c_uint64),
+        ('box_aniso_mu', ctypes.c_uint64),
+        ('box_aabb', ctypes.c_uint64),
+        ('sc_a', ctypes.c_uint64),
+        ('sc_b', ctypes.c_uint64),
+        ('sc_r', ctypes.c_uint64),
+        ('sc_oa', ctypes.c_uint64),
+        ('sc_ob', ctypes.c_uint64),
+        ('sc_u0', ctypes.c_uint64),
+        ('sc_u1', ctypes.c_uint64),
+        ('strip_aabb', ctypes.c_uint64),
+        ('body_wrench', ctypes.c_uint64),
+    ]
+
+
+class _FgDemGpuStepParams(ctypes.Structure):
+    _fields_ = [
+        ('batch', ctypes.c_int32),
+        ('n_particles', ctypes.c_int32),
+        ('m_buckets', ctypes.c_int32),
+        ('n_sub', ctypes.c_int32),
+        ('hash_interval', ctypes.c_int32),
+        ('enable_sleep', ctypes.c_int32),
+        ('sleep_calm_ticks', ctypes.c_int32),
+        ('n_b', ctypes.c_int32),
+        ('n_c', ctypes.c_int32),
+        ('n_box', ctypes.c_int32),
+        ('has_aniso', ctypes.c_int32),
+        ('n_sc', ctypes.c_int32),
+        ('dt_sub', ctypes.c_double),
+        ('dt_wrench', ctypes.c_double),
+        ('inv_cell_size', ctypes.c_double),
+        ('gx', ctypes.c_double),
+        ('gy', ctypes.c_double),
+        ('gz', ctypes.c_double),
+        ('e_star', ctypes.c_double),
+        ('g_star', ctypes.c_double),
+        ('beta_e', ctypes.c_double),
+        ('mu_pp', ctypes.c_double),
+        ('mu_roll', ctypes.c_double),
+        ('e_star_wall', ctypes.c_double),
+        ('mu_wall', ctypes.c_double),
+        ('sleep_wake_v', ctypes.c_double),
+        ('linear_damp', ctypes.c_double),
+        ('angular_damp', ctypes.c_double),
+        ('max_speed', ctypes.c_double),
+        ('sleep_v', ctypes.c_double),
+        ('sleep_w', ctypes.c_double),
+        ('sleep_a', ctypes.c_double),
+        ('body_mu', ctypes.c_double),
+        ('body_restitution', ctypes.c_double),
+        ('body_k', ctypes.c_double),
+        ('body_c', ctypes.c_double),
+        ('strip_mu', ctypes.c_double),
+        ('radii', ctypes.c_uint64),
+        ('mass', ctypes.c_uint64),
+        ('x', ctypes.c_uint64),
+        ('sleep_ref_x', ctypes.c_uint64),
+        ('v', ctypes.c_uint64),
+        ('omega', ctypes.c_uint64),
+        ('q', ctypes.c_uint64),
+        ('f_buf', ctypes.c_uint64),
+        ('tau_buf', ctypes.c_uint64),
+        ('cell_head', ctypes.c_uint64),
+        ('cell_next', ctypes.c_uint64),
+        ('cell_coord', ctypes.c_uint64),
+        ('awake', ctypes.c_uint64),
+        ('wake_next', ctypes.c_uint64),
+        ('calm_steps', ctypes.c_uint64),
+        ('sdf_buf', ctypes.c_uint64),
+        ('body_x', ctypes.c_uint64),
+        ('body_v', ctypes.c_uint64),
+        ('body_r', ctypes.c_uint64),
+        ('body_m', ctypes.c_uint64),
+        ('cap_a', ctypes.c_uint64),
+        ('cap_b', ctypes.c_uint64),
+        ('cap_r', ctypes.c_uint64),
+        ('cap_owner', ctypes.c_uint64),
+        ('box_p', ctypes.c_uint64),
+        ('box_q', ctypes.c_uint64),
+        ('box_h', ctypes.c_uint64),
+        ('box_owner', ctypes.c_uint64),
+        ('box_aniso_mu', ctypes.c_uint64),
+        ('sc_a', ctypes.c_uint64),
+        ('sc_b', ctypes.c_uint64),
+        ('sc_r', ctypes.c_uint64),
+        ('sc_oa', ctypes.c_uint64),
+        ('sc_ob', ctypes.c_uint64),
+        ('sc_u0', ctypes.c_uint64),
+        ('sc_u1', ctypes.c_uint64),
+        ('strip_aabb', ctypes.c_uint64),
+        ('body_wrench', ctypes.c_uint64),
+    ]
+
+
+class _FgMpmGpuStepParams(ctypes.Structure):
+    _fields_ = [
+        ('batch', ctypes.c_int32),
+        ('n_particles', ctypes.c_int32),
+        ('nx', ctypes.c_int32),
+        ('ny', ctypes.c_int32),
+        ('nz', ctypes.c_int32),
+        ('n_sub', ctypes.c_int32),
+        ('enable_domain_walls', ctypes.c_int32),
+        ('use_g2p2g', ctypes.c_int32),
+        ('n_b', ctypes.c_int32),
+        ('n_c', ctypes.c_int32),
+        ('n_box', ctypes.c_int32),
+        ('has_aniso', ctypes.c_int32),
+        ('n_sc', ctypes.c_int32),
+        ('use_sparse', ctypes.c_int32),
+        ('ox', ctypes.c_double),
+        ('oy', ctypes.c_double),
+        ('oz', ctypes.c_double),
+        ('dx', ctypes.c_double),
+        ('inv_dx', ctypes.c_double),
+        ('dt_sub', ctypes.c_double),
+        ('dt_wrench', ctypes.c_double),
+        ('p_mass', ctypes.c_double),
+        ('p_vol0', ctypes.c_double),
+        ('mu', ctypes.c_double),
+        ('lam', ctypes.c_double),
+        ('alpha_dp', ctypes.c_double),
+        ('cohesion', ctypes.c_double),
+        ('gx', ctypes.c_double),
+        ('gy', ctypes.c_double),
+        ('gz', ctypes.c_double),
+        ('grid_damp', ctypes.c_double),
+        ('sdf_mu', ctypes.c_double),
+        ('sdf_margin', ctypes.c_double),
+        ('body_mu', ctypes.c_double),
+        ('body_restitution', ctypes.c_double),
+        ('body_k', ctypes.c_double),
+        ('body_c', ctypes.c_double),
+        ('strip_mu', ctypes.c_double),
+        ('x', ctypes.c_uint64),
+        ('v', ctypes.c_uint64),
+        ('c_mat', ctypes.c_uint64),
+        ('f_mat', ctypes.c_uint64),
+        ('vc', ctypes.c_uint64),
+        ('grid_m_a', ctypes.c_uint64),
+        ('grid_v_a', ctypes.c_uint64),
+        ('grid_m_b', ctypes.c_uint64),
+        ('grid_v_b', ctypes.c_uint64),
+        ('grid_mv_a', ctypes.c_uint64),
+        ('grid_mv_b', ctypes.c_uint64),
+        ('active_cells_a', ctypes.c_uint64),
+        ('active_cells_b', ctypes.c_uint64),
+        ('active_count_a', ctypes.c_uint64),
+        ('active_count_b', ctypes.c_uint64),
+        ('diag_counters', ctypes.c_uint64),
+        ('sdf_buf', ctypes.c_uint64),
+        ('body_x', ctypes.c_uint64),
+        ('body_v', ctypes.c_uint64),
+        ('body_r', ctypes.c_uint64),
+        ('body_m', ctypes.c_uint64),
+        ('cap_a', ctypes.c_uint64),
+        ('cap_b', ctypes.c_uint64),
+        ('cap_r', ctypes.c_uint64),
+        ('cap_owner', ctypes.c_uint64),
+        ('box_p', ctypes.c_uint64),
+        ('box_q', ctypes.c_uint64),
+        ('box_h', ctypes.c_uint64),
+        ('box_owner', ctypes.c_uint64),
+        ('box_aniso_mu', ctypes.c_uint64),
+        ('box_aabb', ctypes.c_uint64),
+        ('sc_a', ctypes.c_uint64),
+        ('sc_b', ctypes.c_uint64),
+        ('sc_r', ctypes.c_uint64),
+        ('sc_oa', ctypes.c_uint64),
+        ('sc_ob', ctypes.c_uint64),
+        ('sc_u0', ctypes.c_uint64),
+        ('sc_u1', ctypes.c_uint64),
+        ('strip_aabb', ctypes.c_uint64),
+        ('body_wrench', ctypes.c_uint64),
     ]
 
 
@@ -254,6 +503,52 @@ def _bind_rust_core_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
         c_uint8,
     ]
     lib.fg_nvrtc_module_launch.restype = c_int
+
+    # Native Rust CUDA Graph Terrain Engines (v3; guarded for older DLL compatibility)
+    if hasattr(lib, 'fg_gpu_grass_create'):
+        lib.fg_gpu_grass_create.argtypes = [c_char_p, c_char_p, c_uint32, c_int, c_char_p]
+        lib.fg_gpu_grass_create.restype = c_void_p
+        lib.fg_gpu_grass_step_many.argtypes = [
+            c_void_p,
+            ctypes.POINTER(_FgGrassGpuStepParams),
+            c_size_t,
+            c_void_p,
+        ]
+        lib.fg_gpu_grass_step_many.restype = c_int
+        lib.fg_gpu_grass_invalidate_graph.argtypes = [c_void_p]
+        lib.fg_gpu_grass_invalidate_graph.restype = c_int
+        lib.fg_gpu_grass_free.argtypes = [c_void_p]
+        lib.fg_gpu_grass_free.restype = None
+
+    if hasattr(lib, 'fg_gpu_dem_create'):
+        lib.fg_gpu_dem_create.argtypes = [c_char_p, c_char_p, c_uint32, c_int, c_char_p]
+        lib.fg_gpu_dem_create.restype = c_void_p
+        lib.fg_gpu_dem_step_many.argtypes = [
+            c_void_p,
+            ctypes.POINTER(_FgDemGpuStepParams),
+            c_size_t,
+            c_void_p,
+        ]
+        lib.fg_gpu_dem_step_many.restype = c_int
+        lib.fg_gpu_dem_invalidate_graph.argtypes = [c_void_p]
+        lib.fg_gpu_dem_invalidate_graph.restype = c_int
+        lib.fg_gpu_dem_free.argtypes = [c_void_p]
+        lib.fg_gpu_dem_free.restype = None
+
+    if hasattr(lib, 'fg_gpu_mpm_create'):
+        lib.fg_gpu_mpm_create.argtypes = [c_char_p, c_char_p, c_uint32, c_int, c_char_p]
+        lib.fg_gpu_mpm_create.restype = c_void_p
+        lib.fg_gpu_mpm_step_many.argtypes = [
+            c_void_p,
+            ctypes.POINTER(_FgMpmGpuStepParams),
+            c_size_t,
+            c_void_p,
+        ]
+        lib.fg_gpu_mpm_step_many.restype = c_int
+        lib.fg_gpu_mpm_invalidate_graph.argtypes = [c_void_p]
+        lib.fg_gpu_mpm_invalidate_graph.restype = c_int
+        lib.fg_gpu_mpm_free.argtypes = [c_void_p]
+        lib.fg_gpu_mpm_free.restype = None
 
     return lib
 
@@ -1262,3 +1557,118 @@ def run_rust_nvrtc_selftest(
         n_elements=n_elements,
         cache_dir=cache_dir,
     )
+
+
+def is_rust_terrain_gpu_available(lib_path: str | Path | None = None) -> bool:
+    """Return True if the loaded `fg_ffi` library exports native Rust CUDA Graph terrain engines."""
+    try:
+        lib = load_rust_core_ffi(lib_path=lib_path)
+        return (
+            hasattr(lib, 'fg_gpu_grass_create')
+            and hasattr(lib, 'fg_gpu_dem_create')
+            and hasattr(lib, 'fg_gpu_mpm_create')
+        )
+    except Exception:
+        return False
+
+
+def _search_dirs_json_bytes(extra_search_dirs: Sequence[str | Path] | None = None) -> bytes | None:
+    dirs = _default_torch_lib_dirs()
+    if extra_search_dirs:
+        dirs.extend(str(Path(d)) for d in extra_search_dirs)
+    seen: list[str] = []
+    for d in dirs:
+        if d and d not in seen:
+            seen.append(d)
+    return json.dumps(seen).encode('utf-8') if seen else None
+
+
+def _current_torch_stream_ptr(device: Any) -> int:
+    if torch is not None and torch.cuda.is_available():
+        try:
+            return int(torch.cuda.current_stream(device).cuda_stream)
+        except Exception:
+            return 0
+    return 0
+
+
+class _RustTerrainGpuDriverBase:
+    _FN_PREFIX: str = ''
+    _PARAMS_CLS: type[ctypes.Structure]
+
+    def __init__(
+        self,
+        source: str,
+        name: str,
+        *,
+        is_fp64: bool = False,
+        device_ordinal: int = 0,
+        extra_search_dirs: Sequence[str | Path] | None = None,
+        lib_path: str | Path | None = None,
+    ):
+        self._lib = load_rust_core_ffi(lib_path=lib_path)
+        create_fn = getattr(self._lib, f'{self._FN_PREFIX}_create', None)
+        if create_fn is None:
+            raise RuntimeError(f'{self._FN_PREFIX}_create not exported by fg_ffi')
+        dirs_b = _search_dirs_json_bytes(extra_search_dirs)
+        handle = create_fn(
+            source.encode('utf-8'),
+            name.encode('utf-8'),
+            1 if is_fp64 else 0,
+            int(device_ordinal),
+            dirs_b,
+        )
+        if not handle:
+            raise RuntimeError(f'{self._FN_PREFIX}_create failed: {_last_error(self._lib)}')
+        self._handle: int | None = int(handle)
+        self._step_fn = getattr(self._lib, f'{self._FN_PREFIX}_step_many')
+        self._inv_fn = getattr(self._lib, f'{self._FN_PREFIX}_invalidate_graph')
+        self._free_fn = getattr(self._lib, f'{self._FN_PREFIX}_free')
+
+    def step_many(self, params: ctypes.Structure, n_steps: int, device: Any = None) -> None:
+        if not self._handle:
+            raise RuntimeError(f'{self._FN_PREFIX} handle is closed')
+        stream_ptr = _current_torch_stream_ptr(device) if device is not None else 0
+        rc = self._step_fn(
+            self._handle,
+            ctypes.byref(params),
+            int(n_steps),
+            ctypes.c_void_p(stream_ptr),
+        )
+        if rc != 0:
+            raise RuntimeError(f'{self._FN_PREFIX}_step_many failed ({rc}): {_last_error(self._lib)}')
+
+    def invalidate_graph(self) -> None:
+        if self._handle:
+            rc = self._inv_fn(self._handle)
+            if rc != 0:
+                raise RuntimeError(
+                    f'{self._FN_PREFIX}_invalidate_graph failed ({rc}): {_last_error(self._lib)}'
+                )
+
+    def close(self) -> None:
+        h = getattr(self, '_handle', None)
+        if h:
+            self._handle = None
+            try:
+                self._free_fn(h)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class RustGrassGpuDriver(_RustTerrainGpuDriverBase):
+    _FN_PREFIX = 'fg_gpu_grass'
+    _PARAMS_CLS = _FgGrassGpuStepParams
+
+
+class RustDemGpuDriver(_RustTerrainGpuDriverBase):
+    _FN_PREFIX = 'fg_gpu_dem'
+    _PARAMS_CLS = _FgDemGpuStepParams
+
+
+class RustMpmGpuDriver(_RustTerrainGpuDriverBase):
+    _FN_PREFIX = 'fg_gpu_mpm'
+    _PARAMS_CLS = _FgMpmGpuStepParams
