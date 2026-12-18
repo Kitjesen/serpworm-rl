@@ -202,7 +202,7 @@ impl SolverConfig {
                 cn: 8.0,
             },
             use_strain_jacobian: false,
-            world_fixed_inertia: true,
+            world_fixed_inertia: false,
             joint_stribeck_friction: false,
             enable_self_contact: false,
             ..Self::default()
@@ -216,7 +216,7 @@ impl SolverConfig {
             integrator: IntegratorKind::LinearlyImplicitEuler,
             contact: ContactBackend::Arpc { implicit: true },
             use_strain_jacobian: false,
-            world_fixed_inertia: true,
+            world_fixed_inertia: false,
             joint_stribeck_friction: false,
             enable_self_contact: false,
             ..Self::default()

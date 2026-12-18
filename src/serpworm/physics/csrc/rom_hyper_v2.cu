@@ -19,28 +19,37 @@
 
 constexpr int HYPER_THREADS = 32;
 
-// State SoA offsets (total 398 floats per env, stride = B_pad)
-constexpr int SO_X = 0;        // 70 (10 * 7)
-constexpr int SO_V = 70;       // 60 (10 * 6)
-constexpr int SO_SV = 130;     // 10
-constexpr int SO_TGT = 140;    // 10
-constexpr int SO_YAW = 150;    // 4
-constexpr int SO_SPIN = 154;   // 20
-constexpr int SO_ANG = 174;    // 20
-constexpr int SO_MEM = 194;    // 60 (20 * 3)
-constexpr int SO_RPLAY = 254;  // 20
-constexpr int SO_SINK = 274;   // 20
-constexpr int SO_SUP = 294;    // 20
-constexpr int SO_TEN = 314;    // 20
-constexpr int SO_SLIP = 334;   // 40 (20 * 2)
-constexpr int SO_LYAW = 374;   // 4
-constexpr int SO_LWALL = 378;  // 10
-constexpr int SO_SWALL = 388;  // 5
-constexpr int SO_SMINZ = 393;  // 5
-constexpr int SO_LLAT = 398;   // 10
-constexpr int STATE_FLOATS = 408;
+#ifndef HYPER_COUNT
+#define HYPER_COUNT 5
+#endif
+constexpr int H_SEGS = HYPER_COUNT;
+constexpr int H_PLATES = 2 * HYPER_COUNT;
+constexpr int H_WHEELS = 4 * HYPER_COUNT;
+constexpr int H_YAW = HYPER_COUNT - 1;
+constexpr int H_TEN = 4 * HYPER_COUNT;
 
-// Param SoA offsets (total 54 floats per env, stride = B_pad)
+// State SoA offsets (total 408 floats for count=5, 489 floats for count=6; stride = B_pad)
+constexpr int SO_X = 0;                          // 7 * H_PLATES
+constexpr int SO_V = SO_X + 7 * H_PLATES;        // 6 * H_PLATES
+constexpr int SO_SV = SO_V + 6 * H_PLATES;       // H_PLATES
+constexpr int SO_TGT = SO_SV + H_PLATES;         // H_PLATES
+constexpr int SO_YAW = SO_TGT + H_PLATES;        // H_YAW
+constexpr int SO_SPIN = SO_YAW + H_YAW;          // H_WHEELS
+constexpr int SO_ANG = SO_SPIN + H_WHEELS;       // H_WHEELS
+constexpr int SO_MEM = SO_ANG + H_WHEELS;        // 3 * H_WHEELS
+constexpr int SO_RPLAY = SO_MEM + 3 * H_WHEELS;  // H_WHEELS
+constexpr int SO_SINK = SO_RPLAY + H_WHEELS;     // H_WHEELS
+constexpr int SO_SUP = SO_SINK + H_WHEELS;       // H_WHEELS
+constexpr int SO_TEN = SO_SUP + H_WHEELS;        // H_TEN
+constexpr int SO_SLIP = SO_TEN + H_TEN;          // 2 * H_WHEELS
+constexpr int SO_LYAW = SO_SLIP + 2 * H_WHEELS;  // H_YAW
+constexpr int SO_LWALL = SO_LYAW + H_YAW;        // H_PLATES
+constexpr int SO_SWALL = SO_LWALL + H_PLATES;    // H_SEGS
+constexpr int SO_SMINZ = SO_SWALL + H_SEGS;      // H_SEGS
+constexpr int SO_LLAT = SO_SMINZ + H_SEGS;       // H_PLATES
+constexpr int STATE_FLOATS = SO_LLAT + H_PLATES;
+
+// Param SoA offsets (stride = B_pad)
 constexpr int PO_WMU = 0;
 constexpr int PO_MSCALE = 1;
 constexpr int PO_YKP = 2;
@@ -50,26 +59,74 @@ constexpr int PO_YSLIM = 5;
 constexpr int PO_SVTLIM = 6;
 constexpr int PO_SVSLIM = 7;
 constexpr int PO_BETA = 8;
-constexpr int PO_PMASS = 9;    // 10 (9..18)
-constexpr int PO_TERR = 19;    // 5  (19..23)
-constexpr int PO_DYN = 24;     // 8  (24..31)
-constexpr int PO_GGEOM = 32;   // 5  (32..36)
-constexpr int PO_PIPE = 37;    // 12 (37..48)
-constexpr int PO_WALL = 49;    // 5  (49..53)
-constexpr int PARAM_FLOATS = 54;
+constexpr int PO_PMASS = 9;                       // H_PLATES
+constexpr int PO_TERR = PO_PMASS + H_PLATES;      // 5
+constexpr int PO_DYN = PO_TERR + 5;               // 8
+constexpr int PO_GGEOM = PO_DYN + 8;              // 5
+constexpr int PO_PIPE = PO_GGEOM + 5;             // 12
+constexpr int PO_WALL = PO_PIPE + 12;             // 5
+constexpr int PO_USE_PT = PO_WALL + 5;            // 1
+constexpr int PO_PTERR = PO_USE_PT + 1;           // 9 * H_PLATES
+constexpr int PO_OBS = PO_PTERR + 9 * H_PLATES;   // 16
+constexpr int PARAM_FLOATS = PO_OBS + 16;
 
-// Pre-step snapshot SoA offsets (total 28 floats per env, stride = B_pad)
+// Pre-step snapshot SoA offsets (total 28 floats per env for count=5, stride = B_pad)
 constexpr int SN_AX0X = 0;
 constexpr int SN_AX0Y = 1;
 constexpr int SN_MEAN0X = 2;
 constexpr int SN_MEAN0Y = 3;
-constexpr int SN_OLD_SV = 4;      // 10 (4..13)
-constexpr int SN_OLD_SVTGT = 14;  // 10 (14..23)
-constexpr int SN_OLD_YWTGT = 24;  // 4  (24..27)
+constexpr int SN_OLD_SV = 4;                      // 10 (4..13)
+constexpr int SN_OLD_SVTGT = 14;                  // 10 (14..23)
+constexpr int SN_OLD_YWTGT = 24;                  // 4  (24..27)
 constexpr int SNAP_FLOATS = 28;
 
 // Constant-memory ROM tables (1-cycle uniform broadcast to all 32 warp lanes!)
 __constant__ RomConsts c_rom;
+
+__device__ __forceinline__ void eval_obs_field_soa_f(
+    float wx,
+    float wy,
+    const float* __restrict__ pr,
+    int b,
+    int64_t S,
+    float& z_g,
+    float& dz_dx,
+    float& dz_dy
+) {
+    auto LP = [&](int off) -> float { return pr[(int64_t)off * S + b]; };
+    const float h0 = LP(PO_OBS + 0);
+    const float steep_k = LP(PO_OBS + 3);
+    if (h0 != 0.0f && steep_k > 0.0f) {
+        const float x_start = LP(PO_OBS + 1);
+        const float x_end = LP(PO_OBS + 2);
+        const float u1 = fminf(fmaxf(steep_k * (x_start - wx), -30.0f), 30.0f);
+        const float s1 = 1.0f / (1.0f + expf(-u1));
+        float s2 = 0.0f;
+        if (x_end > -1e3f) {
+            const float u2 = fminf(fmaxf(steep_k * (x_end - wx), -30.0f), 30.0f);
+            s2 = 1.0f / (1.0f + expf(-u2));
+        }
+        z_g += h0 * (s1 - s2);
+        dz_dx += -steep_k * h0 * (s1 * (1.0f - s1) - s2 * (1.0f - s2));
+    }
+    #pragma unroll
+    for (int slot = 1; slot < 4; ++slot) {
+        const int base = PO_OBS + slot * 4;
+        const float hi = LP(base + 0);
+        const float inv2r2 = LP(base + 3);
+        if (hi != 0.0f && inv2r2 > 0.0f) {
+            const float dx = wx - LP(base + 1);
+            const float dy = wy - LP(base + 2);
+            const float arg = (dx * dx + dy * dy) * inv2r2;
+            if (arg < 20.0f) {
+                const float he = hi * expf(-arg);
+                z_g += he;
+                dz_dx += -2.0f * inv2r2 * dx * he;
+                dz_dy += -2.0f * inv2r2 * dy * he;
+            }
+        }
+    }
+}
 
 __device__ __forceinline__ void rng_gauss2_sm64(uint64_t& state, float& z0, float& z1) {
     const float u1 = fmaxf(rng_u01_sm64(state), 1e-7f);
@@ -162,11 +219,11 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
     float (* __restrict__ smem_S)[HYPER_THREADS],
     float* __restrict__ st,        // [STATE_FLOATS, S]
     const float* __restrict__ pr,  // [PARAM_FLOATS, S]
-    float* __restrict__ chol_ws,   // [450, S] (cached L + inv_d for 5 segs)
-    float* __restrict__ scratch,   // [48, S]  (yaw joint wrenches on plates 1..8)
+    float* __restrict__ chol_ws,   // [90*H_SEGS, S] (cached L + inv_d for H_SEGS segs)
+    float* __restrict__ scratch,   // [6*(H_PLATES-2), S]  (yaw joint wrenches on interior plates)
     int force_rebuild,
     int save_cache,
-    uint32_t seg_mode[5],
+    uint32_t seg_mode[H_SEGS],
     bool& env_failed,
     float h,
     int ground_contact,
@@ -219,10 +276,13 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
     const float sv_db = fmaxf(LP(PO_DYN + 6), 0.0f);
     const float env_clutch_drag = fmaxf(LP(PO_DYN + 7), 0.0f);
 
+    const bool use_pt = (!FLAT_GROUND) && (LP(PO_USE_PT) > 0.5f);
+    bool has_obs = false;
     float gg[5];
     if (!FLAT_GROUND) {
         #pragma unroll
         for (int i = 0; i < 5; ++i) gg[i] = LP(PO_GGEOM + i);
+        has_obs = (LP(PO_OBS + 0) != 0.0f) || (LP(PO_OBS + 4) != 0.0f) || (LP(PO_OBS + 8) != 0.0f) || (LP(PO_OBS + 12) != 0.0f);
     }
     float pcfg[12];
     float wcfg[5];
@@ -236,10 +296,10 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
     }
 
     // -----------------------------------------------------------------------
-    // 1. Inter-segment 4 yaw joints (reads pre-step poses/vels on plates 1..8)
-    //    Stores wrenches on plates 1..8 into L1-resident scratch[0..47, b].
+    // 1. Inter-segment H_YAW yaw joints (reads pre-step poses/vels on interior plates)
+    //    Stores wrenches on plates 1..(H_PLATES-2) into L1-resident scratch.
     // -----------------------------------------------------------------------
-    for (int j = 0; j < 4; ++j) {
+    for (int j = 0; j < H_YAW; ++j) {
         const int pa = 2 * j + 1;
         const int pb = 2 * j + 2;
         float xa[7], xbp[7], va[6], vbp[6], Rpa[9], Rpb[9];
@@ -311,11 +371,11 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
     const float inv_h = 1.0f / h;
 
     // -----------------------------------------------------------------------
-    // 2. Per-Segment Fused Loop (s = 0..4):
+    // 2. Per-Segment Fused Loop (s = 0..H_SEGS-1):
     //    Servos + Tendons + Stop-Gap + 4 ARPC Wheels + Pipe Wall + 8 Strips +
     //    12x12 Cholesky + SE(3) Integration — strictly disjoint plate pairs!
     // -----------------------------------------------------------------------
-    for (int s = 0; s < 5; ++s) {
+    for (int s = 0; s < H_SEGS; ++s) {
         const int p0 = 2 * s;
         const int p1 = 2 * s + 1;
 
@@ -333,14 +393,14 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
         qmatf(x0 + 3, R0);
         qmatf(x1 + 3, R1);
 
-        // Initialize external plate wrenches with yaw-joint contributions (plates 0 & 9 have none)
+        // Initialize external plate wrenches with yaw-joint contributions (end plates 0 & H_PLATES-1 have none)
         float ext0[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         float ext1[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        if (p0 >= 1 && p0 <= 8) {
+        if (p0 >= 1 && p0 <= H_PLATES - 2) {
             #pragma unroll
             for (int c = 0; c < 6; ++c) ext0[c] = scratch[(int64_t)((p0 - 1) * 6 + c) * S + b];
         }
-        if (p1 >= 1 && p1 <= 8) {
+        if (p1 >= 1 && p1 <= H_PLATES - 2) {
             #pragma unroll
             for (int c = 0; c < 6; ++c) ext1[c] = scratch[(int64_t)((p1 - 1) * 6 + c) * S + b];
         }
@@ -444,10 +504,19 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
         #pragma unroll
         for (int wl = 0; wl < 4; ++wl) {
             const int side = wl >> 1;  // 0 -> p0, 1 -> p1
+            const int plate_idx = (side == 0) ? p0 : p1;
             const int wid = p0 * 2 + wl;
             const float* xp = (side == 0) ? x0 : x1;
             const float* vp = (side == 0) ? v0 : v1;
             const float* Rpp = (side == 0) ? R0 : R1;
+
+            const int pt_base = PO_PTERR + plate_idx * 9;
+            const float w_roll   = use_pt ? LP(pt_base + 0) : env_roll;
+            const float w_hck    = use_pt ? LP(pt_base + 1) : env_hc_k;
+            const float w_unload = use_pt ? LP(pt_base + 2) : env_unload_r;
+            const float w_rutk   = use_pt ? LP(pt_base + 3) : env_rut_lat_k;
+            const float w_mulat  = use_pt ? LP(pt_base + 4) : env_mu_lat_r;
+            const float w_mu     = use_pt ? LP(pt_base + 5) : wheel_mu;
 
             float axle[3] = {Rpp[1], Rpp[4], Rpp[7]};
             float rim_raw[3] = {-axle[0] * axle[2], -axle[1] * axle[2], 1.0f - axle[2] * axle[2]};
@@ -467,15 +536,21 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
                 lat[0] = -fwd[1]; lat[1] = fwd[0]; lat[2] = 0.0f;
                 pen = -(xp[2] + arm[2]);
             } else {
+                const float g_amp = use_pt ? LP(pt_base + 6) : gg[2];
+                const float g_kx  = use_pt ? LP(pt_base + 7) : gg[3];
+                const float g_ky  = use_pt ? LP(pt_base + 8) : gg[4];
                 float wx = xp[0] + arm[0], wy = xp[1] + arm[1], wz = xp[2] + arm[2];
                 float z_g = gg[0] * wx + gg[1] * wy;
                 float dz_dx = gg[0], dz_dy = gg[1];
-                if (gg[2] != 0.0f) {
-                    float sx = sinf(gg[3] * wx), cx = cosf(gg[3] * wx);
-                    float sy = sinf(gg[4] * wy), cy = cosf(gg[4] * wy);
-                    z_g += gg[2] * sx * cy;
-                    dz_dx += gg[2] * gg[3] * cx * cy;
-                    dz_dy -= gg[2] * gg[4] * sx * sy;
+                if (g_amp != 0.0f) {
+                    float sx = sinf(g_kx * wx), cx = cosf(g_kx * wx);
+                    float sy = sinf(g_ky * wy), cy = cosf(g_ky * wy);
+                    z_g += g_amp * sx * cy;
+                    dz_dx += g_amp * g_kx * cx * cy;
+                    dz_dy -= g_amp * g_ky * sx * sy;
+                }
+                if (has_obs) {
+                    eval_obs_field_soa_f(wx, wy, pr, b, S, z_g, dz_dx, dz_dy);
                 }
                 float up_raw[3] = {-dz_dx, -dz_dy, 1.0f};
                 unit3f(up_raw, up_g);
@@ -498,27 +573,27 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
                 float v_horiz = hypotf(tv0, tv1);
                 float pen_pos = fmaxf(pen, 0.0f);
                 float rut_rel = 0.0f;
-                if (env_unload_r > 1.0f) {
+                if (w_unload > 1.0f) {
                     rut_rel = LD(SO_SINK + wid) * expf(-v_horiz * h / fmaxf(ground_rut_relax_m, 1e-6f));
-                    new_rut = fmaxf(rut_rel, (1.0f - 1.0f / env_unload_r) * pen_pos);
+                    new_rut = fmaxf(rut_rel, (1.0f - 1.0f / w_unload) * pen_pos);
                 }
                 bool in_c = (pen > rut_rel) && (pen > 0.0f);
                 float f_el = 0.0f, df_el = 0.0f;
                 if (in_c) {
                     float pen_pm1 = (ground_soil_exp == 1.5f) ? sqrtf(pen) : powf(pen, ground_soil_exp - 1.0f);
                     float pen_pm2 = pen_pm1 / pen;
-                    float virgin_el = env_hc_k * pen * pen_pm1;
-                    if (env_unload_r > 1.0f) {
+                    float virgin_el = w_hck * pen * pen_pm1;
+                    if (w_unload > 1.0f) {
                         float dpen = fmaxf(pen - rut_rel, 0.0f);
-                        float unload_el = env_unload_r * env_hc_k * dpen * pen_pm1;
+                        float unload_el = w_unload * w_hck * dpen * pen_pm1;
                         bool is_u = unload_el < virgin_el;
                         f_el = is_u ? unload_el : virgin_el;
                         df_el = is_u
-                            ? (env_unload_r * env_hc_k * (pen_pm1 + (ground_soil_exp - 1.0f) * dpen * pen_pm2))
-                            : (ground_soil_exp * env_hc_k * pen_pm1);
+                            ? (w_unload * w_hck * (pen_pm1 + (ground_soil_exp - 1.0f) * dpen * pen_pm2))
+                            : (ground_soil_exp * w_hck * pen_pm1);
                     } else {
                         f_el = virgin_el;
-                        df_el = ground_soil_exp * env_hc_k * pen_pm1;
+                        df_el = ground_soil_exp * w_hck * pen_pm1;
                     }
                 }
                 float damp_raw = 1.0f - ground_hc_alpha * vn;
@@ -541,7 +616,7 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
 
             float b0 = -wstiff * m0 - wgain * tv0;
             float b1 = -wstiff * m1 - wgain * tv1;
-            float limit = env_roll * normal * wrad + env_clutch_drag;
+            float limit = w_roll * normal * wrad + env_clutch_drag;
             float omega_min = (env_backlash > 0.0f) ? (-play * inv_h) : 0.0f;
 
             float n_drive = inv_dt_I * sp - wrad * b0;
@@ -555,8 +630,8 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
                 float vs = hypotf(tv0 - wrad * om, tv1) / 0.03f;
                 stribeck = 1.0f + (env_static_mu_r - 1.0f) * expf(-(vs * vs));
             }
-            float cap_fwd = wheel_mu * stribeck * normal;
-            float cap_lat = (wheel_mu * env_mu_lat_r) * stribeck * normal;
+            float cap_fwd = w_mu * stribeck * normal;
+            float cap_lat = (w_mu * w_mulat) * stribeck * normal;
             bool has_n = (cap_fwd > 1e-12f) && (cap_lat > 1e-12f);
             float ell = has_n ? hypotf(f0 / cap_fwd, f1 / cap_lat) : 0.0f;
             bool sliding = (!has_n) || (ell > 1.0f);
@@ -573,11 +648,11 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
             float new_play = (env_backlash > 0.0f) ? fminf(fmaxf(play + om * h, 0.0f), env_backlash) : 0.0f;
 
             float f_rut = 0.0f, c_rut = 0.0f;
-            if (env_rut_lat_k > 0.0f && new_rut > 0.0f) {
+            if (w_rutk > 0.0f && new_rut > 0.0f) {
                 float th_l = tanhf(tv1 / 0.02f);
                 float ra = has_n ? new_rut : 0.0f;
-                f_rut = -(env_rut_lat_k * ra) * th_l;
-                c_rut = (env_rut_lat_k * ra / 0.02f) * fmaxf(1.0f - th_l * th_l, 0.0f);
+                f_rut = -(w_rutk * ra) * th_l;
+                c_rut = (w_rutk * ra / 0.02f) * fmaxf(1.0f - th_l * th_l, 0.0f);
             }
             float f1_tot = f1 + f_rut;
 
@@ -943,6 +1018,9 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
                             dzx += gg[2] * gg[3] * c_x * c_y;
                             dzy -= gg[2] * gg[4] * s_x * s_y;
                         }
+                        if (has_obs) {
+                            eval_obs_field_soa_f(pb_pt[0], pb_pt[1], pr, b, S, z_gb, dzx, dzy);
+                        }
                         float ur[3] = {-dzx, -dzy, 1.0f};
                         unit3f(ur, up_gb);
                     }
@@ -1243,42 +1321,49 @@ extern "C" __global__ void rom_hyper_pack_aos_to_soa(
     const float* __restrict__ env_terrain, const float* __restrict__ env_dynamics,
     const float* __restrict__ ground_geom, const float* __restrict__ pipe_cfg,
     const float* __restrict__ wall_cfg, const float* __restrict__ plate_masses,
-    const float* __restrict__ rayleigh_beta
+    const float* __restrict__ rayleigh_beta,
+    const float* __restrict__ plate_terrain,
+    const bool* __restrict__ use_plate_terrain,
+    const float* __restrict__ obs_field
 ) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
     auto ST = [&](int off, float val) { st[(int64_t)off * S + b] = val; };
     auto SP = [&](int off, float val) { pr[(int64_t)off * S + b] = val; };
 
-    for (int i = 0; i < 70; ++i) ST(SO_X + i, x[(int64_t)b * 70 + i]);
-    for (int i = 0; i < 60; ++i) ST(SO_V + i, v[(int64_t)b * 60 + i]);
-    for (int i = 0; i < 10; ++i) {
-        ST(SO_SV + i, servo[(int64_t)b * 10 + i]);
-        ST(SO_TGT + i, target[(int64_t)b * 10 + i]);
+    for (int i = 0; i < 7 * H_PLATES; ++i) ST(SO_X + i, x[(int64_t)b * (7 * H_PLATES) + i]);
+    for (int i = 0; i < 6 * H_PLATES; ++i) ST(SO_V + i, v[(int64_t)b * (6 * H_PLATES) + i]);
+    for (int i = 0; i < H_PLATES; ++i) {
+        ST(SO_SV + i, servo[(int64_t)b * H_PLATES + i]);
+        ST(SO_TGT + i, target[(int64_t)b * H_PLATES + i]);
         ST(SO_LWALL + i, 0.0f);
         ST(SO_LLAT + i, 0.0f);
-        SP(PO_PMASS + i, plate_masses[(int64_t)b * 10 + i]);
+        SP(PO_PMASS + i, plate_masses[(int64_t)b * H_PLATES + i]);
     }
-    for (int i = 0; i < 4; ++i) {
-        ST(SO_YAW + i, yaw_tgt[(int64_t)b * 4 + i]);
+    for (int i = 0; i < H_YAW; ++i) {
+        ST(SO_YAW + i, yaw_tgt[(int64_t)b * H_YAW + i]);
         ST(SO_LYAW + i, 0.0f);
     }
-    for (int i = 0; i < 20; ++i) {
-        ST(SO_SPIN + i, spin[(int64_t)b * 20 + i]);
-        ST(SO_ANG + i, angle[(int64_t)b * 20 + i]);
-        ST(SO_RPLAY + i, ratchet_play[(int64_t)b * 20 + i]);
-        ST(SO_SINK + i, soil_sinkage[(int64_t)b * 20 + i]);
-        ST(SO_SUP + i, support[(int64_t)b * 20 + i]);
-        ST(SO_TEN + i, tension[(int64_t)b * 20 + i]);
-        ST(SO_MEM + i * 3 + 0, memory[(int64_t)b * 60 + i * 3 + 0]);
-        ST(SO_MEM + i * 3 + 1, memory[(int64_t)b * 60 + i * 3 + 1]);
-        ST(SO_MEM + i * 3 + 2, memory[(int64_t)b * 60 + i * 3 + 2]);
+    for (int i = 0; i < H_WHEELS; ++i) {
+        ST(SO_SPIN + i, spin[(int64_t)b * H_WHEELS + i]);
+        ST(SO_ANG + i, angle[(int64_t)b * H_WHEELS + i]);
+        ST(SO_RPLAY + i, ratchet_play[(int64_t)b * H_WHEELS + i]);
+        ST(SO_SINK + i, soil_sinkage[(int64_t)b * H_WHEELS + i]);
+        ST(SO_SUP + i, support[(int64_t)b * H_WHEELS + i]);
+        ST(SO_MEM + i * 3 + 0, memory[(int64_t)b * (3 * H_WHEELS) + i * 3 + 0]);
+        ST(SO_MEM + i * 3 + 1, memory[(int64_t)b * (3 * H_WHEELS) + i * 3 + 1]);
+        ST(SO_MEM + i * 3 + 2, memory[(int64_t)b * (3 * H_WHEELS) + i * 3 + 2]);
         ST(SO_SLIP + i * 2 + 0, 0.0f);
         ST(SO_SLIP + i * 2 + 1, 0.0f);
     }
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < H_TEN; ++i) {
+        ST(SO_TEN + i, tension[(int64_t)b * H_TEN + i]);
+    }
+    for (int i = 0; i < H_SEGS; ++i) {
         ST(SO_SWALL + i, 0.0f);
         ST(SO_SMINZ + i, 1.0f);
+    }
+    for (int i = 0; i < 5; ++i) {
         SP(PO_TERR + i, env_terrain[(int64_t)b * 5 + i]);
         SP(PO_GGEOM + i, ground_geom[(int64_t)b * 5 + i]);
         SP(PO_WALL + i, wall_cfg[(int64_t)b * 5 + i]);
@@ -1294,6 +1379,9 @@ extern "C" __global__ void rom_hyper_pack_aos_to_soa(
     SP(PO_SVTLIM, sv_tlim[b]);
     SP(PO_SVSLIM, sv_slim[b]);
     SP(PO_BETA, rayleigh_beta[b]);
+    SP(PO_USE_PT, use_plate_terrain[b] ? 1.0f : 0.0f);
+    for (int i = 0; i < 9 * H_PLATES; ++i) SP(PO_PTERR + i, plate_terrain[(int64_t)b * (9 * H_PLATES) + i]);
+    for (int i = 0; i < 16; ++i) SP(PO_OBS + i, obs_field[(int64_t)b * 16 + i]);
 }
 
 extern "C" __global__ void rom_hyper_unpack_soa_to_aos(
@@ -1312,33 +1400,35 @@ extern "C" __global__ void rom_hyper_unpack_soa_to_aos(
     if (b >= B) return;
     auto LD = [&](int off) -> float { return st[(int64_t)off * S + b]; };
 
-    for (int i = 0; i < 70; ++i) x[(int64_t)b * 70 + i] = LD(SO_X + i);
-    for (int i = 0; i < 60; ++i) v[(int64_t)b * 60 + i] = LD(SO_V + i);
-    for (int i = 0; i < 10; ++i) {
-        servo[(int64_t)b * 10 + i] = LD(SO_SV + i);
-        target[(int64_t)b * 10 + i] = LD(SO_TGT + i);
-        last_wall[(int64_t)b * 10 + i] = LD(SO_LWALL + i);
+    for (int i = 0; i < 7 * H_PLATES; ++i) x[(int64_t)b * (7 * H_PLATES) + i] = LD(SO_X + i);
+    for (int i = 0; i < 6 * H_PLATES; ++i) v[(int64_t)b * (6 * H_PLATES) + i] = LD(SO_V + i);
+    for (int i = 0; i < H_PLATES; ++i) {
+        servo[(int64_t)b * H_PLATES + i] = LD(SO_SV + i);
+        target[(int64_t)b * H_PLATES + i] = LD(SO_TGT + i);
+        last_wall[(int64_t)b * H_PLATES + i] = LD(SO_LWALL + i);
     }
-    for (int i = 0; i < 4; ++i) {
-        yaw_tgt[(int64_t)b * 4 + i] = LD(SO_YAW + i);
-        last_yaw_t[(int64_t)b * 4 + i] = LD(SO_LYAW + i);
+    for (int i = 0; i < H_YAW; ++i) {
+        yaw_tgt[(int64_t)b * H_YAW + i] = LD(SO_YAW + i);
+        last_yaw_t[(int64_t)b * H_YAW + i] = LD(SO_LYAW + i);
     }
-    for (int i = 0; i < 20; ++i) {
-        spin[(int64_t)b * 20 + i] = LD(SO_SPIN + i);
-        angle[(int64_t)b * 20 + i] = LD(SO_ANG + i);
-        ratchet_play[(int64_t)b * 20 + i] = LD(SO_RPLAY + i);
-        soil_sinkage[(int64_t)b * 20 + i] = LD(SO_SINK + i);
-        support[(int64_t)b * 20 + i] = LD(SO_SUP + i);
-        tension[(int64_t)b * 20 + i] = LD(SO_TEN + i);
-        memory[(int64_t)b * 60 + i * 3 + 0] = LD(SO_MEM + i * 3 + 0);
-        memory[(int64_t)b * 60 + i * 3 + 1] = LD(SO_MEM + i * 3 + 1);
-        memory[(int64_t)b * 60 + i * 3 + 2] = LD(SO_MEM + i * 3 + 2);
-        last_slip[(int64_t)b * 40 + i * 2 + 0] = LD(SO_SLIP + i * 2 + 0);
-        last_slip[(int64_t)b * 40 + i * 2 + 1] = LD(SO_SLIP + i * 2 + 1);
+    for (int i = 0; i < H_WHEELS; ++i) {
+        spin[(int64_t)b * H_WHEELS + i] = LD(SO_SPIN + i);
+        angle[(int64_t)b * H_WHEELS + i] = LD(SO_ANG + i);
+        ratchet_play[(int64_t)b * H_WHEELS + i] = LD(SO_RPLAY + i);
+        soil_sinkage[(int64_t)b * H_WHEELS + i] = LD(SO_SINK + i);
+        support[(int64_t)b * H_WHEELS + i] = LD(SO_SUP + i);
+        memory[(int64_t)b * (3 * H_WHEELS) + i * 3 + 0] = LD(SO_MEM + i * 3 + 0);
+        memory[(int64_t)b * (3 * H_WHEELS) + i * 3 + 1] = LD(SO_MEM + i * 3 + 1);
+        memory[(int64_t)b * (3 * H_WHEELS) + i * 3 + 2] = LD(SO_MEM + i * 3 + 2);
+        last_slip[(int64_t)b * (2 * H_WHEELS) + i * 2 + 0] = LD(SO_SLIP + i * 2 + 0);
+        last_slip[(int64_t)b * (2 * H_WHEELS) + i * 2 + 1] = LD(SO_SLIP + i * 2 + 1);
     }
-    for (int i = 0; i < 5; ++i) {
-        last_strip_wall[(int64_t)b * 5 + i] = LD(SO_SWALL + i);
-        last_strip_minz[(int64_t)b * 5 + i] = LD(SO_SMINZ + i);
+    for (int i = 0; i < H_TEN; ++i) {
+        tension[(int64_t)b * H_TEN + i] = LD(SO_TEN + i);
+    }
+    for (int i = 0; i < H_SEGS; ++i) {
+        last_strip_wall[(int64_t)b * H_SEGS + i] = LD(SO_SWALL + i);
+        last_strip_minz[(int64_t)b * H_SEGS + i] = LD(SO_SMINZ + i);
     }
 }
 
@@ -1352,7 +1442,10 @@ extern "C" __global__ void rom_hyper_unpack_params_soa_to_aos(
     float* __restrict__ env_terrain, float* __restrict__ env_dynamics,
     float* __restrict__ ground_geom, float* __restrict__ pipe_cfg,
     float* __restrict__ wall_cfg, float* __restrict__ plate_masses,
-    float* __restrict__ rayleigh_beta
+    float* __restrict__ rayleigh_beta,
+    float* __restrict__ plate_terrain,
+    bool* __restrict__ use_plate_terrain,
+    float* __restrict__ obs_field
 ) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
@@ -1367,7 +1460,7 @@ extern "C" __global__ void rom_hyper_unpack_params_soa_to_aos(
     sv_tlim[b] = LP(PO_SVTLIM);
     sv_slim[b] = LP(PO_SVSLIM);
     rayleigh_beta[b] = LP(PO_BETA);
-    for (int i = 0; i < 10; ++i) plate_masses[(int64_t)b * 10 + i] = LP(PO_PMASS + i);
+    for (int i = 0; i < H_PLATES; ++i) plate_masses[(int64_t)b * H_PLATES + i] = LP(PO_PMASS + i);
     for (int i = 0; i < 5; ++i) {
         env_terrain[(int64_t)b * 5 + i] = LP(PO_TERR + i);
         ground_geom[(int64_t)b * 5 + i] = LP(PO_GGEOM + i);
@@ -1375,6 +1468,9 @@ extern "C" __global__ void rom_hyper_unpack_params_soa_to_aos(
     }
     for (int i = 0; i < 8; ++i) env_dynamics[(int64_t)b * 8 + i] = LP(PO_DYN + i);
     for (int i = 0; i < 12; ++i) pipe_cfg[(int64_t)b * 12 + i] = LP(PO_PIPE + i);
+    use_plate_terrain[b] = (LP(PO_USE_PT) > 0.5f);
+    for (int i = 0; i < 9 * H_PLATES; ++i) plate_terrain[(int64_t)b * (9 * H_PLATES) + i] = LP(PO_PTERR + i);
+    for (int i = 0; i < 16; ++i) obs_field[(int64_t)b * 16 + i] = LP(PO_OBS + i);
 }
 
 extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 8) rom_hyper_advance_flat_kernel(
@@ -1398,7 +1494,9 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 8) rom_hyper_advance
 
     const int k_tan = (tangent_interval > 1) ? tangent_interval : 1;
     const int save_cache = (k_tan > 1) ? 1 : 0;
-    uint32_t seg_mode[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t seg_mode[H_SEGS];
+    #pragma unroll
+    for (int s = 0; s < H_SEGS; ++s) seg_mode[s] = 0xFFFFFFFFu;
     bool env_failed = false;
 
     for (int step_i = 0; step_i < steps; ++step_i) {
@@ -1436,7 +1534,9 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 6) rom_hyper_advance
 
     const int k_tan = (tangent_interval > 1) ? tangent_interval : 1;
     const int save_cache = (k_tan > 1) ? 1 : 0;
-    uint32_t seg_mode[5] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint32_t seg_mode[H_SEGS];
+    #pragma unroll
+    for (int s = 0; s < H_SEGS; ++s) seg_mode[s] = 0xFFFFFFFFu;
     bool env_failed = false;
 
     for (int step_i = 0; step_i < steps; ++step_i) {
@@ -1452,6 +1552,8 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 6) rom_hyper_advance
     }
     if (env_failed) *failed = true;
 }
+
+#if HYPER_COUNT == 5
 
 // ---------------------------------------------------------------------------
 // Kernel 3: Fused 50 Hz Policy-Step Hyper V2 Mega-Kernel (1 Thread = 1 Env!)
@@ -3140,3 +3242,4 @@ extern "C" __global__ void __launch_bounds__(256, 4) rom_hyper_selective_reset_v
         pr_o[108] = dyn_v[7] / 0.004f;
     }
 }
+#endif  // HYPER_COUNT == 5

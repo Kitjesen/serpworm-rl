@@ -438,9 +438,13 @@ extern "C" __global__ void dem_forces_kernel(
     real_t E_star, real_t G_star, real_t beta_e,
     real_t mu_pp, real_t mu_roll,
     real_t E_star_wall, real_t mu_wall,
+    int enable_sleep, real_t wake_v,
+    const unsigned char* __restrict__ awake,
+    unsigned char* __restrict__ wake_next,
     const real_t* __restrict__ radii,     // [N]
     const real_t* __restrict__ mass,      // [N]
     const real_t* __restrict__ x,         // [B, N, 3]
+    const real_t* __restrict__ sleep_ref_x, // [B, N, 3]
     const real_t* __restrict__ v,         // [B, N, 3]
     const real_t* __restrict__ omega,     // [B, N, 3]
     const int* __restrict__ cell_head,    // [B, M_buckets]
@@ -469,6 +473,67 @@ extern "C" __global__ void dem_forces_kernel(
     int iy = cell_coord[off + 1];
     int iz = cell_coord[off + 2];
     uint32_t mask = (uint32_t)(M_buckets - 1);
+
+    // Contact-wake sleeping check: remain strictly frozen until hit by a moving grain or a local neighbor wakes and removes support
+    if (enable_sleep && awake != nullptr && awake[idx] == 0) {
+        real_t fn_z_up = R(0.0);
+        bool wake_hit = false;
+        bool nbr_support_moved = false;
+        for (int dx = -1; dx <= 1; ++dx) {
+            int cx = ix + dx;
+            for (int dy = -1; dy <= 1; ++dy) {
+                int cy = iy + dy;
+                for (int dz = -1; dz <= 1; ++dz) {
+                    int cz = iz + dz;
+                    uint32_t b = dem_hash(cx, cy, cz, mask);
+                    for (int j = cell_head[hbase + (int)b]; j != -1; j = cell_next[pbase + j]) {
+                        if (j == i) continue;
+                        int j_idx = pbase + j;
+                        int joff = j_idx * 3;
+                        if (cell_coord[joff + 0] != cx || cell_coord[joff + 1] != cy || cell_coord[joff + 2] != cz) {
+                            continue;
+                        }
+                        if (awake[j_idx] != 0 && x[joff + 2] < xi[2]) {
+                            real_t dm0 = x[joff + 0] - sleep_ref_x[joff + 0];
+                            real_t dm1 = x[joff + 1] - sleep_ref_x[joff + 1];
+                            real_t dm2 = x[joff + 2] - sleep_ref_x[joff + 2];
+                            if (dm0 * dm0 + dm1 * dm1 + dm2 * dm2 > R(4e-6)) {
+                                nbr_support_moved = true;
+                            }
+                        }
+                        real_t d[3] = {xi[0] - x[joff + 0], xi[1] - x[joff + 1], xi[2] - x[joff + 2]};
+                        real_t rj = radii[j];
+                        real_t r_sum = ri + rj;
+                        real_t d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        if (d2 >= r_sum * r_sum || d2 <= EPS_PIVOT) continue;
+                        real_t dist = r_sqrt(d2);
+                        real_t pen = r_sum - dist;
+                        real_t inv_d = R(1.0) / dist;
+                        real_t nx = d[0] * inv_d, ny = d[1] * inv_d, nz = d[2] * inv_d;
+                        if (nz > R(0.0)) {
+                            real_t R_eff = (ri * rj) / r_sum;
+                            fn_z_up += (R(4.0) / R(3.0)) * E_star * r_sqrt(R_eff * pen) * pen * nz;
+                        }
+                        if (awake[j_idx] != 0) {
+                            real_t v_toward = v[joff + 0] * nx + v[joff + 1] * ny + v[joff + 2] * nz;
+                            if (v_toward > wake_v) wake_hit = true;
+                        }
+                    }
+                }
+            }
+        }
+        SdfHit hit = sdf_world_query(xi[0], xi[1], xi[2], sdf_buf);
+        real_t pen_w = ri - hit.phi;
+        if (pen_w > R(0.0) && hit.normal[2] > R(0.0)) {
+            fn_z_up += (R(4.0) / R(3.0)) * E_star_wall * r_sqrt(ri * pen_w) * pen_w * hit.normal[2];
+        }
+        if (wake_next != nullptr && (wake_hit || (nbr_support_moved && fn_z_up < R(0.25) * mi * r_abs(gz)))) {
+            wake_next[idx] = 1;
+        }
+        f_out[off + 0] = R(0.0); f_out[off + 1] = R(0.0); f_out[off + 2] = R(0.0);
+        tau_out[off + 0] = R(0.0); tau_out[off + 1] = R(0.0); tau_out[off + 2] = R(0.0);
+        return;
+    }
 
     real_t fi[3] = {mi * gx, mi * gy, mi * gz};
     real_t ti[3] = {R(0.0), R(0.0), R(0.0)};
@@ -543,7 +608,7 @@ extern "C" __global__ void dem_forces_kernel(
                     if (mu_pp > R(0.0) && vt_mag > EPS_SAFE) {
                         real_t St = R(8.0) * G_star * sqrt_R_pen;
                         real_t ct = k_damp_fac * r_sqrt(St * m_eff);
-                        real_t gt = r_min(R(0.42) * m_eff * inv_dt, r_max(ct + St * dt_sub, R(0.38) * m_eff * inv_dt));
+                        real_t gt = r_min(R(0.20) * m_eff * inv_dt, r_max(ct + St * dt_sub, R(0.16) * m_eff * inv_dt));
                         real_t ft_mag = r_min(mu_pp * fn, gt * vt_mag);
                         real_t sc = -ft_mag / vt_mag;
                         ft[0] = sc * vt[0]; ft[1] = sc * vt[1]; ft[2] = sc * vt[2];
@@ -558,7 +623,7 @@ extern "C" __global__ void dem_forces_kernel(
                         real_t w_rel[3] = {wi[0] - wj[0], wi[1] - wj[1], wi[2] - wj[2]};
                         real_t wr_mag = norm3(w_rel);
                         if (wr_mag > EPS_SAFE) {
-                            real_t gr = R(0.42) * I_eff * inv_dt;
+                            real_t gr = R(0.16) * I_eff * inv_dt;
                             real_t tr_mag = r_min(mu_roll * R_eff * fn, gr * wr_mag);
                             real_t sr = -tr_mag / wr_mag;
                             tau_r[0] = sr * w_rel[0];
@@ -603,7 +668,7 @@ extern "C" __global__ void dem_forces_kernel(
             real_t vt_mag = norm3(vt);
             real_t ft[3] = {R(0.0), R(0.0), R(0.0)};
             if (mu_wall > R(0.0) && vt_mag > EPS_SAFE) {
-                real_t gt = R(0.45) * mi * inv_dt;
+                real_t gt = R(0.20) * mi * inv_dt;
                 real_t ft_mag = r_min(mu_wall * fn, gt * vt_mag);
                 real_t sc = -ft_mag / vt_mag;
                 ft[0] = sc * vt[0]; ft[1] = sc * vt[1]; ft[2] = sc * vt[2];
@@ -638,6 +703,11 @@ extern "C" __global__ void dem_forces_kernel(
 extern "C" __global__ void dem_integrate_kernel(
     int B, int N,
     real_t dt_sub, real_t linear_damp, real_t angular_damp, real_t max_speed,
+    real_t sleep_v, real_t sleep_w, real_t sleep_a,
+    int enable_sleep, int sleep_calm_ticks,
+    unsigned char* __restrict__ awake,
+    const unsigned char* __restrict__ wake_next,
+    int* __restrict__ calm_steps,
     const real_t* __restrict__ radii,
     const real_t* __restrict__ mass,
     const real_t* __restrict__ f_in,
@@ -654,18 +724,46 @@ extern "C" __global__ void dem_integrate_kernel(
     int off = idx * 3;
     int off4 = idx * 4;
 
+    if (enable_sleep && awake != nullptr) {
+        if (wake_next != nullptr && wake_next[idx] != 0) {
+            awake[idx] = 1;
+            if (calm_steps != nullptr) calm_steps[idx] = 0;
+        }
+        if (awake[idx] == 0) {
+            v[off + 0] = R(0.0); v[off + 1] = R(0.0); v[off + 2] = R(0.0);
+            omega[off + 0] = R(0.0); omega[off + 1] = R(0.0); omega[off + 2] = R(0.0);
+            return;
+        }
+    }
+
     real_t mi = r_max(mass[i], EPS_SAFE);
     real_t ri = radii[i];
     real_t Ii = r_max(R(0.4) * mi * ri * ri, EPS_SAFE);
     real_t inv_m = R(1.0) / mi;
     real_t inv_I = R(1.0) / Ii;
 
+    real_t fx = f_in[off + 0], fy = f_in[off + 1], fz = f_in[off + 2];
+    if (!enable_sleep && sleep_v > R(0.0)) {
+        real_t vx0 = v[off + 0], vy0 = v[off + 1], vz0 = v[off + 2];
+        real_t wx0 = omega[off + 0], wy0 = omega[off + 1], wz0 = omega[off + 2];
+        real_t v0_sq = vx0 * vx0 + vy0 * vy0 + vz0 * vz0;
+        real_t w0_sq = wx0 * wx0 + wy0 * wy0 + wz0 * wz0;
+        real_t a_sq = (fx * fx + fy * fy + fz * fz) * inv_m * inv_m;
+        bool w_ok = (sleep_w <= R(0.0)) || (w0_sq < sleep_w * sleep_w);
+        bool a_ok = (sleep_a <= R(0.0)) || (a_sq < sleep_a * sleep_a);
+        if (v0_sq < sleep_v * sleep_v && w_ok && a_ok) {
+            v[off + 0] = R(0.0); v[off + 1] = R(0.0); v[off + 2] = R(0.0);
+            omega[off + 0] = R(0.0); omega[off + 1] = R(0.0); omega[off + 2] = R(0.0);
+            return;
+        }
+    }
+
     real_t ld = R(1.0) / (R(1.0) + linear_damp * dt_sub);
     real_t ad = R(1.0) / (R(1.0) + angular_damp * dt_sub);
 
-    real_t vx = (v[off + 0] + dt_sub * f_in[off + 0] * inv_m) * ld;
-    real_t vy = (v[off + 1] + dt_sub * f_in[off + 1] * inv_m) * ld;
-    real_t vz = (v[off + 2] + dt_sub * f_in[off + 2] * inv_m) * ld;
+    real_t vx = (v[off + 0] + dt_sub * fx * inv_m) * ld;
+    real_t vy = (v[off + 1] + dt_sub * fy * inv_m) * ld;
+    real_t vz = (v[off + 2] + dt_sub * fz * inv_m) * ld;
 
     if (max_speed > R(0.0)) {
         real_t sp2 = vx * vx + vy * vy + vz * vz;
@@ -698,6 +796,25 @@ extern "C" __global__ void dem_integrate_kernel(
         q[off4 + 2] = nqz * inv_qn;
         q[off4 + 3] = nqw * inv_qn;
     }
+
+    if (enable_sleep && awake != nullptr && sleep_v > R(0.0)) {
+        real_t v_sq = vx * vx + vy * vy + vz * vz;
+        real_t w_sq = wx * wx + wy * wy + wz * wz;
+        bool w_ok = (sleep_w <= R(0.0)) || (w_sq < sleep_w * sleep_w);
+        if (v_sq < sleep_v * sleep_v && w_ok) {
+            int cs_n = (calm_steps != nullptr) ? (calm_steps[idx] + 1) : sleep_calm_ticks;
+            if (cs_n >= sleep_calm_ticks) {
+                awake[idx] = 0;
+                if (calm_steps != nullptr) calm_steps[idx] = 0;
+                v[off + 0] = R(0.0); v[off + 1] = R(0.0); v[off + 2] = R(0.0);
+                omega[off + 0] = R(0.0); omega[off + 1] = R(0.0); omega[off + 2] = R(0.0);
+            } else if (calm_steps != nullptr) {
+                calm_steps[idx] = cs_n;
+            }
+        } else if (calm_steps != nullptr) {
+            calm_steps[idx] = 0;
+        }
+    }
 }
 
 extern "C" __global__ void dem_couple_bodies_kernel(
@@ -724,7 +841,8 @@ extern "C" __global__ void dem_couple_bodies_kernel(
     const real_t* __restrict__ x,
     real_t* __restrict__ v,
     real_t* __restrict__ omega,
-    real_t* __restrict__ body_wrench
+    real_t* __restrict__ body_wrench,
+    unsigned char* __restrict__ awake
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * N) return;
@@ -741,6 +859,7 @@ extern "C" __global__ void dem_couple_bodies_kernel(
     real_t pv[3] = {v[off + 0], v[off + 1], v[off + 2]};
     real_t pw[3] = {omega[off + 0], omega[off + 1], omega[off + 2]};
     real_t inv_dt_w = R(1.0) / r_max(dt_wrench, R(1e-12));
+    bool hit = false;
 
     for (int b = 0; b < N_b; ++b) {
         int b_idx = e * N_b + b;
@@ -754,6 +873,7 @@ extern "C" __global__ void dem_couple_bodies_kernel(
                 px, pv, mi, ri,
                 bx, bv, bv + 3, bx, rb, mb,
                 dt_imp, mu, restitution, k_user, c_user, J, r_lev)) {
+            hit = true;
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
             pv[2] += J[2] * inv_m;
@@ -803,6 +923,7 @@ extern "C" __global__ void dem_couple_bodies_kernel(
                 px, pv, mi, ri,
                 bx, bv, bv + 3, closest, rc, mb,
                 dt_imp, mu, restitution, k_user, c_user, J, r_lev)) {
+            hit = true;
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
             pv[2] += J[2] * inv_m;
@@ -845,6 +966,7 @@ extern "C" __global__ void dem_couple_bodies_kernel(
                 box_p + k_idx * 3, box_q + k_idx * 4, box_h + k * 3, mb,
                 dt_imp, mu, has_box_aniso, aniso_ptr,
                 restitution, k_user, c_user, J, r_lev, push)) {
+            hit = true;
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
             pv[2] += J[2] * inv_m;
@@ -870,8 +992,11 @@ extern "C" __global__ void dem_couple_bodies_kernel(
         }
     }
 
-    v[off + 0] = pv[0]; v[off + 1] = pv[1]; v[off + 2] = pv[2];
-    omega[off + 0] = pw[0]; omega[off + 1] = pw[1]; omega[off + 2] = pw[2];
+    if (hit) {
+        v[off + 0] = pv[0]; v[off + 1] = pv[1]; v[off + 2] = pv[2];
+        omega[off + 0] = pw[0]; omega[off + 1] = pw[1]; omega[off + 2] = pw[2];
+        if (awake != nullptr) awake[idx] = 1;
+    }
 }
 
 extern "C" __global__ void dem_strip_capsule_contact_kernel(
@@ -894,7 +1019,8 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
     const real_t* __restrict__ x,
     real_t* __restrict__ v,
     real_t* __restrict__ omega,
-    real_t* __restrict__ body_wrench
+    real_t* __restrict__ body_wrench,
+    unsigned char* __restrict__ awake
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * N) return;
@@ -972,8 +1098,9 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
         real_t ma = body_m[ba_idx];
         real_t mb = body_m[bb_idx];
 
-        real_t ra_c[3] = {closest[0] - bxa[0], closest[1] - bxa[1], closest[2] - bxa[2]};
-        real_t rb_c[3] = {closest[0] - bxb[0], closest[1] - bxb[1], closest[2] - bxb[2]};
+        real_t p_cp[3] = {px - ri * n[0], py - ri * n[1], pz - ri * n[2]};
+        real_t ra_c[3] = {p_cp[0] - bxa[0], p_cp[1] - bxa[1], p_cp[2] - bxa[2]};
+        real_t rb_c[3] = {p_cp[0] - bxb[0], p_cp[1] - bxb[1], p_cp[2] - bxb[2]};
         real_t wra[3], wrb[3];
         cross3(bva + 3, ra_c, wra);
         cross3(bvb + 3, rb_c, wrb);
@@ -1016,11 +1143,9 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
                 real_t F_neg[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
                 real_t Fa[3] = {wa * F_neg[0], wa * F_neg[1], wa * F_neg[2]};
                 real_t Fb[3] = {wb * F_neg[0], wb * F_neg[1], wb * F_neg[2]};
-                real_t r_pa[3] = {px - bxa[0], py - bxa[1], pz - bxa[2]};
-                real_t r_pb[3] = {px - bxb[0], py - bxb[1], pz - bxb[2]};
                 real_t ta[3], tb[3];
-                cross3(r_pa, Fa, ta);
-                cross3(r_pb, Fb, tb);
+                cross3(ra_c, Fa, ta);
+                cross3(rb_c, Fb, tb);
                 real_t* wda = body_wrench + ba_idx * 6;
                 real_t* wdb = body_wrench + bb_idx * 6;
                 atomic_add_real(wda + 0, Fa[0]); atomic_add_real(wda + 1, Fa[1]); atomic_add_real(wda + 2, Fa[2]);
@@ -1034,6 +1159,535 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
     if (touched) {
         v[off + 0] = pv[0]; v[off + 1] = pv[1]; v[off + 2] = pv[2];
         omega[off + 0] = pw[0]; omega[off + 1] = pw[1]; omega[off + 2] = pw[2];
+        if (awake != nullptr) awake[idx] = 1;
+    }
+}
+
+// Persistent single-block shared-memory DEM kernel (1 block = 1 env, up to 512 FP32 / 256 FP64 stones).
+// Keeps positions, velocities, angular velocities, radii, mass, and spatial hash fully inside SMEM
+// across n_sub_inner substeps, eliminating global memory round-trips and per-substep kernel launches.
+#if FG_USE_FP64
+#define DEM_SMEM_MAX_N 256
+#define DEM_SMEM_BUCKETS 512
+#else
+#define DEM_SMEM_MAX_N 512
+#define DEM_SMEM_BUCKETS 1024
+#endif
+
+extern "C" __global__ void dem_smem_fused_kernel(
+    int B, int N, int n_sub_inner,
+    real_t dt_sub, real_t dt_wrench,
+    real_t inv_cell_size,
+    real_t gx, real_t gy, real_t gz,
+    real_t E_star, real_t G_star, real_t beta_e,
+    real_t mu_pp, real_t mu_roll,
+    real_t E_star_wall, real_t mu_wall,
+    real_t linear_damp, real_t angular_damp, real_t max_speed,
+    real_t sleep_v, real_t sleep_w, real_t sleep_a,
+    int N_b, int N_c, int N_box, int has_box_aniso, int N_sc,
+    real_t body_mu, real_t body_rest, real_t body_k, real_t body_c, real_t strip_mu,
+    const real_t* __restrict__ radii,
+    const real_t* __restrict__ mass,
+    const real_t* __restrict__ sdf_buf,
+    const real_t* __restrict__ body_x,
+    const real_t* __restrict__ body_v,
+    const real_t* __restrict__ body_r,
+    const real_t* __restrict__ body_m,
+    const real_t* __restrict__ cap_a,
+    const real_t* __restrict__ cap_b,
+    const real_t* __restrict__ cap_r,
+    const int* __restrict__ cap_owner,
+    const real_t* __restrict__ box_p,
+    const real_t* __restrict__ box_q,
+    const real_t* __restrict__ box_h,
+    const int* __restrict__ box_owner,
+    const real_t* __restrict__ box_aniso_mu,
+    const real_t* __restrict__ sc_a,
+    const real_t* __restrict__ sc_b,
+    const real_t* __restrict__ sc_r,
+    const int* __restrict__ sc_oa,
+    const int* __restrict__ sc_ob,
+    const real_t* __restrict__ sc_u0,
+    const real_t* __restrict__ sc_u1,
+    const real_t* __restrict__ strip_aabb,
+    real_t* __restrict__ x,
+    real_t* __restrict__ v,
+    real_t* __restrict__ omega,
+    real_t* __restrict__ q,
+    real_t* __restrict__ body_wrench
+) {
+    int e = blockIdx.x;
+    if (e >= B || N <= 0 || N > DEM_SMEM_MAX_N) return;
+    int i = threadIdx.x;
+    int pbase = e * N;
+    int idx = pbase + i;
+    int off = idx * 3;
+    int off4 = idx * 4;
+    bool valid = (i < N);
+
+    __shared__ real_t s_x[DEM_SMEM_MAX_N * 3];
+    __shared__ real_t s_v[DEM_SMEM_MAX_N * 3];
+    __shared__ real_t s_w[DEM_SMEM_MAX_N * 3];
+    __shared__ real_t s_r[DEM_SMEM_MAX_N];
+    __shared__ real_t s_m[DEM_SMEM_MAX_N];
+    __shared__ int s_head[DEM_SMEM_BUCKETS];
+    __shared__ int s_next[DEM_SMEM_MAX_N];
+    __shared__ int s_coord[DEM_SMEM_MAX_N * 3];
+
+    real_t ri = R(0.0), mi = R(1.0), Ii = R(1.0), inv_m = R(0.0), inv_I = R(0.0);
+    real_t qx = R(0.0), qy = R(0.0), qz = R(0.0), qw = R(1.0);
+    real_t xi[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t vi[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t wi[3] = {R(0.0), R(0.0), R(0.0)};
+
+    if (valid) {
+        ri = radii[i];
+        mi = r_max(mass[i], EPS_SAFE);
+        Ii = r_max(R(0.4) * mi * ri * ri, EPS_SAFE);
+        inv_m = R(1.0) / mi;
+        inv_I = R(1.0) / Ii;
+        s_r[i] = ri;
+        s_m[i] = mass[i];
+        xi[0] = x[off + 0]; xi[1] = x[off + 1]; xi[2] = x[off + 2];
+        vi[0] = v[off + 0]; vi[1] = v[off + 1]; vi[2] = v[off + 2];
+        wi[0] = omega[off + 0]; wi[1] = omega[off + 1]; wi[2] = omega[off + 2];
+        s_x[i * 3 + 0] = xi[0]; s_x[i * 3 + 1] = xi[1]; s_x[i * 3 + 2] = xi[2];
+        s_v[i * 3 + 0] = vi[0]; s_v[i * 3 + 1] = vi[1]; s_v[i * 3 + 2] = vi[2];
+        s_w[i * 3 + 0] = wi[0]; s_w[i * 3 + 1] = wi[1]; s_w[i * 3 + 2] = wi[2];
+        if (q != nullptr) {
+            qx = q[off4 + 0]; qy = q[off4 + 1]; qz = q[off4 + 2]; qw = q[off4 + 3];
+        }
+    }
+    __syncthreads();
+
+    const uint32_t mask = (uint32_t)(DEM_SMEM_BUCKETS - 1);
+    const real_t k_damp_fac = R(-2.0) * r_sqrt(R(5.0) / R(6.0)) * beta_e;
+    const real_t inv_dt = R(1.0) / r_max(dt_sub, R(1e-9));
+    const real_t inv_dt_w = R(1.0) / r_max(dt_wrench, R(1e-12));
+    const real_t ld = R(1.0) / (R(1.0) + linear_damp * dt_sub);
+    const real_t ad = R(1.0) / (R(1.0) + angular_damp * dt_sub);
+    const bool has_couple = (body_wrench != nullptr) && (N_b > 0 || N_c > 0 || N_box > 0);
+    const bool has_strip = (body_wrench != nullptr) && (N_sc > 0 && sc_a != nullptr && sc_b != nullptr);
+
+    for (int sub = 0; sub < n_sub_inner; ++sub) {
+        // 1. Clear spatial hash heads in SMEM
+        for (int b = i; b < DEM_SMEM_BUCKETS; b += blockDim.x) {
+            s_head[b] = -1;
+        }
+        __syncthreads();
+
+        // 2. Insert particles into SMEM spatial hash
+        int ix = 0, iy = 0, iz = 0;
+        if (valid) {
+            ix = (int)r_floor(xi[0] * inv_cell_size);
+            iy = (int)r_floor(xi[1] * inv_cell_size);
+            iz = (int)r_floor(xi[2] * inv_cell_size);
+            s_coord[i * 3 + 0] = ix;
+            s_coord[i * 3 + 1] = iy;
+            s_coord[i * 3 + 2] = iz;
+            uint32_t b = dem_hash(ix, iy, iz, mask);
+            s_next[i] = atomicExch(s_head + (int)b, i);
+        }
+        __syncthreads();
+
+        // 3. Evaluate 27-cell Hertz-Mindlin + SDF wall forces from SMEM
+        real_t fi[3] = {R(0.0), R(0.0), R(0.0)};
+        real_t ti[3] = {R(0.0), R(0.0), R(0.0)};
+        if (valid) {
+            real_t m_raw = s_m[i];
+            fi[0] = m_raw * gx; fi[1] = m_raw * gy; fi[2] = m_raw * gz;
+
+            for (int dx = -1; dx <= 1; ++dx) {
+                int cx = ix + dx;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    int cy = iy + dy;
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        int cz = iz + dz;
+                        uint32_t b = dem_hash(cx, cy, cz, mask);
+                        for (int j = s_head[(int)b]; j != -1; j = s_next[j]) {
+                            if (j == i) continue;
+                            int joff = j * 3;
+                            if (s_coord[joff + 0] != cx || s_coord[joff + 1] != cy || s_coord[joff + 2] != cz) {
+                                continue;
+                            }
+                            real_t d[3] = {xi[0] - s_x[joff + 0], xi[1] - s_x[joff + 1], xi[2] - s_x[joff + 2]};
+                            real_t rj = s_r[j];
+                            real_t r_sum = ri + rj;
+                            real_t d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                            if (d2 >= r_sum * r_sum || d2 <= EPS_PIVOT) continue;
+
+                            real_t dist = r_sqrt(d2);
+                            real_t pen = r_sum - dist;
+                            real_t inv_d = R(1.0) / dist;
+                            real_t n[3] = {d[0] * inv_d, d[1] * inv_d, d[2] * inv_d};
+
+                            real_t mj = s_m[j];
+                            real_t Ij = R(0.4) * mj * rj * rj;
+                            real_t R_eff = (ri * rj) / r_sum;
+                            real_t m_eff = (m_raw * mj) / (m_raw + mj);
+                            real_t I_eff = (Ii * Ij) / (Ii + Ij);
+
+                            real_t ri_eff = r_max(ri - R(0.5) * pen, R(0.25) * ri);
+                            real_t rj_eff = r_max(rj - R(0.5) * pen, R(0.25) * rj);
+
+                            real_t arm_i[3] = {-ri_eff * n[0], -ri_eff * n[1], -ri_eff * n[2]};
+                            real_t arm_j[3] = { rj_eff * n[0],  rj_eff * n[1],  rj_eff * n[2]};
+                            real_t wxi[3], wxj[3];
+                            cross3(wi, arm_i, wxi);
+                            real_t wj[3] = {s_w[joff + 0], s_w[joff + 1], s_w[joff + 2]};
+                            cross3(wj, arm_j, wxj);
+
+                            real_t vrel[3] = {
+                                (vi[0] + wxi[0]) - (s_v[joff + 0] + wxj[0]),
+                                (vi[1] + wxi[1]) - (s_v[joff + 1] + wxj[1]),
+                                (vi[2] + wxi[2]) - (s_v[joff + 2] + wxj[2]),
+                            };
+                            real_t vn = dot3(vrel, n);
+
+                            real_t sqrt_R_pen = r_sqrt(R_eff * pen);
+                            real_t fn_el = (R(4.0) / R(3.0)) * E_star * sqrt_R_pen * pen;
+                            real_t Sn = R(2.0) * E_star * sqrt_R_pen;
+                            real_t cn = k_damp_fac * r_sqrt(Sn * m_eff);
+                            real_t fn = r_max(R(0.0), fn_el - cn * vn);
+                            real_t fn_cap = R(0.35) * m_eff * (pen * inv_dt * inv_dt + r_max(-vn, R(0.0)) * inv_dt);
+                            fn = r_min(fn, fn_cap);
+                            if (fn <= R(0.0)) continue;
+
+                            real_t vt[3] = {vrel[0] - vn * n[0], vrel[1] - vn * n[1], vrel[2] - vn * n[2]};
+                            real_t vt_mag = norm3(vt);
+                            real_t ft[3] = {R(0.0), R(0.0), R(0.0)};
+                            if (mu_pp > R(0.0) && vt_mag > EPS_SAFE) {
+                                real_t St = R(8.0) * G_star * sqrt_R_pen;
+                                real_t ct = k_damp_fac * r_sqrt(St * m_eff);
+                                real_t gt = r_min(R(0.20) * m_eff * inv_dt, r_max(ct + St * dt_sub, R(0.16) * m_eff * inv_dt));
+                                real_t ft_mag = r_min(mu_pp * fn, gt * vt_mag);
+                                real_t sc = -ft_mag / vt_mag;
+                                ft[0] = sc * vt[0]; ft[1] = sc * vt[1]; ft[2] = sc * vt[2];
+                            }
+
+                            real_t tau_t[3];
+                            cross3(arm_i, ft, tau_t);
+
+                            real_t tau_r[3] = {R(0.0), R(0.0), R(0.0)};
+                            if (mu_roll > R(0.0)) {
+                                real_t w_rel[3] = {wi[0] - wj[0], wi[1] - wj[1], wi[2] - wj[2]};
+                                real_t wr_mag = norm3(w_rel);
+                                if (wr_mag > EPS_SAFE) {
+                                    real_t gr = R(0.16) * I_eff * inv_dt;
+                                    real_t tr_mag = r_min(mu_roll * R_eff * fn, gr * wr_mag);
+                                    real_t sr = -tr_mag / wr_mag;
+                                    tau_r[0] = sr * w_rel[0];
+                                    tau_r[1] = sr * w_rel[1];
+                                    tau_r[2] = sr * w_rel[2];
+                                }
+                            }
+
+                            fi[0] += fn * n[0] + ft[0];
+                            fi[1] += fn * n[1] + ft[1];
+                            fi[2] += fn * n[2] + ft[2];
+                            ti[0] += tau_t[0] + tau_r[0];
+                            ti[1] += tau_t[1] + tau_r[1];
+                            ti[2] += tau_t[2] + tau_r[2];
+                        }
+                    }
+                }
+            }
+
+            SdfHit hit = sdf_world_query(xi[0], xi[1], xi[2], sdf_buf);
+            real_t pen_w = ri - hit.phi;
+            if (pen_w > R(0.0)) {
+                real_t n[3] = {hit.normal[0], hit.normal[1], hit.normal[2]};
+                real_t ri_eff = r_max(ri - R(0.5) * pen_w, R(0.25) * ri);
+                real_t arm_w[3] = {-ri_eff * n[0], -ri_eff * n[1], -ri_eff * n[2]};
+                real_t wxr[3];
+                cross3(wi, arm_w, wxr);
+                real_t vc[3] = {vi[0] + wxr[0], vi[1] + wxr[1], vi[2] + wxr[2]};
+                real_t vn = dot3(vc, n);
+
+                real_t sqrt_R_pen = r_sqrt(ri * pen_w);
+                real_t fn_el = (R(4.0) / R(3.0)) * E_star_wall * sqrt_R_pen * pen_w;
+                real_t Sn = R(2.0) * E_star_wall * sqrt_R_pen;
+                real_t cn = k_damp_fac * r_sqrt(Sn * m_raw);
+                real_t fn = r_max(R(0.0), fn_el - cn * vn);
+                real_t fn_cap = R(0.35) * m_raw * (pen_w * inv_dt * inv_dt + r_max(-vn, R(0.0)) * inv_dt);
+                fn = r_min(fn, fn_cap);
+
+                if (fn > R(0.0)) {
+                    real_t vt[3] = {vc[0] - vn * n[0], vc[1] - vn * n[1], vc[2] - vn * n[2]};
+                    real_t vt_mag = norm3(vt);
+                    real_t ft[3] = {R(0.0), R(0.0), R(0.0)};
+                    if (mu_wall > R(0.0) && vt_mag > EPS_SAFE) {
+                        real_t gt = R(0.20) * m_raw * inv_dt;
+                        real_t ft_mag = r_min(mu_wall * fn, gt * vt_mag);
+                        real_t sc = -ft_mag / vt_mag;
+                        ft[0] = sc * vt[0]; ft[1] = sc * vt[1]; ft[2] = sc * vt[2];
+                    }
+                    real_t tau_t[3];
+                    cross3(arm_w, ft, tau_t);
+
+                    real_t tau_r[3] = {R(0.0), R(0.0), R(0.0)};
+                    if (mu_roll > R(0.0)) {
+                        real_t w_mag = norm3(wi);
+                        if (w_mag > EPS_SAFE) {
+                            real_t gr = R(0.45) * Ii * inv_dt;
+                            real_t tr_mag = r_min(mu_roll * ri * fn, gr * w_mag);
+                            real_t sr = -tr_mag / w_mag;
+                            tau_r[0] = sr * wi[0]; tau_r[1] = sr * wi[1]; tau_r[2] = sr * wi[2];
+                        }
+                    }
+
+                    fi[0] += fn * n[0] + ft[0];
+                    fi[1] += fn * n[1] + ft[1];
+                    fi[2] += fn * n[2] + ft[2];
+                    ti[0] += tau_t[0] + tau_r[0];
+                    ti[1] += tau_t[1] + tau_r[1];
+                    ti[2] += tau_t[2] + tau_r[2];
+                }
+            }
+        }
+        // Critical: wait for all neighbor SMEM reads before any thread updates s_x/s_v/s_w
+        __syncthreads();
+
+        // 4. Integrate + optional two-way rigid-body & strip-capsule coupling
+        if (valid) {
+            bool frozen = false;
+            if (sleep_v > R(0.0)) {
+                real_t v0_sq = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                real_t w0_sq = wi[0] * wi[0] + wi[1] * wi[1] + wi[2] * wi[2];
+                real_t a_sq = (fi[0] * fi[0] + fi[1] * fi[1] + fi[2] * fi[2]) * inv_m * inv_m;
+                bool w_ok = (sleep_w <= R(0.0)) || (w0_sq < sleep_w * sleep_w);
+                bool a_ok = (sleep_a <= R(0.0)) || (a_sq < sleep_a * sleep_a);
+                if (v0_sq < sleep_v * sleep_v && w_ok && a_ok) {
+                    vi[0] = R(0.0); vi[1] = R(0.0); vi[2] = R(0.0);
+                    wi[0] = R(0.0); wi[1] = R(0.0); wi[2] = R(0.0);
+                    frozen = true;
+                }
+            }
+
+            if (!frozen) {
+                vi[0] = (vi[0] + dt_sub * fi[0] * inv_m) * ld;
+                vi[1] = (vi[1] + dt_sub * fi[1] * inv_m) * ld;
+                vi[2] = (vi[2] + dt_sub * fi[2] * inv_m) * ld;
+                if (max_speed > R(0.0)) {
+                    real_t sp2 = vi[0] * vi[0] + vi[1] * vi[1] + vi[2] * vi[2];
+                    if (sp2 > max_speed * max_speed) {
+                        real_t sc = max_speed / r_sqrt(sp2);
+                        vi[0] *= sc; vi[1] *= sc; vi[2] *= sc;
+                    }
+                }
+                wi[0] = (wi[0] + dt_sub * ti[0] * inv_I) * ad;
+                wi[1] = (wi[1] + dt_sub * ti[1] * inv_I) * ad;
+                wi[2] = (wi[2] + dt_sub * ti[2] * inv_I) * ad;
+                xi[0] += dt_sub * vi[0];
+                xi[1] += dt_sub * vi[1];
+                xi[2] += dt_sub * vi[2];
+
+                if (q != nullptr) {
+                    real_t hdt = R(0.5) * dt_sub;
+                    real_t nqx = qx + hdt * ( wi[0] * qw + wi[1] * qz - wi[2] * qy);
+                    real_t nqy = qy + hdt * (-wi[0] * qz + wi[1] * qw + wi[2] * qx);
+                    real_t nqz = qz + hdt * ( wi[0] * qy - wi[1] * qx + wi[2] * qw);
+                    real_t nqw = qw - hdt * ( wi[0] * qx + wi[1] * qy + wi[2] * qz);
+                    real_t inv_qn = R(1.0) / r_max(r_sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw), EPS_SAFE);
+                    qx = nqx * inv_qn; qy = nqy * inv_qn; qz = nqz * inv_qn; qw = nqw * inv_qn;
+                }
+            }
+
+            if (has_couple) {
+                for (int b = 0; b < N_b; ++b) {
+                    int b_idx = e * N_b + b;
+                    real_t rb = body_r[b_idx];
+                    if (rb <= R(0.0)) continue;
+                    const real_t* bx = body_x + b_idx * 3;
+                    const real_t* bv = body_v + b_idx * 6;
+                    real_t mb = body_m[b_idx];
+                    real_t J[3], r_lev[3];
+                    if (eval_rigid_contact_impulse(
+                            xi, vi, mi, ri, bx, bv, bv + 3, bx, rb, mb,
+                            dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev)) {
+                        vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
+                        real_t diff[3] = {xi[0] - bx[0], xi[1] - bx[1], xi[2] - bx[2]};
+                        real_t dn = norm3(diff);
+                        if (dn > EPS_SAFE) {
+                            real_t arm_g[3] = {-ri * diff[0] / dn, -ri * diff[1] / dn, -ri * diff[2] / dn};
+                            real_t dL[3]; cross3(arm_g, J, dL);
+                            wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
+                        }
+                        real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                        real_t tau[3]; cross3(r_lev, neg_F, tau);
+                        real_t* wdst = body_wrench + b_idx * 6;
+                        atomic_add_real(wdst + 0, neg_F[0]); atomic_add_real(wdst + 1, neg_F[1]); atomic_add_real(wdst + 2, neg_F[2]);
+                        atomic_add_real(wdst + 3, tau[0]); atomic_add_real(wdst + 4, tau[1]); atomic_add_real(wdst + 5, tau[2]);
+                    }
+                }
+                for (int c = 0; c < N_c; ++c) {
+                    int owner = cap_owner[c];
+                    if (owner < 0 || owner >= N_b) continue;
+                    real_t rc = cap_r[c];
+                    if (rc <= R(0.0)) continue;
+                    int c_idx = e * N_c + c;
+                    const real_t* ca = cap_a + c_idx * 3;
+                    const real_t* cb = cap_b + c_idx * 3;
+                    real_t ab[3] = {cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]};
+                    real_t ap[3] = {xi[0] - ca[0], xi[1] - ca[1], xi[2] - ca[2]};
+                    real_t ab2 = dot3(ab, ab);
+                    real_t u = (ab2 > EPS_SAFE) ? r_clamp(dot3(ap, ab) / ab2, R(0.0), R(1.0)) : R(0.0);
+                    real_t closest[3] = {ca[0] + u * ab[0], ca[1] + u * ab[1], ca[2] + u * ab[2]};
+                    int b_idx = e * N_b + owner;
+                    const real_t* bx = body_x + b_idx * 3;
+                    const real_t* bv = body_v + b_idx * 6;
+                    real_t mb = body_m[b_idx];
+                    real_t J[3], r_lev[3];
+                    if (eval_rigid_contact_impulse(
+                            xi, vi, mi, ri, bx, bv, bv + 3, closest, rc, mb,
+                            dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev)) {
+                        vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
+                        real_t diff_c[3] = {xi[0] - closest[0], xi[1] - closest[1], xi[2] - closest[2]};
+                        real_t dnc = norm3(diff_c);
+                        if (dnc > EPS_SAFE) {
+                            real_t arm_g[3] = {-ri * diff_c[0] / dnc, -ri * diff_c[1] / dnc, -ri * diff_c[2] / dnc};
+                            real_t dL[3]; cross3(arm_g, J, dL);
+                            wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
+                        }
+                        real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                        real_t tau[3]; cross3(r_lev, neg_F, tau);
+                        real_t* wdst = body_wrench + b_idx * 6;
+                        atomic_add_real(wdst + 0, neg_F[0]); atomic_add_real(wdst + 1, neg_F[1]); atomic_add_real(wdst + 2, neg_F[2]);
+                        atomic_add_real(wdst + 3, tau[0]); atomic_add_real(wdst + 4, tau[1]); atomic_add_real(wdst + 5, tau[2]);
+                    }
+                }
+                for (int k = 0; k < N_box; ++k) {
+                    int owner = box_owner[k];
+                    if (owner < 0 || owner >= N_b) continue;
+                    int k_idx = e * N_box + k;
+                    int b_idx = e * N_b + owner;
+                    const real_t* bx = body_x + b_idx * 3;
+                    const real_t* bv = body_v + b_idx * 6;
+                    real_t mb = body_m[b_idx];
+                    real_t J[3], r_lev[3], push[3];
+                    const real_t* aniso_ptr = has_box_aniso ? (box_aniso_mu + k_idx * 3) : nullptr;
+                    if (eval_rigid_obb_aniso_contact_impulse(
+                            xi, vi, mi, ri, bx, bv, bv + 3,
+                            box_p + k_idx * 3, box_q + k_idx * 4, box_h + k * 3, mb,
+                            dt_sub, body_mu, has_box_aniso, aniso_ptr,
+                            body_rest, body_k, body_c, J, r_lev, push)) {
+                        vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
+                        real_t pn = norm3(push);
+                        if (pn > EPS_SAFE) {
+                            real_t arm_g[3] = {-ri * push[0] / pn, -ri * push[1] / pn, -ri * push[2] / pn};
+                            real_t dL[3]; cross3(arm_g, J, dL);
+                            wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
+                        }
+                        real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                        real_t tau[3]; cross3(r_lev, neg_F, tau);
+                        real_t* wdst = body_wrench + b_idx * 6;
+                        atomic_add_real(wdst + 0, neg_F[0]); atomic_add_real(wdst + 1, neg_F[1]); atomic_add_real(wdst + 2, neg_F[2]);
+                        atomic_add_real(wdst + 3, tau[0]); atomic_add_real(wdst + 4, tau[1]); atomic_add_real(wdst + 5, tau[2]);
+                    }
+                }
+            }
+
+            if (has_strip) {
+                bool in_ab = true;
+                if (strip_aabb != nullptr) {
+                    const real_t* ab = strip_aabb + e * 6;
+                    if (xi[0] < ab[0] || xi[0] > ab[3] || xi[1] < ab[1] || xi[1] > ab[4] || xi[2] < ab[2] || xi[2] > ab[5]) {
+                        in_ab = false;
+                    }
+                }
+                if (in_ab) {
+                    for (int c = 0; c < N_sc; ++c) {
+                        int oa = sc_oa[c], ob = sc_ob[c];
+                        if (oa < 0 || oa >= N_b || ob < 0 || ob >= N_b) continue;
+                        real_t rc = sc_r[c];
+                        if (rc <= R(0.0)) continue;
+                        int c_idx = e * N_sc + c;
+                        const real_t* ca = sc_a + c_idx * 3;
+                        const real_t* cb = sc_b + c_idx * 3;
+                        real_t r_sum = rc + ri;
+                        if (xi[0] < r_min(ca[0], cb[0]) - r_sum || xi[0] > r_max(ca[0], cb[0]) + r_sum ||
+                            xi[1] < r_min(ca[1], cb[1]) - r_sum || xi[1] > r_max(ca[1], cb[1]) + r_sum ||
+                            xi[2] < r_min(ca[2], cb[2]) - r_sum || xi[2] > r_max(ca[2], cb[2]) + r_sum) {
+                            continue;
+                        }
+                        real_t ab_v[3] = {cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]};
+                        real_t ap_v[3] = {xi[0] - ca[0], xi[1] - ca[1], xi[2] - ca[2]};
+                        real_t ab2 = dot3(ab_v, ab_v);
+                        real_t u_seg = (ab2 > EPS_SAFE) ? r_clamp(dot3(ap_v, ab_v) / ab2, R(0.0), R(1.0)) : R(0.0);
+                        real_t closest[3] = {ca[0] + u_seg * ab_v[0], ca[1] + u_seg * ab_v[1], ca[2] + u_seg * ab_v[2]};
+                        real_t d_v[3] = {xi[0] - closest[0], xi[1] - closest[1], xi[2] - closest[2]};
+                        real_t d2 = dot3(d_v, d_v);
+                        if (d2 >= r_sum * r_sum) continue;
+                        real_t dist = r_sqrt(d2);
+                        real_t n[3] = {
+                            (dist > EPS_PIVOT) ? (d_v[0] / dist) : R(0.0),
+                            (dist > EPS_PIVOT) ? (d_v[1] / dist) : R(0.0),
+                            (dist > EPS_PIVOT) ? (d_v[2] / dist) : R(-1.0)
+                        };
+                        real_t pen = r_sum - dist;
+                        real_t u = sc_u0[c] + u_seg * (sc_u1[c] - sc_u0[c]);
+                        real_t wa = R(1.0) - u, wb = u;
+                        int ba_idx = e * N_b + oa, bb_idx = e * N_b + ob;
+                        const real_t* bxa = body_x + ba_idx * 3; const real_t* bva = body_v + ba_idx * 6;
+                        const real_t* bxb = body_x + bb_idx * 3; const real_t* bvb = body_v + bb_idx * 6;
+                        real_t ma = body_m[ba_idx], mb = body_m[bb_idx];
+                        real_t p_cp[3] = {xi[0] - ri * n[0], xi[1] - ri * n[1], xi[2] - ri * n[2]};
+                        real_t ra_c[3] = {p_cp[0] - bxa[0], p_cp[1] - bxa[1], p_cp[2] - bxa[2]};
+                        real_t rb_c[3] = {p_cp[0] - bxb[0], p_cp[1] - bxb[1], p_cp[2] - bxb[2]};
+                        real_t wra[3], wrb[3]; cross3(bva + 3, ra_c, wra); cross3(bvb + 3, rb_c, wrb);
+                        real_t v_cp[3] = {
+                            wa * (bva[0] + wra[0]) + wb * (bvb[0] + wrb[0]),
+                            wa * (bva[1] + wra[1]) + wb * (bvb[1] + wrb[1]),
+                            wa * (bva[2] + wra[2]) + wb * (bvb[2] + wrb[2])
+                        };
+                        real_t v_rel[3] = {vi[0] - v_cp[0], vi[1] - v_cp[1], vi[2] - v_cp[2]};
+                        real_t vn = dot3(v_rel, n);
+                        real_t inv_ma = (ma > EPS_SAFE && ma < R(1e12)) ? (R(1.0) / ma) : R(0.0);
+                        real_t inv_mb = (mb > EPS_SAFE && mb < R(1e12)) ? (R(1.0) / mb) : R(0.0);
+                        real_t m_eff = R(1.0) / (inv_m + wa * wa * inv_ma + wb * wb * inv_mb);
+                        real_t v_bias = r_min(R(0.30) * pen / r_max(dt_sub, R(1e-9)), R(1.5));
+                        real_t dv_n = v_bias - vn;
+                        if (dv_n > R(0.0)) {
+                            real_t Jn = m_eff * dv_n;
+                            real_t vt[3] = {v_rel[0] - vn * n[0], v_rel[1] - vn * n[1], v_rel[2] - vn * n[2]};
+                            real_t vt_mag = norm3(vt);
+                            real_t J[3] = {Jn * n[0], Jn * n[1], Jn * n[2]};
+                            if (vt_mag > EPS_PIVOT && strip_mu > R(0.0)) {
+                                real_t sc_t = r_min(m_eff * vt_mag, strip_mu * Jn) / vt_mag;
+                                J[0] -= sc_t * vt[0]; J[1] -= sc_t * vt[1]; J[2] -= sc_t * vt[2];
+                            }
+                            vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
+                            real_t arm_g[3] = {-ri * n[0], -ri * n[1], -ri * n[2]};
+                            real_t dL[3]; cross3(arm_g, J, dL);
+                            wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
+                            real_t F_neg[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                            real_t Fa[3] = {wa * F_neg[0], wa * F_neg[1], wa * F_neg[2]};
+                            real_t Fb[3] = {wb * F_neg[0], wb * F_neg[1], wb * F_neg[2]};
+                            real_t ta[3], tb[3]; cross3(ra_c, Fa, ta); cross3(rb_c, Fb, tb);
+                            real_t* wda = body_wrench + ba_idx * 6; real_t* wdb = body_wrench + bb_idx * 6;
+                            atomic_add_real(wda + 0, Fa[0]); atomic_add_real(wda + 1, Fa[1]); atomic_add_real(wda + 2, Fa[2]);
+                            atomic_add_real(wda + 3, ta[0]); atomic_add_real(wda + 4, ta[1]); atomic_add_real(wda + 5, ta[2]);
+                            atomic_add_real(wdb + 0, Fb[0]); atomic_add_real(wdb + 1, Fb[1]); atomic_add_real(wdb + 2, Fb[2]);
+                            atomic_add_real(wdb + 3, tb[0]); atomic_add_real(wdb + 4, tb[1]); atomic_add_real(wdb + 5, tb[2]);
+                        }
+                    }
+                }
+            }
+
+            s_x[i * 3 + 0] = xi[0]; s_x[i * 3 + 1] = xi[1]; s_x[i * 3 + 2] = xi[2];
+            s_v[i * 3 + 0] = vi[0]; s_v[i * 3 + 1] = vi[1]; s_v[i * 3 + 2] = vi[2];
+            s_w[i * 3 + 0] = wi[0]; s_w[i * 3 + 1] = wi[1]; s_w[i * 3 + 2] = wi[2];
+        }
+        __syncthreads();
+    }
+
+    if (valid) {
+        x[off + 0] = xi[0]; x[off + 1] = xi[1]; x[off + 2] = xi[2];
+        v[off + 0] = vi[0]; v[off + 1] = vi[1]; v[off + 2] = vi[2];
+        omega[off + 0] = wi[0]; omega[off + 1] = wi[1]; omega[off + 2] = wi[2];
+        if (q != nullptr) {
+            q[off4 + 0] = qx; q[off4 + 1] = qy; q[off4 + 2] = qz; q[off4 + 3] = qw;
+        }
     }
 }
 """
@@ -1073,10 +1727,30 @@ def _generate_mpm_cuda_source(world: ComposableSDFWorld, use_fp64: bool) -> tupl
 #if FG_USE_FP64
 #define r_log(x) log(x)
 #define r_floor_mpm(x) floor(x)
+#define r_rsqrt(x) rsqrt(x)
 #else
 #define r_log(x) logf(x)
 #define r_floor_mpm(x) floorf(x)
+#define r_rsqrt(x) rsqrtf(x)
 #endif
+
+__device__ __forceinline__ real_t atomic_add_real_ret(real_t* addr, real_t val) {
+#if FG_USE_FP64
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 600
+    return atomicAdd(addr, val);
+#else
+    unsigned long long* addr_ull = (unsigned long long*)addr;
+    unsigned long long old = *addr_ull, assumed;
+    do {
+        assumed = old;
+        old = atomicCAS(addr_ull, assumed, __double_as_longlong(val + __longlong_as_double(assumed)));
+    } while (assumed != old);
+    return __longlong_as_double(old);
+#endif
+#else
+    return atomicAdd(addr, val);
+#endif
+}
 
 // Warp-aggregated branch counter increment (zero overhead on fast path, zero sync per substep).
 // Slots: [0] n_svd_clamped, [1] n_vc_clamped, [2] n_apex_return, [3] n_shear_return,
@@ -1125,7 +1799,17 @@ __device__ __noinline__ void svd3x3(
     V[0] = R(1.0); V[4] = R(1.0); V[8] = R(1.0);
 
     const int pairs[3][2] = {{0, 1}, {0, 2}, {1, 2}};
-    for (int sweep = 0; sweep < 10; ++sweep) {
+#if FG_USE_FP64
+    const int max_sweeps = 10;
+    const real_t j_tol = R(1e-12);
+    const real_t j_eps = R(1e-20);
+#else
+    const int max_sweeps = 5;
+    const real_t j_tol = R(1e-6);
+    const real_t j_eps = R(1e-12);
+#endif
+    for (int sweep = 0; sweep < max_sweeps; ++sweep) {
+        bool changed = false;
         for (int m = 0; m < 3; ++m) {
             int p = pairs[m][0];
             int q = pairs[m][1];
@@ -1133,11 +1817,12 @@ __device__ __noinline__ void svd3x3(
             real_t spq = S[p * 3 + q];
             real_t spp = S[p * 3 + p];
             real_t sqq = S[q * 3 + q];
-            if (r_abs(spq) <= R(1e-12) * (r_abs(spp) + r_abs(sqq) + R(1e-20))) continue;
+            if (r_abs(spq) <= j_tol * (r_abs(spp) + r_abs(sqq) + j_eps)) continue;
+            changed = true;
 
             real_t tau = (sqq - spp) / (R(2.0) * spq);
             real_t t = ((tau >= R(0.0)) ? R(1.0) : R(-1.0)) / (r_abs(tau) + r_sqrt(R(1.0) + tau * tau));
-            real_t c = R(1.0) / r_sqrt(R(1.0) + t * t);
+            real_t c = r_rsqrt(R(1.0) + t * t);
             real_t s = t * c;
 
             real_t spk = S[p * 3 + k];
@@ -1159,6 +1844,7 @@ __device__ __noinline__ void svd3x3(
                 V[r * 3 + q] = s * vp + c * vq;
             }
         }
+        if (!changed) break;
     }
 
     // B = F * V (columns of B are orthogonal with lengths sig_0, sig_1, sig_2)
@@ -1784,6 +2470,839 @@ extern "C" __global__ void mpm_g2p_kernel(
     for (int k = 0; k < 9; ++k) C[off9 + k] = new_C[k];
 }
 
+// Fused G2P + P2G ping-pong kernel: keeps new_v[3] and new_C[9] in registers across the
+// G2P->P2G boundary, cutting DRAM traffic for v/C to zero on intermediate substeps.
+extern "C" __global__ void mpm_g2p2g_kernel(
+    int B, int N,
+    int nx, int ny, int nz,
+    real_t ox, real_t oy, real_t oz,
+    real_t dx, real_t inv_dx,
+    real_t dt_sub, real_t p_mass, real_t p_vol0,
+    real_t mu, real_t lam, real_t alpha_dp, real_t cohesion_c,
+    const real_t* __restrict__ grid_v_src,
+    real_t* __restrict__ x,
+    real_t* __restrict__ F,
+    real_t* __restrict__ vc,
+    real_t* __restrict__ grid_m_dst,
+    real_t* __restrict__ grid_v_dst,
+    int* __restrict__ diag_counters
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * N) return;
+    int e = idx / N;
+    int off3 = idx * 3;
+    int off9 = idx * 9;
+
+    // 1. G2P gather from grid_v_src
+    real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
+    real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
+    real_t gy = r_clamp((py - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
+    real_t gz = r_clamp((pz - oz) * inv_dx, R(1.5), (real_t)nz - R(2.5));
+    int bx = (int)r_floor_mpm(gx - R(0.5));
+    int by = (int)r_floor_mpm(gy - R(0.5));
+    int bz = (int)r_floor_mpm(gz - R(0.5));
+    bx = (bx < 0) ? 0 : ((bx > nx - 3) ? (nx - 3) : bx);
+    by = (by < 0) ? 0 : ((by > ny - 3) ? (ny - 3) : by);
+    bz = (bz < 0) ? 0 : ((bz > nz - 3) ? (nz - 3) : bz);
+
+    real_t fx = gx - (real_t)bx;
+    real_t fy = gy - (real_t)by;
+    real_t fz = gz - (real_t)bz;
+
+    real_t wx[3] = {R(0.5) * (R(1.5) - fx) * (R(1.5) - fx), R(0.75) - (fx - R(1.0)) * (fx - R(1.0)), R(0.5) * (fx - R(0.5)) * (fx - R(0.5))};
+    real_t wy[3] = {R(0.5) * (R(1.5) - fy) * (R(1.5) - fy), R(0.75) - (fy - R(1.0)) * (fy - R(1.0)), R(0.5) * (fy - R(0.5)) * (fy - R(0.5))};
+    real_t wz[3] = {R(0.5) * (R(1.5) - fz) * (R(1.5) - fz), R(0.75) - (fz - R(1.0)) * (fz - R(1.0)), R(0.5) * (fz - R(0.5)) * (fz - R(0.5))};
+
+    int G = nx * ny * nz;
+    int gbase = e * G;
+    real_t new_v[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t new_C[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
+    real_t inv_dp = R(4.0) * inv_dx * inv_dx;
+
+    #pragma unroll
+    for (int di = 0; di < 3; ++di) {
+        real_t dpx = ((real_t)di - fx) * dx;
+        int ix = bx + di;
+        #pragma unroll
+        for (int dj = 0; dj < 3; ++dj) {
+            real_t dpy = ((real_t)dj - fy) * dx;
+            int iy = by + dj;
+            real_t wxy = wx[di] * wy[dj];
+            #pragma unroll
+            for (int dk = 0; dk < 3; ++dk) {
+                real_t dpz = ((real_t)dk - fz) * dx;
+                real_t w = wxy * wz[dk];
+                int iz = bz + dk;
+                int gidx = (gbase + (ix * ny + iy) * nz + iz) * 3;
+                real_t gv0 = grid_v_src[gidx + 0];
+                real_t gv1 = grid_v_src[gidx + 1];
+                real_t gv2 = grid_v_src[gidx + 2];
+
+                new_v[0] += w * gv0;
+                new_v[1] += w * gv1;
+                new_v[2] += w * gv2;
+
+                real_t wc = w * inv_dp;
+                new_C[0] += wc * gv0 * dpx; new_C[1] += wc * gv0 * dpy; new_C[2] += wc * gv0 * dpz;
+                new_C[3] += wc * gv1 * dpx; new_C[4] += wc * gv1 * dpy; new_C[5] += wc * gv1 * dpz;
+                new_C[6] += wc * gv2 * dpx; new_C[7] += wc * gv2 * dpy; new_C[8] += wc * gv2 * dpz;
+            }
+        }
+    }
+
+    real_t min_x = ox + R(1.55) * dx, max_x = ox + ((real_t)nx - R(2.55)) * dx;
+    real_t min_y = oy + R(1.55) * dx, max_y = oy + ((real_t)ny - R(2.55)) * dx;
+    real_t min_z = oz + R(1.55) * dx, max_z = oz + ((real_t)nz - R(2.55)) * dx;
+
+    real_t nx_p = r_clamp(px + dt_sub * new_v[0], min_x, max_x);
+    real_t ny_p = r_clamp(py + dt_sub * new_v[1], min_y, max_y);
+    real_t nz_p = r_clamp(pz + dt_sub * new_v[2], min_z, max_z);
+    x[off3 + 0] = nx_p;
+    x[off3 + 1] = ny_p;
+    x[off3 + 2] = nz_p;
+
+    // 2. P2G constitutive update + scatter directly from registers to grid_m_dst/grid_v_dst
+    real_t* Fp = F + off9;
+    real_t F_tr[9];
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            real_t a0 = ((r == 0) ? R(1.0) : R(0.0)) + dt_sub * new_C[r * 3 + 0];
+            real_t a1 = ((r == 1) ? R(1.0) : R(0.0)) + dt_sub * new_C[r * 3 + 1];
+            real_t a2 = ((r == 2) ? R(1.0) : R(0.0)) + dt_sub * new_C[r * 3 + 2];
+            F_tr[r * 3 + c] = a0 * Fp[0 * 3 + c] + a1 * Fp[1 * 3 + c] + a2 * Fp[2 * 3 + c];
+        }
+    }
+
+    real_t F_new[9], tau[9];
+    real_t vc_new = R(0.0);
+    drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+    vc[idx] = vc_new;
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
+
+    real_t stress_coeff = -dt_sub * inv_dp * p_vol0;
+    real_t A[9];
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        A[k] = stress_coeff * tau[k] + p_mass * new_C[k];
+    }
+
+    gx = r_clamp((nx_p - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
+    gy = r_clamp((ny_p - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
+    gz = r_clamp((nz_p - oz) * inv_dx, R(1.5), (real_t)nz - R(2.5));
+    bx = (int)r_floor_mpm(gx - R(0.5));
+    by = (int)r_floor_mpm(gy - R(0.5));
+    bz = (int)r_floor_mpm(gz - R(0.5));
+    bx = (bx < 0) ? 0 : ((bx > nx - 3) ? (nx - 3) : bx);
+    by = (by < 0) ? 0 : ((by > ny - 3) ? (ny - 3) : by);
+    bz = (bz < 0) ? 0 : ((bz > nz - 3) ? (nz - 3) : bz);
+
+    fx = gx - (real_t)bx;
+    fy = gy - (real_t)by;
+    fz = gz - (real_t)bz;
+
+    wx[0] = R(0.5) * (R(1.5) - fx) * (R(1.5) - fx);
+    wx[1] = R(0.75) - (fx - R(1.0)) * (fx - R(1.0));
+    wx[2] = R(0.5) * (fx - R(0.5)) * (fx - R(0.5));
+    wy[0] = R(0.5) * (R(1.5) - fy) * (R(1.5) - fy);
+    wy[1] = R(0.75) - (fy - R(1.0)) * (fy - R(1.0));
+    wy[2] = R(0.5) * (fy - R(0.5)) * (fy - R(0.5));
+    wz[0] = R(0.5) * (R(1.5) - fz) * (R(1.5) - fz);
+    wz[1] = R(0.75) - (fz - R(1.0)) * (fz - R(1.0));
+    wz[2] = R(0.5) * (fz - R(0.5)) * (fz - R(0.5));
+
+    real_t mvx = p_mass * new_v[0], mvy = p_mass * new_v[1], mvz = p_mass * new_v[2];
+
+    #pragma unroll
+    for (int di = 0; di < 3; ++di) {
+        real_t dpx = ((real_t)di - fx) * dx;
+        int ix = bx + di;
+        #pragma unroll
+        for (int dj = 0; dj < 3; ++dj) {
+            real_t dpy = ((real_t)dj - fy) * dx;
+            int iy = by + dj;
+            real_t wxy = wx[di] * wy[dj];
+            #pragma unroll
+            for (int dk = 0; dk < 3; ++dk) {
+                real_t dpz = ((real_t)dk - fz) * dx;
+                real_t w = wxy * wz[dk];
+                int iz = bz + dk;
+                int gidx = gbase + (ix * ny + iy) * nz + iz;
+
+                real_t qx = mvx + A[0] * dpx + A[1] * dpy + A[2] * dpz;
+                real_t qy = mvy + A[3] * dpx + A[4] * dpy + A[5] * dpz;
+                real_t qz = mvz + A[6] * dpx + A[7] * dpy + A[8] * dpz;
+
+                atomic_add_real(grid_m_dst + gidx, w * p_mass);
+                atomic_add_real(grid_v_dst + gidx * 3 + 0, w * qx);
+                atomic_add_real(grid_v_dst + gidx * 3 + 1, w * qy);
+                atomic_add_real(grid_v_dst + gidx * 3 + 2, w * qz);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Sparse Active-Cell real4 Grid + Adaptive SMEM Tile Scatter Kernels (v4)
+// grid_mv layout: [B, G, 4] where (.x,.y,.z) = momentum/velocity and .w = mass.
+// ============================================================================
+#define MPM_SPARSE_BLOCK 128
+#define MPM_TILE_MAX_CELLS 1024
+
+__device__ __forceinline__ void mpm_scatter_sparse_block(
+    bool active, int tid, int e, int G, int ny, int nz,
+    int bx, int by, int bz,
+    real_t fx, real_t fy, real_t fz, real_t dx,
+    const real_t wx[3], const real_t wy[3], const real_t wz[3],
+    real_t p_mass, real_t mvx, real_t mvy, real_t mvz,
+    const real_t A[9],
+    real_t* __restrict__ grid_mv_dst,
+    int* __restrict__ active_cells_dst,
+    int* __restrict__ active_count_dst
+) {
+#if !FG_USE_FP64
+    __shared__ int s_red[8];
+    __shared__ float s_tile[MPM_TILE_MAX_CELLS * 4];
+    if (tid == 0) {
+        s_red[0] = 0x7FFFFFFF; s_red[1] = -1;
+        s_red[2] = 0x7FFFFFFF; s_red[3] = -1;
+        s_red[4] = 0x7FFFFFFF; s_red[5] = -1;
+        s_red[6] = 0x7FFFFFFF; s_red[7] = -1;
+    }
+    __syncthreads();
+    if (active) {
+        atomicMin(&s_red[0], e); atomicMax(&s_red[1], e);
+        atomicMin(&s_red[2], bx); atomicMax(&s_red[3], bx);
+        atomicMin(&s_red[4], by); atomicMax(&s_red[5], by);
+        atomicMin(&s_red[6], bz); atomicMax(&s_red[7], bz);
+    }
+    __syncthreads();
+    int min_e = s_red[0], max_e = s_red[1];
+    int ox0 = s_red[2], oy0 = s_red[4], oz0 = s_red[6];
+    int sx = (s_red[3] - ox0) + 3;
+    int sy = (s_red[5] - oy0) + 3;
+    int sz = (s_red[7] - oz0) + 3;
+    bool use_smem = (min_e == max_e && min_e >= 0 && sx > 0 && sy > 0 && sz > 0 && (long long)sx * sy * sz <= MPM_TILE_MAX_CELLS);
+    if (use_smem) {
+        int tile_vol = sx * sy * sz;
+        for (int t = tid; t < tile_vol; t += MPM_SPARSE_BLOCK) {
+            reinterpret_cast<float4*>(s_tile)[t] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        __syncthreads();
+        if (active) {
+            int lbx = bx - ox0, lby = by - oy0, lbz = bz - oz0;
+            #pragma unroll
+            for (int di = 0; di < 3; ++di) {
+                float dpx = ((float)di - fx) * dx;
+                int lx = lbx + di;
+                #pragma unroll
+                for (int dj = 0; dj < 3; ++dj) {
+                    float dpy = ((float)dj - fy) * dx;
+                    int ly = lby + dj;
+                    float wxy = wx[di] * wy[dj];
+                    #pragma unroll
+                    for (int dk = 0; dk < 3; ++dk) {
+                        float dpz = ((float)dk - fz) * dx;
+                        float w = wxy * wz[dk];
+                        int lz = lbz + dk;
+                        int t4 = ((lx * sy + ly) * sz + lz) * 4;
+                        float qx = mvx + A[0] * dpx + A[1] * dpy + A[2] * dpz;
+                        float qy = mvy + A[3] * dpx + A[4] * dpy + A[5] * dpz;
+                        float qz = mvz + A[6] * dpx + A[7] * dpy + A[8] * dpz;
+                        atomicAdd(s_tile + t4 + 0, w * qx);
+                        atomicAdd(s_tile + t4 + 1, w * qy);
+                        atomicAdd(s_tile + t4 + 2, w * qz);
+                        atomicAdd(s_tile + t4 + 3, w * p_mass);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        int gbase_tile = min_e * G;
+        for (int t = tid; t < tile_vol; t += MPM_SPARSE_BLOCK) {
+            float4 val = reinterpret_cast<float4*>(s_tile)[t];
+            if (val.w > 0.0f) {
+                int lz = t % sz;
+                int tmp = t / sz;
+                int ly = tmp % sy;
+                int lx = tmp / sy;
+                int g = ((ox0 + lx) * ny + (oy0 + ly)) * nz + (oz0 + lz);
+                int off4 = (gbase_tile + g) * 4;
+                float old_m = atomicAdd(grid_mv_dst + off4 + 3, val.w);
+                atomicAdd(grid_mv_dst + off4 + 0, val.x);
+                atomicAdd(grid_mv_dst + off4 + 1, val.y);
+                atomicAdd(grid_mv_dst + off4 + 2, val.z);
+                if (old_m == 0.0f) {
+                    int slot = atomicAdd(active_count_dst + min_e, 1);
+                    if (slot < G) active_cells_dst[gbase_tile + slot] = g;
+                }
+            }
+        }
+        return;
+    }
+#endif
+    if (!active) return;
+    int gbase = e * G;
+    #pragma unroll
+    for (int di = 0; di < 3; ++di) {
+        real_t dpx = ((real_t)di - fx) * dx;
+        int ix = bx + di;
+        #pragma unroll
+        for (int dj = 0; dj < 3; ++dj) {
+            real_t dpy = ((real_t)dj - fy) * dx;
+            int iy = by + dj;
+            real_t wxy = wx[di] * wy[dj];
+            #pragma unroll
+            for (int dk = 0; dk < 3; ++dk) {
+                real_t dpz = ((real_t)dk - fz) * dx;
+                real_t w = wxy * wz[dk];
+                real_t wm = w * p_mass;
+                if (wm <= R(0.0)) continue;
+                int iz = bz + dk;
+                int g = (ix * ny + iy) * nz + iz;
+                int off4 = (gbase + g) * 4;
+                real_t qx = mvx + A[0] * dpx + A[1] * dpy + A[2] * dpz;
+                real_t qy = mvy + A[3] * dpx + A[4] * dpy + A[5] * dpz;
+                real_t qz = mvz + A[6] * dpx + A[7] * dpy + A[8] * dpz;
+                real_t old_m = atomic_add_real_ret(grid_mv_dst + off4 + 3, wm);
+                atomic_add_real(grid_mv_dst + off4 + 0, w * qx);
+                atomic_add_real(grid_mv_dst + off4 + 1, w * qy);
+                atomic_add_real(grid_mv_dst + off4 + 2, w * qz);
+                if (old_m == R(0.0)) {
+                    int slot = atomicAdd(active_count_dst + e, 1);
+                    if (slot < G) active_cells_dst[gbase + slot] = g;
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void mpm_p2g_sparse_kernel(
+    int B, int N,
+    int nx, int ny, int nz,
+    real_t ox, real_t oy, real_t oz,
+    real_t dx, real_t inv_dx,
+    real_t dt_sub, real_t p_mass, real_t p_vol0,
+    real_t mu, real_t lam, real_t alpha_dp, real_t cohesion_c,
+    const real_t* __restrict__ x,
+    const real_t* __restrict__ v,
+    const real_t* __restrict__ C,
+    real_t* __restrict__ F,
+    real_t* __restrict__ vc,
+    real_t* __restrict__ grid_mv_dst,
+    int* __restrict__ active_cells_dst,
+    int* __restrict__ active_count_dst,
+    int* __restrict__ diag_counters
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    bool active = (idx < B * N);
+    int e = 0, bx = 0, by = 0, bz = 0;
+    int G = nx * ny * nz;
+    real_t fx = R(0.0), fy = R(0.0), fz = R(0.0);
+    real_t wx[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t wy[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t wz[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t A[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
+    real_t mvx = R(0.0), mvy = R(0.0), mvz = R(0.0);
+
+    if (active) {
+        e = idx / N;
+        int off3 = idx * 3;
+        int off9 = idx * 9;
+        real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
+        real_t vx = v[off3 + 0], vy = v[off3 + 1], vz = v[off3 + 2];
+        const real_t* Cp = C + off9;
+        real_t* Fp = F + off9;
+
+        real_t F_tr[9];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                real_t a0 = ((r == 0) ? R(1.0) : R(0.0)) + dt_sub * Cp[r * 3 + 0];
+                real_t a1 = ((r == 1) ? R(1.0) : R(0.0)) + dt_sub * Cp[r * 3 + 1];
+                real_t a2 = ((r == 2) ? R(1.0) : R(0.0)) + dt_sub * Cp[r * 3 + 2];
+                F_tr[r * 3 + c] = a0 * Fp[0 * 3 + c] + a1 * Fp[1 * 3 + c] + a2 * Fp[2 * 3 + c];
+            }
+        }
+        real_t F_new[9], tau[9], vc_new = R(0.0);
+        drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+        vc[idx] = vc_new;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
+
+        real_t stress_coeff = -dt_sub * R(4.0) * inv_dx * inv_dx * p_vol0;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) A[k] = stress_coeff * tau[k] + p_mass * Cp[k];
+
+        real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
+        real_t gy = r_clamp((py - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
+        real_t gz = r_clamp((pz - oz) * inv_dx, R(1.5), (real_t)nz - R(2.5));
+        bx = (int)r_floor_mpm(gx - R(0.5));
+        by = (int)r_floor_mpm(gy - R(0.5));
+        bz = (int)r_floor_mpm(gz - R(0.5));
+        bx = (bx < 0) ? 0 : ((bx > nx - 3) ? (nx - 3) : bx);
+        by = (by < 0) ? 0 : ((by > ny - 3) ? (ny - 3) : by);
+        bz = (bz < 0) ? 0 : ((bz > nz - 3) ? (nz - 3) : bz);
+        fx = gx - (real_t)bx; fy = gy - (real_t)by; fz = gz - (real_t)bz;
+        wx[0] = R(0.5) * (R(1.5) - fx) * (R(1.5) - fx); wx[1] = R(0.75) - (fx - R(1.0)) * (fx - R(1.0)); wx[2] = R(0.5) * (fx - R(0.5)) * (fx - R(0.5));
+        wy[0] = R(0.5) * (R(1.5) - fy) * (R(1.5) - fy); wy[1] = R(0.75) - (fy - R(1.0)) * (fy - R(1.0)); wy[2] = R(0.5) * (fy - R(0.5)) * (fy - R(0.5));
+        wz[0] = R(0.5) * (R(1.5) - fz) * (R(1.5) - fz); wz[1] = R(0.75) - (fz - R(1.0)) * (fz - R(1.0)); wz[2] = R(0.5) * (fz - R(0.5)) * (fz - R(0.5));
+        mvx = p_mass * vx; mvy = p_mass * vy; mvz = p_mass * vz;
+    }
+
+    mpm_scatter_sparse_block(
+        active, threadIdx.x, e, G, ny, nz, bx, by, bz,
+        fx, fy, fz, dx, wx, wy, wz, p_mass, mvx, mvy, mvz, A,
+        grid_mv_dst, active_cells_dst, active_count_dst
+    );
+}
+
+extern "C" __global__ void mpm_g2p2g_sparse_kernel(
+    int B, int N,
+    int nx, int ny, int nz,
+    real_t ox, real_t oy, real_t oz,
+    real_t dx, real_t inv_dx,
+    real_t dt_sub, real_t p_mass, real_t p_vol0,
+    real_t mu, real_t lam, real_t alpha_dp, real_t cohesion_c,
+    const real_t* __restrict__ grid_mv_src,
+    real_t* __restrict__ x,
+    real_t* __restrict__ F,
+    real_t* __restrict__ vc,
+    real_t* __restrict__ grid_mv_dst,
+    int* __restrict__ active_cells_dst,
+    int* __restrict__ active_count_dst,
+    int* __restrict__ diag_counters
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    bool active = (idx < B * N);
+    int e = 0, bx = 0, by = 0, bz = 0;
+    int G = nx * ny * nz;
+    real_t fx = R(0.0), fy = R(0.0), fz = R(0.0);
+    real_t wx[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t wy[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t wz[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t A[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
+    real_t mvx = R(0.0), mvy = R(0.0), mvz = R(0.0);
+
+    if (active) {
+        e = idx / N;
+        int off3 = idx * 3;
+        int off9 = idx * 9;
+        int gbase = e * G;
+        real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
+        real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
+        real_t gy = r_clamp((py - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
+        real_t gz = r_clamp((pz - oz) * inv_dx, R(1.5), (real_t)nz - R(2.5));
+        bx = (int)r_floor_mpm(gx - R(0.5));
+        by = (int)r_floor_mpm(gy - R(0.5));
+        bz = (int)r_floor_mpm(gz - R(0.5));
+        bx = (bx < 0) ? 0 : ((bx > nx - 3) ? (nx - 3) : bx);
+        by = (by < 0) ? 0 : ((by > ny - 3) ? (ny - 3) : by);
+        bz = (bz < 0) ? 0 : ((bz > nz - 3) ? (nz - 3) : bz);
+        fx = gx - (real_t)bx; fy = gy - (real_t)by; fz = gz - (real_t)bz;
+        wx[0] = R(0.5) * (R(1.5) - fx) * (R(1.5) - fx); wx[1] = R(0.75) - (fx - R(1.0)) * (fx - R(1.0)); wx[2] = R(0.5) * (fx - R(0.5)) * (fx - R(0.5));
+        wy[0] = R(0.5) * (R(1.5) - fy) * (R(1.5) - fy); wy[1] = R(0.75) - (fy - R(1.0)) * (fy - R(1.0)); wy[2] = R(0.5) * (fy - R(0.5)) * (fy - R(0.5));
+        wz[0] = R(0.5) * (R(1.5) - fz) * (R(1.5) - fz); wz[1] = R(0.75) - (fz - R(1.0)) * (fz - R(1.0)); wz[2] = R(0.5) * (fz - R(0.5)) * (fz - R(0.5));
+
+        real_t new_v[3] = {R(0.0), R(0.0), R(0.0)};
+        real_t new_C[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
+        real_t inv_dp = R(4.0) * inv_dx * inv_dx;
+
+        #pragma unroll
+        for (int di = 0; di < 3; ++di) {
+            real_t dpx = ((real_t)di - fx) * dx;
+            int ix = bx + di;
+            #pragma unroll
+            for (int dj = 0; dj < 3; ++dj) {
+                real_t dpy = ((real_t)dj - fy) * dx;
+                int iy = by + dj;
+                real_t wxy = wx[di] * wy[dj];
+                #pragma unroll
+                for (int dk = 0; dk < 3; ++dk) {
+                    real_t dpz = ((real_t)dk - fz) * dx;
+                    real_t w = wxy * wz[dk];
+                    int iz = bz + dk;
+                    int cell_idx = gbase + (ix * ny + iy) * nz + iz;
+#if !FG_USE_FP64
+                    float4 gv4 = reinterpret_cast<const float4*>(grid_mv_src)[cell_idx];
+                    real_t gv0 = gv4.x, gv1 = gv4.y, gv2 = gv4.z;
+#else
+                    int g4 = cell_idx * 4;
+                    real_t gv0 = grid_mv_src[g4 + 0], gv1 = grid_mv_src[g4 + 1], gv2 = grid_mv_src[g4 + 2];
+#endif
+                    new_v[0] += w * gv0; new_v[1] += w * gv1; new_v[2] += w * gv2;
+                    real_t wc = w * inv_dp;
+                    new_C[0] += wc * gv0 * dpx; new_C[1] += wc * gv0 * dpy; new_C[2] += wc * gv0 * dpz;
+                    new_C[3] += wc * gv1 * dpx; new_C[4] += wc * gv1 * dpy; new_C[5] += wc * gv1 * dpz;
+                    new_C[6] += wc * gv2 * dpx; new_C[7] += wc * gv2 * dpy; new_C[8] += wc * gv2 * dpz;
+                }
+            }
+        }
+
+        real_t min_x = ox + R(1.55) * dx, max_x = ox + ((real_t)nx - R(2.55)) * dx;
+        real_t min_y = oy + R(1.55) * dx, max_y = oy + ((real_t)ny - R(2.55)) * dx;
+        real_t min_z = oz + R(1.55) * dx, max_z = oz + ((real_t)nz - R(2.55)) * dx;
+        real_t nx_p = r_clamp(px + dt_sub * new_v[0], min_x, max_x);
+        real_t ny_p = r_clamp(py + dt_sub * new_v[1], min_y, max_y);
+        real_t nz_p = r_clamp(pz + dt_sub * new_v[2], min_z, max_z);
+        x[off3 + 0] = nx_p; x[off3 + 1] = ny_p; x[off3 + 2] = nz_p;
+
+        real_t* Fp = F + off9;
+        real_t F_tr[9];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                real_t a0 = ((r == 0) ? R(1.0) : R(0.0)) + dt_sub * new_C[r * 3 + 0];
+                real_t a1 = ((r == 1) ? R(1.0) : R(0.0)) + dt_sub * new_C[r * 3 + 1];
+                real_t a2 = ((r == 2) ? R(1.0) : R(0.0)) + dt_sub * new_C[r * 3 + 2];
+                F_tr[r * 3 + c] = a0 * Fp[0 * 3 + c] + a1 * Fp[1 * 3 + c] + a2 * Fp[2 * 3 + c];
+            }
+        }
+        real_t F_new[9], tau[9], vc_new = R(0.0);
+        drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+        vc[idx] = vc_new;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
+
+        real_t stress_coeff = -dt_sub * inv_dp * p_vol0;
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) A[k] = stress_coeff * tau[k] + p_mass * new_C[k];
+
+        gx = r_clamp((nx_p - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
+        gy = r_clamp((ny_p - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
+        gz = r_clamp((nz_p - oz) * inv_dx, R(1.5), (real_t)nz - R(2.5));
+        bx = (int)r_floor_mpm(gx - R(0.5));
+        by = (int)r_floor_mpm(gy - R(0.5));
+        bz = (int)r_floor_mpm(gz - R(0.5));
+        bx = (bx < 0) ? 0 : ((bx > nx - 3) ? (nx - 3) : bx);
+        by = (by < 0) ? 0 : ((by > ny - 3) ? (ny - 3) : by);
+        bz = (bz < 0) ? 0 : ((bz > nz - 3) ? (nz - 3) : bz);
+        fx = gx - (real_t)bx; fy = gy - (real_t)by; fz = gz - (real_t)bz;
+        wx[0] = R(0.5) * (R(1.5) - fx) * (R(1.5) - fx); wx[1] = R(0.75) - (fx - R(1.0)) * (fx - R(1.0)); wx[2] = R(0.5) * (fx - R(0.5)) * (fx - R(0.5));
+        wy[0] = R(0.5) * (R(1.5) - fy) * (R(1.5) - fy); wy[1] = R(0.75) - (fy - R(1.0)) * (fy - R(1.0)); wy[2] = R(0.5) * (fy - R(0.5)) * (fy - R(0.5));
+        wz[0] = R(0.5) * (R(1.5) - fz) * (R(1.5) - fz); wz[1] = R(0.75) - (fz - R(1.0)) * (fz - R(1.0)); wz[2] = R(0.5) * (fz - R(0.5)) * (fz - R(0.5));
+        mvx = p_mass * new_v[0]; mvy = p_mass * new_v[1]; mvz = p_mass * new_v[2];
+    }
+
+    mpm_scatter_sparse_block(
+        active, threadIdx.x, e, G, ny, nz, bx, by, bz,
+        fx, fy, fz, dx, wx, wy, wz, p_mass, mvx, mvy, mvz, A,
+        grid_mv_dst, active_cells_dst, active_count_dst
+    );
+}
+
+extern "C" __global__ void mpm_grid_update_and_clear_prev_kernel(
+    int B, int nx, int ny, int nz,
+    real_t ox, real_t oy, real_t oz, real_t dx,
+    real_t dt_sub, real_t dt_wrench, real_t p_mass,
+    real_t gx, real_t gy, real_t gz,
+    real_t grid_damp, real_t sdf_mu, real_t sdf_margin,
+    int enable_domain_walls,
+    int N_b, int N_c, int N_box,
+    real_t body_mu, real_t body_rest, real_t body_k, real_t body_c,
+    const real_t* __restrict__ sdf_buf,
+    const real_t* __restrict__ body_x,
+    const real_t* __restrict__ body_v,
+    const real_t* __restrict__ body_r,
+    const real_t* __restrict__ body_m,
+    const real_t* __restrict__ cap_a,
+    const real_t* __restrict__ cap_b,
+    const real_t* __restrict__ cap_r,
+    const int* __restrict__ cap_owner,
+    const real_t* __restrict__ box_p,
+    const real_t* __restrict__ box_q,
+    const real_t* __restrict__ box_h,
+    const int* __restrict__ box_owner,
+    int has_box_aniso,
+    const real_t* __restrict__ box_aniso_mu,
+    real_t* __restrict__ grid_mv_prev,
+    const int* __restrict__ active_cells_prev,
+    const int* __restrict__ active_count_prev,
+    real_t* __restrict__ grid_mv_dst,
+    const int* __restrict__ active_cells_dst,
+    const int* __restrict__ active_count_dst,
+    real_t* __restrict__ body_wrench
+) {
+    int e = blockIdx.y;
+    if (e >= B) return;
+    int G = nx * ny * nz;
+    int gbase = e * G;
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = gridDim.x * blockDim.x;
+
+    // 1. Sparse clear previous grid buffer (active_count_prev itself is zeroed afterwards via memset graph node)
+    if (grid_mv_prev != nullptr && active_cells_prev != nullptr && active_count_prev != nullptr) {
+        int c_prev = active_count_prev[e];
+        if (c_prev > G) c_prev = G;
+        for (int t = tid; t < c_prev; t += stride) {
+            int cell_idx = gbase + active_cells_prev[gbase + t];
+#if !FG_USE_FP64
+            reinterpret_cast<float4*>(grid_mv_prev)[cell_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
+            int o4 = cell_idx * 4;
+            grid_mv_prev[o4 + 0] = R(0.0); grid_mv_prev[o4 + 1] = R(0.0);
+            grid_mv_prev[o4 + 2] = R(0.0); grid_mv_prev[o4 + 3] = R(0.0);
+#endif
+        }
+    }
+
+    // 2. Sparse grid update on active destination cells only
+    if (grid_mv_dst == nullptr || active_cells_dst == nullptr || active_count_dst == nullptr) return;
+    int c_dst = active_count_dst[e];
+    if (c_dst > G) c_dst = G;
+
+#if FG_USE_FP64
+    real_t m_thresh = r_max(R(1e-24), R(1e-14) * p_mass);
+#else
+    real_t m_thresh = r_max(R(1e-10), R(1e-5) * p_mass);
+#endif
+    real_t damp = R(1.0) / (R(1.0) + grid_damp * dt_sub);
+    real_t v_cfl = R(0.45) * dx / r_max(dt_sub, R(1e-9));
+    real_t inv_dt_w = R(1.0) / r_max(dt_wrench, R(1e-12));
+    real_t r_node = R(0.5) * dx;
+    bool has_bodies = (N_b > 0 || N_c > 0 || N_box > 0);
+
+    for (int t = tid; t < c_dst; t += stride) {
+        int g = active_cells_dst[gbase + t];
+        int cell_idx = gbase + g;
+        int off4 = cell_idx * 4;
+        real_t m = grid_mv_dst[off4 + 3];
+        if (m <= m_thresh) {
+#if !FG_USE_FP64
+            reinterpret_cast<float4*>(grid_mv_dst)[cell_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#else
+            grid_mv_dst[off4 + 0] = R(0.0); grid_mv_dst[off4 + 1] = R(0.0);
+            grid_mv_dst[off4 + 2] = R(0.0); grid_mv_dst[off4 + 3] = R(0.0);
+#endif
+            continue;
+        }
+        int iz = g % nz;
+        int tmp = g / nz;
+        int iy = tmp % ny;
+        int ix = tmp / ny;
+
+        real_t inv_m = R(1.0) / m;
+        real_t vg[3] = {
+            (grid_mv_dst[off4 + 0] * inv_m + dt_sub * gx) * damp,
+            (grid_mv_dst[off4 + 1] * inv_m + dt_sub * gy) * damp,
+            (grid_mv_dst[off4 + 2] * inv_m + dt_sub * gz) * damp,
+        };
+        real_t v2 = vg[0] * vg[0] + vg[1] * vg[1] + vg[2] * vg[2];
+        if (v2 > v_cfl * v_cfl) {
+            real_t sc = v_cfl / r_sqrt(v2);
+            vg[0] *= sc; vg[1] *= sc; vg[2] *= sc;
+        }
+        real_t xg[3] = {ox + (real_t)ix * dx, oy + (real_t)iy * dx, oz + (real_t)iz * dx};
+
+        if (has_bodies) {
+            for (int b = 0; b < N_b; ++b) {
+                int b_idx = e * N_b + b;
+                real_t rb = body_r[b_idx];
+                if (rb <= R(0.0)) continue;
+                const real_t* bx = body_x + b_idx * 3;
+                const real_t* bv = body_v + b_idx * 6;
+                real_t mb = body_m[b_idx];
+                real_t J[3], r_lev[3];
+                if (eval_rigid_contact_impulse(xg, vg, m, r_node, bx, bv, bv + 3, bx, rb, mb, dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev)) {
+                    real_t vn0 = vg[0] + J[0] * inv_m, vn1 = vg[1] + J[1] * inv_m, vn2 = vg[2] + J[2] * inv_m;
+                    real_t vn2_mag = vn0 * vn0 + vn1 * vn1 + vn2 * vn2;
+                    if (vn2_mag > v_cfl * v_cfl) {
+                        real_t sc = v_cfl / r_sqrt(vn2_mag);
+                        vn0 *= sc; vn1 *= sc; vn2 *= sc;
+                        J[0] = (vn0 - vg[0]) * m; J[1] = (vn1 - vg[1]) * m; J[2] = (vn2 - vg[2]) * m;
+                    }
+                    vg[0] = vn0; vg[1] = vn1; vg[2] = vn2;
+                    real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                    real_t rl[3] = {xg[0] - bx[0], xg[1] - bx[1], xg[2] - bx[2]};
+                    real_t tau[3]; cross3(rl, neg_F, tau);
+                    real_t* wdst = body_wrench + b_idx * 6;
+                    atomic_add_real(wdst + 0, neg_F[0]); atomic_add_real(wdst + 1, neg_F[1]); atomic_add_real(wdst + 2, neg_F[2]);
+                    atomic_add_real(wdst + 3, tau[0]); atomic_add_real(wdst + 4, tau[1]); atomic_add_real(wdst + 5, tau[2]);
+                }
+            }
+            for (int c = 0; c < N_c; ++c) {
+                int owner = cap_owner[c];
+                if (owner < 0 || owner >= N_b) continue;
+                real_t rc = cap_r[c];
+                if (rc <= R(0.0)) continue;
+                int c_idx = e * N_c + c;
+                const real_t* ca = cap_a + c_idx * 3; const real_t* cb = cap_b + c_idx * 3;
+                real_t ab[3] = {cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]};
+                real_t ap[3] = {xg[0] - ca[0], xg[1] - ca[1], xg[2] - ca[2]};
+                real_t ab2 = dot3(ab, ab);
+                real_t u = (ab2 > EPS_SAFE) ? r_clamp(dot3(ap, ab) / ab2, R(0.0), R(1.0)) : R(0.0);
+                real_t closest[3] = {ca[0] + u * ab[0], ca[1] + u * ab[1], ca[2] + u * ab[2]};
+                int b_idx = e * N_b + owner;
+                const real_t* bx = body_x + b_idx * 3; const real_t* bv = body_v + b_idx * 6;
+                real_t mb = body_m[b_idx];
+                real_t J[3], r_lev[3];
+                if (eval_rigid_contact_impulse(xg, vg, m, r_node, bx, bv, bv + 3, closest, rc, mb, dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev)) {
+                    real_t vn0 = vg[0] + J[0] * inv_m, vn1 = vg[1] + J[1] * inv_m, vn2 = vg[2] + J[2] * inv_m;
+                    real_t vn2_mag = vn0 * vn0 + vn1 * vn1 + vn2 * vn2;
+                    if (vn2_mag > v_cfl * v_cfl) {
+                        real_t sc = v_cfl / r_sqrt(vn2_mag);
+                        vn0 *= sc; vn1 *= sc; vn2 *= sc;
+                        J[0] = (vn0 - vg[0]) * m; J[1] = (vn1 - vg[1]) * m; J[2] = (vn2 - vg[2]) * m;
+                    }
+                    vg[0] = vn0; vg[1] = vn1; vg[2] = vn2;
+                    real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                    real_t rl[3] = {xg[0] - bx[0], xg[1] - bx[1], xg[2] - bx[2]};
+                    real_t tau[3]; cross3(rl, neg_F, tau);
+                    real_t* wdst = body_wrench + b_idx * 6;
+                    atomic_add_real(wdst + 0, neg_F[0]); atomic_add_real(wdst + 1, neg_F[1]); atomic_add_real(wdst + 2, neg_F[2]);
+                    atomic_add_real(wdst + 3, tau[0]); atomic_add_real(wdst + 4, tau[1]); atomic_add_real(wdst + 5, tau[2]);
+                }
+            }
+            for (int k = 0; k < N_box; ++k) {
+                int owner = box_owner[k];
+                if (owner < 0 || owner >= N_b) continue;
+                const real_t* bh = box_h + k * 3;
+                bool is_tall_wheel = (bh[2] >= bh[0]);
+                if (has_box_aniso && is_tall_wheel) continue;
+                if (has_box_aniso && m < R(1.5) * p_mass) continue;
+                int k_idx = e * N_box + k;
+                real_t r_box_eff = has_box_aniso ? R(0.0) : r_node;
+                int b_idx = e * N_b + owner;
+                const real_t* bx = body_x + b_idx * 3; const real_t* bv = body_v + b_idx * 6;
+                real_t mb = body_m[b_idx];
+                real_t J[3], r_lev[3], push[3];
+                const real_t* aniso_ptr = has_box_aniso ? (box_aniso_mu + k_idx * 3) : nullptr;
+                if (eval_rigid_obb_aniso_contact_impulse(xg, vg, m, r_box_eff, bx, bv, bv + 3, box_p + k_idx * 3, box_q + k_idx * 4, bh, mb, dt_sub, body_mu, has_box_aniso, aniso_ptr, body_rest, body_k, body_c, J, r_lev, push)) {
+                    real_t vn0 = vg[0] + J[0] * inv_m, vn1 = vg[1] + J[1] * inv_m, vn2 = vg[2] + J[2] * inv_m;
+                    real_t vn2_mag = vn0 * vn0 + vn1 * vn1 + vn2 * vn2;
+                    if (vn2_mag > v_cfl * v_cfl) {
+                        real_t sc = v_cfl / r_sqrt(vn2_mag);
+                        vn0 *= sc; vn1 *= sc; vn2 *= sc;
+                        J[0] = (vn0 - vg[0]) * m; J[1] = (vn1 - vg[1]) * m; J[2] = (vn2 - vg[2]) * m;
+                    }
+                    vg[0] = vn0; vg[1] = vn1; vg[2] = vn2;
+                    real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
+                    real_t rl[3] = {xg[0] - bx[0], xg[1] - bx[1], xg[2] - bx[2]};
+                    real_t tau[3]; cross3(rl, neg_F, tau);
+                    real_t* wdst = body_wrench + b_idx * 6;
+                    atomic_add_real(wdst + 0, neg_F[0]); atomic_add_real(wdst + 1, neg_F[1]); atomic_add_real(wdst + 2, neg_F[2]);
+                    atomic_add_real(wdst + 3, tau[0]); atomic_add_real(wdst + 4, tau[1]); atomic_add_real(wdst + 5, tau[2]);
+                }
+            }
+        }
+
+        SdfHit hit = sdf_world_query(xg[0], xg[1], xg[2], sdf_buf);
+        if (hit.phi <= sdf_margin) {
+            real_t n[3] = {hit.normal[0], hit.normal[1], hit.normal[2]};
+            real_t vn = dot3(vg, n);
+            if (vn < R(0.0)) {
+                real_t vt[3] = {vg[0] - vn * n[0], vg[1] - vn * n[1], vg[2] - vn * n[2]};
+                real_t vt_mag = norm3(vt);
+                if (vt_mag <= -sdf_mu * vn) {
+                    vg[0] = R(0.0); vg[1] = R(0.0); vg[2] = R(0.0);
+                } else {
+                    real_t s = R(1.0) + sdf_mu * vn / r_max(vt_mag, EPS_SAFE);
+                    vg[0] = vt[0] * s; vg[1] = vt[1] * s; vg[2] = vt[2] * s;
+                }
+            }
+        }
+        if (enable_domain_walls) {
+            const int pad = 2;
+            if (ix < pad && vg[0] < R(0.0)) vg[0] = R(0.0);
+            if (ix > nx - 1 - pad && vg[0] > R(0.0)) vg[0] = R(0.0);
+            if (iy < pad && vg[1] < R(0.0)) vg[1] = R(0.0);
+            if (iy > ny - 1 - pad && vg[1] > R(0.0)) vg[1] = R(0.0);
+            if (iz < pad && vg[2] < R(0.0)) vg[2] = R(0.0);
+            if (iz > nz - 1 - pad && vg[2] > R(0.0)) vg[2] = R(0.0);
+        }
+#if !FG_USE_FP64
+        reinterpret_cast<float4*>(grid_mv_dst)[cell_idx] = make_float4(vg[0], vg[1], vg[2], 0.0f);
+#else
+        grid_mv_dst[off4 + 0] = vg[0]; grid_mv_dst[off4 + 1] = vg[1];
+        grid_mv_dst[off4 + 2] = vg[2]; grid_mv_dst[off4 + 3] = R(0.0);
+#endif
+    }
+}
+
+extern "C" __global__ void mpm_g2p_sparse_kernel(
+    int B, int N,
+    int nx, int ny, int nz,
+    real_t ox, real_t oy, real_t oz,
+    real_t dx, real_t inv_dx, real_t dt_sub,
+    const real_t* __restrict__ grid_mv_src,
+    real_t* __restrict__ x,
+    real_t* __restrict__ v,
+    real_t* __restrict__ C
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * N) return;
+    int e = idx / N;
+    int off3 = idx * 3;
+    int off9 = idx * 9;
+
+    real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
+    real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
+    real_t gy = r_clamp((py - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
+    real_t gz = r_clamp((pz - oz) * inv_dx, R(1.5), (real_t)nz - R(2.5));
+    int bx = (int)r_floor_mpm(gx - R(0.5));
+    int by = (int)r_floor_mpm(gy - R(0.5));
+    int bz = (int)r_floor_mpm(gz - R(0.5));
+    bx = (bx < 0) ? 0 : ((bx > nx - 3) ? (nx - 3) : bx);
+    by = (by < 0) ? 0 : ((by > ny - 3) ? (ny - 3) : by);
+    bz = (bz < 0) ? 0 : ((bz > nz - 3) ? (nz - 3) : bz);
+
+    real_t fx = gx - (real_t)bx, fy = gy - (real_t)by, fz = gz - (real_t)bz;
+    real_t wx[3] = {R(0.5) * (R(1.5) - fx) * (R(1.5) - fx), R(0.75) - (fx - R(1.0)) * (fx - R(1.0)), R(0.5) * (fx - R(0.5)) * (fx - R(0.5))};
+    real_t wy[3] = {R(0.5) * (R(1.5) - fy) * (R(1.5) - fy), R(0.75) - (fy - R(1.0)) * (fy - R(1.0)), R(0.5) * (fy - R(0.5)) * (fy - R(0.5))};
+    real_t wz[3] = {R(0.5) * (R(1.5) - fz) * (R(1.5) - fz), R(0.75) - (fz - R(1.0)) * (fz - R(1.0)), R(0.5) * (fz - R(0.5)) * (fz - R(0.5))};
+
+    int G = nx * ny * nz;
+    int gbase = e * G;
+    real_t new_v[3] = {R(0.0), R(0.0), R(0.0)};
+    real_t new_C[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
+    real_t inv_dp = R(4.0) * inv_dx * inv_dx;
+
+    #pragma unroll
+    for (int di = 0; di < 3; ++di) {
+        real_t dpx = ((real_t)di - fx) * dx;
+        int ix = bx + di;
+        #pragma unroll
+        for (int dj = 0; dj < 3; ++dj) {
+            real_t dpy = ((real_t)dj - fy) * dx;
+            int iy = by + dj;
+            real_t wxy = wx[di] * wy[dj];
+            #pragma unroll
+            for (int dk = 0; dk < 3; ++dk) {
+                real_t dpz = ((real_t)dk - fz) * dx;
+                real_t w = wxy * wz[dk];
+                int iz = bz + dk;
+                int cell_idx = gbase + (ix * ny + iy) * nz + iz;
+#if !FG_USE_FP64
+                float4 gv4 = reinterpret_cast<const float4*>(grid_mv_src)[cell_idx];
+                real_t gv0 = gv4.x, gv1 = gv4.y, gv2 = gv4.z;
+#else
+                int g4 = cell_idx * 4;
+                real_t gv0 = grid_mv_src[g4 + 0], gv1 = grid_mv_src[g4 + 1], gv2 = grid_mv_src[g4 + 2];
+#endif
+                new_v[0] += w * gv0; new_v[1] += w * gv1; new_v[2] += w * gv2;
+                real_t wc = w * inv_dp;
+                new_C[0] += wc * gv0 * dpx; new_C[1] += wc * gv0 * dpy; new_C[2] += wc * gv0 * dpz;
+                new_C[3] += wc * gv1 * dpx; new_C[4] += wc * gv1 * dpy; new_C[5] += wc * gv1 * dpz;
+                new_C[6] += wc * gv2 * dpx; new_C[7] += wc * gv2 * dpy; new_C[8] += wc * gv2 * dpz;
+            }
+        }
+    }
+
+    real_t min_x = ox + R(1.55) * dx, max_x = ox + ((real_t)nx - R(2.55)) * dx;
+    real_t min_y = oy + R(1.55) * dx, max_y = oy + ((real_t)ny - R(2.55)) * dx;
+    real_t min_z = oz + R(1.55) * dx, max_z = oz + ((real_t)nz - R(2.55)) * dx;
+    x[off3 + 0] = r_clamp(px + dt_sub * new_v[0], min_x, max_x);
+    x[off3 + 1] = r_clamp(py + dt_sub * new_v[1], min_y, max_y);
+    x[off3 + 2] = r_clamp(pz + dt_sub * new_v[2], min_z, max_z);
+    v[off3 + 0] = new_v[0]; v[off3 + 1] = new_v[1]; v[off3 + 2] = new_v[2];
+    #pragma unroll
+    for (int k = 0; k < 9; ++k) C[off9 + k] = new_C[k];
+}
+
 // Continuous Lagrangian particle-OBB anisotropic coupling for tall CAD wheels (hz >= hx).
 // Split out of mpm_g2p_kernel to keep zero register spilling in G2P and use shared-memory wheel bounds.
 extern "C" __global__ void mpm_tall_wheel_contact_kernel(
@@ -1830,7 +3349,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
     real_t inv_pm = R(1.0) / r_max(p_mass, EPS_SAFE);
     real_t inv_dt_w = R(1.0) / r_max(dt_wrench, R(1e-12));
     real_t v_cfl = R(0.45) * dx / r_max(dt_sub, R(1e-9));
-    real_t r_p_tire = R(0.16) * dx;
+    real_t r_p_tire = R(0.08) * dx;
     bool touched = false;
 
     for (int k = 0; k < N_box; ++k) {
@@ -1846,6 +3365,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
         bool has_owner = (owner >= 0 && owner < N_b && body_x != nullptr && body_v != nullptr && body_m != nullptr);
 
         // 1. Continuous anisotropic Coulomb ratchet & bearing impulse at particle position
+        bool did_step1 = false;
         if (has_owner) {
             int b_idx = e * N_b + owner;
             const real_t* bx_b = body_x + b_idx * 3;
@@ -1860,6 +3380,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                     bp, box_q + k_idx * 4, bh, mb,
                     dt_sub, body_mu, 1, aniso_ptr,
                     body_rest, body_k, body_c, J, r_lev, push)) {
+                did_step1 = true;
                 real_t vn0 = new_v[0] + J[0] * inv_pm;
                 real_t vn1 = new_v[1] + J[1] * inv_pm;
                 real_t vn2 = new_v[2] + J[2] * inv_pm;
@@ -1917,12 +3438,12 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                         real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
                         real_t rx_u = (rho > EPS_SAFE) ? (dx_c * inv_r) : R(0.0);
                         real_t rz_u = (rho > EPS_SAFE) ? (dz_c * inv_r) : R(-1.0);
-                        pl[0] = cx_s + (R_arc + R(4e-4)) * rx_u;
-                        pl[2] = z_ax + (R_arc + R(4e-4)) * rz_u;
+                        pl[0] = cx_s + (R_arc + R(1e-4)) * rx_u;
+                        pl[2] = z_ax + (R_arc + R(1e-4)) * rz_u;
                         nl[0] = rx_u; nl[2] = rz_u;
                     } else {
                         real_t sgn = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-                        pl[1] = sgn * (bh[1] + R(4e-4));
+                        pl[1] = sgn * (bh[1] + R(1e-4));
                         nl[1] = sgn;
                     }
                 }
@@ -1932,14 +3453,14 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                 real_t pz_d = pl[2] + bh[2];
                 if (py_d <= pz_d && py_d <= px_d) {
                     real_t sgn = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[1] = sgn * (bh[1] + R(4e-4));
+                    pl[1] = sgn * (bh[1] + R(1e-4));
                     nl[1] = sgn;
                 } else if (pz_d <= px_d) {
-                    pl[2] = -(bh[2] + R(4e-4));
+                    pl[2] = -(bh[2] + R(1e-4));
                     nl[2] = R(-1.0);
                 } else {
                     real_t sgn = (pl[0] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[0] = sgn * (bh[0] + R(4e-4));
+                    pl[0] = sgn * (bh[0] + R(1e-4));
                     nl[0] = sgn;
                 }
             }
@@ -1974,7 +3495,8 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                 real_t v_rel[3] = {new_v[0] - v_cp[0], new_v[1] - v_cp[1], new_v[2] - v_cp[2]};
                 real_t vn_rel = dot3(v_rel, nw);
                 real_t dv[3] = {R(0.0), R(0.0), R(0.0)};
-                if (vn_rel < R(0.0)) {
+                bool apply_vel_fix = (vn_rel < R(0.0)) && !(did_step1 && body_k > R(0.0));
+                if (apply_vel_fix) {
                     dv[0] = -vn_rel * nw[0];
                     dv[1] = -vn_rel * nw[1];
                     dv[2] = -vn_rel * nw[2];
@@ -2002,7 +3524,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                         tau_imp[1] - dL_pos[1] * inv_dt_w,
                         tau_imp[2] - dL_pos[2] * inv_dt_w
                     };
-                    if (vn_rel < R(0.0)) {
+                    if (apply_vel_fix) {
                         atomic_add_real(wdst + 0, neg_F[0]);
                         atomic_add_real(wdst + 1, neg_F[1]);
                         atomic_add_real(wdst + 2, neg_F[2]);
@@ -2120,8 +3642,8 @@ extern "C" __global__ void mpm_strip_capsule_contact_kernel(
         real_t ma = body_m[ba_idx];
         real_t mb = body_m[bb_idx];
 
-        real_t ra_c[3] = {closest[0] - bxa[0], closest[1] - bxa[1], closest[2] - bxa[2]};
-        real_t rb_c[3] = {closest[0] - bxb[0], closest[1] - bxb[1], closest[2] - bxb[2]};
+        real_t ra_c[3] = {nx_p - bxa[0], ny_p - bxa[1], nz_p - bxa[2]};
+        real_t rb_c[3] = {nx_p - bxb[0], ny_p - bxb[1], nz_p - bxb[2]};
         real_t wra[3], wrb[3];
         cross3(bva + 3, ra_c, wra);
         cross3(bvb + 3, rb_c, wrb);
@@ -2168,11 +3690,9 @@ extern "C" __global__ void mpm_strip_capsule_contact_kernel(
                 real_t F_neg[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
                 real_t Fa[3] = {wa * F_neg[0], wa * F_neg[1], wa * F_neg[2]};
                 real_t Fb[3] = {wb * F_neg[0], wb * F_neg[1], wb * F_neg[2]};
-                real_t r_pa[3] = {nx_p - bxa[0], ny_p - bxa[1], nz_p - bxa[2]};
-                real_t r_pb[3] = {nx_p - bxb[0], ny_p - bxb[1], nz_p - bxb[2]};
                 real_t ta[3], tb[3];
-                cross3(r_pa, Fa, ta);
-                cross3(r_pb, Fb, tb);
+                cross3(ra_c, Fa, ta);
+                cross3(rb_c, Fb, tb);
                 real_t* wda = body_wrench + ba_idx * 6;
                 real_t* wdb = body_wrench + bb_idx * 6;
                 atomic_add_real(wda + 0, Fa[0]); atomic_add_real(wda + 1, Fa[1]); atomic_add_real(wda + 2, Fa[2]);
@@ -2371,8 +3891,16 @@ class GranularDemGpuSolver:
         linear_damp: float = 0.2,
         angular_damp: float = 0.5,
         max_speed: float = 25.0,
+        sleep_v_thresh: float = 0.0,
+        sleep_w_thresh: float = 0.0,
+        sleep_a_thresh: float = 0.0,
+        enable_sleep: bool = False,
+        sleep_wake_v: float = 0.095,
+        sleep_calm_ticks: int = 24,
         gravity: tuple[float, float, float] | None = None,
         quaternion_seed: int = 123,
+        hash_interval: int = 1,
+        use_rust_driver: bool = True,
         device: str | torch.device = 'cuda',
         dtype: torch.dtype = torch.float32,
     ):
@@ -2433,14 +3961,24 @@ class GranularDemGpuSolver:
         self.linear_damp = float(linear_damp)
         self.angular_damp = float(angular_damp)
         self.max_speed = float(max_speed)
+        self.sleep_v_thresh = float(sleep_v_thresh)
+        self.sleep_w_thresh = float(sleep_w_thresh)
+        self.sleep_a_thresh = float(sleep_a_thresh)
+        self.enable_sleep = bool(enable_sleep)
+        self.sleep_wake_v = float(sleep_wake_v)
+        self.sleep_calm_ticks = max(1, int(sleep_calm_ticks))
 
+        self.hash_interval = max(1, int(hash_interval))
         r_max = float(self.radii.max().item()) if self.N > 0 else 0.01
-        self.cell_size = max(2.05 * r_max, 1e-5)
+        self._r_max = r_max
+        cs_mult = 2.05 if self.hash_interval == 1 else (2.05 + 0.15 * min(self.hash_interval, 8))
+        self.cell_size = max(cs_mult * r_max, 1e-5)
         self.inv_cell_size = 1.0 / self.cell_size
         self.M_buckets = min(262144, _next_pow2(max(1024, 4 * max(self.N, 1))))
 
         # Persistent batched state & spatial-hash buffers
         self.x = self._init_pos.clone().contiguous()
+        self._sleep_ref_pos = self._init_pos.clone().contiguous()
         gen_q = torch.Generator(device='cpu').manual_seed(int(quaternion_seed))
         q_raw = torch.randn((self.N, 4), generator=gen_q, dtype=self.dtype)
         q_unit = (q_raw / torch.linalg.vector_norm(q_raw, dim=-1, keepdim=True).clamp_min(1e-9)).to(self.device)
@@ -2453,13 +3991,16 @@ class GranularDemGpuSolver:
         self._cell_head = torch.empty((self.batch, self.M_buckets), device=self.device, dtype=torch.int32)
         self._cell_next = torch.empty((self.batch, max(self.N, 1)), device=self.device, dtype=torch.int32)
         self._cell_coord = torch.empty((self.batch, max(self.N, 1), 3), device=self.device, dtype=torch.int32)
+        self._awake = torch.ones((self.batch, max(self.N, 1)), device=self.device, dtype=torch.uint8)
+        self._wake_next = torch.zeros((self.batch, max(self.N, 1)), device=self.device, dtype=torch.uint8)
+        self._calm_steps = torch.zeros((self.batch, max(self.N, 1)), device=self.device, dtype=torch.int32)
 
         use_fp64 = self.dtype == torch.float64
         src, sdf_vals = _generate_dem_cuda_source(self.world, use_fp64)
         self._sdf_buf = torch.tensor(sdf_vals, device=self.device, dtype=self.dtype)
         self._mod = _compile_continuum_module(
             src,
-            'fg_dem_v3',
+            'fg_dem_v8',
             use_fp64=use_fp64,
             kernel_names=(
                 'dem_clear_hash_kernel',
@@ -2468,9 +4009,76 @@ class GranularDemGpuSolver:
                 'dem_integrate_kernel',
                 'dem_couple_bodies_kernel',
                 'dem_strip_capsule_contact_kernel',
+                'dem_smem_fused_kernel',
             ),
         )
         self._c_scalar = ctypes.c_double if use_fp64 else ctypes.c_float
+        self._use_rust_driver = bool(use_rust_driver)
+        self._rust_driver = None
+        if self._use_rust_driver:
+            self._init_rust_dem_driver(src, use_fp64)
+
+    def _init_rust_dem_driver(self, src: str, use_fp64: bool) -> None:
+        self._rust_driver = None
+        try:
+            from flexgraph.rust_core import RustDemGpuDriver, is_rust_terrain_gpu_available
+
+            if is_rust_terrain_gpu_available():
+                dev_ord = int(self.device.index or 0)
+                self._rust_driver = RustDemGpuDriver(
+                    src,
+                    f'fg_dem_v8_{"f64" if use_fp64 else "f32"}',
+                    is_fp64=use_fp64,
+                    device_ordinal=dev_ord,
+                )
+        except Exception:
+            self._rust_driver = None
+
+    def update_world(self, world: ComposableSDFWorld) -> None:
+        """Synchronize the GPU SDF buffer and compiled shader when ``world`` changes."""
+        self.world = world
+        use_fp64 = self.dtype == torch.float64
+        src, sdf_vals = _generate_dem_cuda_source(self.world, use_fp64)
+        self._sdf_buf = torch.tensor(sdf_vals, device=self.device, dtype=self.dtype)
+        self._mod = _compile_continuum_module(
+            src,
+            'fg_dem_v8',
+            use_fp64=use_fp64,
+            kernel_names=(
+                'dem_clear_hash_kernel',
+                'dem_insert_hash_kernel',
+                'dem_forces_kernel',
+                'dem_integrate_kernel',
+                'dem_couple_bodies_kernel',
+                'dem_strip_capsule_contact_kernel',
+                'dem_smem_fused_kernel',
+            ),
+        )
+        if self._use_rust_driver:
+            self._init_rust_dem_driver(src, use_fp64)
+
+    def put_all_to_sleep(
+        self,
+        *,
+        sleep_v: float = 0.012,
+        sleep_w: float = 0.50,
+        wake_v: float = 0.095,
+        calm_ticks: int = 24,
+    ) -> None:
+        """Put a settled granular bed into contact-wake static sleep until impacted."""
+        self.v.zero_()
+        self.omega.zero_()
+        self._f.zero_()
+        self._tau.zero_()
+        self._awake.zero_()
+        self._wake_next.zero_()
+        self._calm_steps.zero_()
+        self._sleep_ref_pos.copy_(self.x)
+        self.enable_sleep = True
+        self.sleep_v_thresh = float(sleep_v)
+        self.sleep_w_thresh = float(sleep_w)
+        self.sleep_wake_v = float(wake_v)
+        self.sleep_calm_ticks = max(1, int(calm_ticks))
 
     @property
     def particle_pos(self) -> torch.Tensor:
@@ -2487,11 +4095,15 @@ class GranularDemGpuSolver:
 
     def reset(self) -> None:
         self.x.copy_(self._init_pos)
+        self._sleep_ref_pos.copy_(self._init_pos)
         self.q.copy_(self._init_q)
         self.v.zero_()
         self.omega.zero_()
         self._f.zero_()
         self._tau.zero_()
+        self._awake.fill_(1)
+        self._wake_next.zero_()
+        self._calm_steps.zero_()
 
     def reset_envs(self, env_mask: torch.Tensor | Sequence[bool] | None) -> None:
         """Zero-host-sync selective reset of environments where ``env_mask`` is True."""
@@ -2499,11 +4111,16 @@ class GranularDemGpuSolver:
             self.reset()
             return
         m = torch.as_tensor(env_mask, device=self.device, dtype=torch.bool).reshape(self.batch, 1, 1)
+        m2 = m.squeeze(-1)
         self.x.copy_(torch.where(m, self._init_pos, self.x))
+        self._sleep_ref_pos.copy_(torch.where(m, self._init_pos, self._sleep_ref_pos))
         self.q.copy_(torch.where(m, self._init_q, self.q))
         z = torch.zeros_like(self.v)
         self.v.copy_(torch.where(m, z, self.v))
         self.omega.copy_(torch.where(m, z, self.omega))
+        self._awake.masked_fill_(m2, 1)
+        self._wake_next.masked_fill_(m2, 0)
+        self._calm_steps.masked_fill_(m2, 0)
 
     def _launch_couple(
         self,
@@ -2548,6 +4165,7 @@ class GranularDemGpuSolver:
             _ptr(bp), _ptr(bq), _ptr(bh), _ptr(bo),
             ctypes.c_int(has_aniso), _ptr(ba),
             _ptr(self.x), _ptr(self.v), _ptr(self.omega), _ptr(wrench_out),
+            _ptr(self._awake if self.enable_sleep else None),
         ]
         self._mod.launch('dem_couple_bodies_kernel', (blocks, 1, 1), (self.BLOCK_THREADS, 1, 1), args)
 
@@ -2585,6 +4203,7 @@ class GranularDemGpuSolver:
             _ptr(sc_a), _ptr(sc_b), _ptr(sc_r), _ptr(sc_oa), _ptr(sc_ob),
             _ptr(sc_u0), _ptr(sc_u1), _ptr(strip_aabb),
             _ptr(self.x), _ptr(self.v), _ptr(self.omega), _ptr(wrench_out),
+            _ptr(self._awake if self.enable_sleep else None),
         ]
         self._mod.launch('dem_strip_capsule_contact_kernel', (blocks, 1, 1), (self.BLOCK_THREADS, 1, 1), args)
 
@@ -2625,6 +4244,197 @@ class GranularDemGpuSolver:
         )
         return wrench
 
+    def step_many(
+        self,
+        n_steps: int,
+        dt: float | None = None,
+        *,
+        substeps: int | None = None,
+        body_x: torch.Tensor | None = None,
+        body_v: torch.Tensor | None = None,
+        body_radii: torch.Tensor | None = None,
+        body_mass: torch.Tensor | None = None,
+        capsules: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        boxes: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        box_aniso_mu: torch.Tensor | None = None,
+        strip_capsules: tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+        ] | None = None,
+        strip_mu: float = 0.25,
+        body_mu: float = 0.6,
+        body_restitution: float = 0.0,
+        body_k: float | None = None,
+        body_c: float | None = None,
+        wrench_out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Advance `n_steps` DEM frames via Rust CUDA Graph (or legacy fallback)."""
+        n_steps_i = int(n_steps)
+        if n_steps_i <= 0:
+            return wrench_out
+        if self._rust_driver is None:
+            out = None
+            w_acc = None
+            for _ in range(n_steps_i):
+                out = self.step(
+                    dt=dt,
+                    substeps=substeps,
+                    body_x=body_x,
+                    body_v=body_v,
+                    body_radii=body_radii,
+                    body_mass=body_mass,
+                    capsules=capsules,
+                    boxes=boxes,
+                    box_aniso_mu=box_aniso_mu,
+                    strip_capsules=strip_capsules,
+                    strip_mu=strip_mu,
+                    body_mu=body_mu,
+                    body_restitution=body_restitution,
+                    body_k=body_k,
+                    body_c=body_c,
+                    wrench_out=wrench_out,
+                )
+                if out is not None:
+                    w_acc = out.clone() if w_acc is None else (w_acc + out)
+            if w_acc is not None:
+                w_acc.mul_(1.0 / float(n_steps_i))
+                if wrench_out is not None:
+                    wrench_out.copy_(w_acc)
+                    return wrench_out
+                return w_acc
+            return out
+
+        dt_tot = float(self.dt if dt is None else dt)
+        if dt_tot <= 0.0:
+            return None
+        n_sub = max(1, int(self.substeps if substeps is None else substeps))
+        dt_sub = dt_tot / float(n_sub)
+
+        wrench: torch.Tensor | None = None
+        N_b = N_c = N_box = has_aniso = N_sc = 0
+        bx = bv = br = bm = ca = cb = cr = co = bp = bq = bh = bo = ba = None
+        sc_a = sc_b = sc_r = sc_oa = sc_ob = sc_u0 = sc_u1 = strip_aabb = None
+        if body_x is not None and body_v is not None and body_radii is not None and body_mass is not None:
+            bx, bv, br, bm, N_b, N_c, ca, cb, cr, co = _prepare_body_inputs(
+                self.batch, self.device, self.dtype, body_x, body_v, body_radii, body_mass, capsules
+            )
+            N_box, bp, bq, bh, bo = _prepare_box_inputs(self.batch, self.device, self.dtype, boxes)
+            has_aniso, ba = _prepare_box_aniso_inputs(self.batch, self.device, self.dtype, N_box, box_aniso_mu)
+            if strip_capsules is not None:
+                raw_a, raw_b, raw_r, raw_oa, raw_ob, raw_u0, raw_u1 = strip_capsules
+                sc_a = torch.as_tensor(raw_a, device=self.device, dtype=self.dtype)
+                sc_b = torch.as_tensor(raw_b, device=self.device, dtype=self.dtype)
+                if sc_a.ndim == 2:
+                    sc_a = sc_a[None].expand(self.batch, -1, 3)
+                if sc_b.ndim == 2:
+                    sc_b = sc_b[None].expand(self.batch, -1, 3)
+                sc_a = sc_a.contiguous()
+                sc_b = sc_b.contiguous()
+                N_sc = int(sc_a.shape[1])
+                if N_sc > 0:
+                    sc_r = torch.as_tensor(raw_r, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    sc_oa = torch.as_tensor(raw_oa, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
+                    sc_ob = torch.as_tensor(raw_ob, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
+                    sc_u0 = torch.as_tensor(raw_u0, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    sc_u1 = torch.as_tensor(raw_u1, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    pad_s = sc_r.max() + 1.5 * self._r_max
+                    s_lo = torch.minimum(sc_a, sc_b).amin(dim=1) - pad_s
+                    s_hi = torch.maximum(sc_a, sc_b).amax(dim=1) + pad_s
+                    strip_aabb = torch.cat((s_lo, s_hi), dim=-1).contiguous()
+            if wrench_out is not None:
+                wrench = wrench_out
+            else:
+                wrench = torch.zeros((self.batch, N_b, 6), device=self.device, dtype=self.dtype)
+
+        if self.batch * self.N == 0:
+            return wrench
+
+        from flexgraph.rust_core import _FgDemGpuStepParams
+
+        def _u64(t: torch.Tensor | None) -> int:
+            return 0 if t is None else int(t.data_ptr())
+
+        k_u = float(body_k) if body_k is not None else -1.0
+        c_u = float(body_c) if body_c is not None else -1.0
+        params = _FgDemGpuStepParams(
+            batch=self.batch,
+            n_particles=self.N,
+            m_buckets=self.M_buckets,
+            n_sub=n_sub,
+            hash_interval=self.hash_interval,
+            enable_sleep=1 if self.enable_sleep else 0,
+            sleep_calm_ticks=self.sleep_calm_ticks,
+            n_b=N_b,
+            n_c=N_c,
+            n_box=N_box,
+            has_aniso=has_aniso,
+            n_sc=N_sc,
+            dt_sub=dt_sub,
+            dt_wrench=dt_tot * float(n_steps_i),
+            inv_cell_size=self.inv_cell_size,
+            gx=self.gravity[0],
+            gy=self.gravity[1],
+            gz=self.gravity[2],
+            e_star=self.E_star,
+            g_star=self.G_star,
+            beta_e=self.beta_e,
+            mu_pp=self.mu,
+            mu_roll=self.mu_roll,
+            e_star_wall=self.E_star_wall,
+            mu_wall=self.mu_wall,
+            sleep_wake_v=self.sleep_wake_v,
+            linear_damp=self.linear_damp,
+            angular_damp=self.angular_damp,
+            max_speed=self.max_speed,
+            sleep_v=self.sleep_v_thresh,
+            sleep_w=self.sleep_w_thresh,
+            sleep_a=self.sleep_a_thresh,
+            body_mu=float(body_mu),
+            body_restitution=float(body_restitution),
+            body_k=k_u,
+            body_c=c_u,
+            strip_mu=float(strip_mu),
+            radii=_u64(self.radii),
+            mass=_u64(self.mass),
+            x=_u64(self.x),
+            sleep_ref_x=_u64(self._sleep_ref_pos),
+            v=_u64(self.v),
+            omega=_u64(self.omega),
+            q=_u64(self.q),
+            f_buf=_u64(self._f),
+            tau_buf=_u64(self._tau),
+            cell_head=_u64(self._cell_head),
+            cell_next=_u64(self._cell_next),
+            cell_coord=_u64(self._cell_coord),
+            awake=_u64(self._awake),
+            wake_next=_u64(self._wake_next),
+            calm_steps=_u64(self._calm_steps),
+            sdf_buf=_u64(self._sdf_buf),
+            body_x=_u64(bx),
+            body_v=_u64(bv),
+            body_r=_u64(br),
+            body_m=_u64(bm),
+            cap_a=_u64(ca),
+            cap_b=_u64(cb),
+            cap_r=_u64(cr),
+            cap_owner=_u64(co),
+            box_p=_u64(bp),
+            box_q=_u64(bq),
+            box_h=_u64(bh),
+            box_owner=_u64(bo),
+            box_aniso_mu=_u64(ba),
+            sc_a=_u64(sc_a),
+            sc_b=_u64(sc_b),
+            sc_r=_u64(sc_r),
+            sc_oa=_u64(sc_oa),
+            sc_ob=_u64(sc_ob),
+            sc_u0=_u64(sc_u0),
+            sc_u1=_u64(sc_u1),
+            strip_aabb=_u64(strip_aabb),
+            body_wrench=_u64(wrench),
+        )
+        self._rust_driver.step_many(params, n_steps_i, device=self.device)
+        return wrench
+
     def step(
         self,
         dt: float | None = None,
@@ -2647,6 +4457,26 @@ class GranularDemGpuSolver:
         body_c: float | None = None,
         wrench_out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
+        if self._rust_driver is not None:
+            return self.step_many(
+                1,
+                dt=dt,
+                substeps=substeps,
+                body_x=body_x,
+                body_v=body_v,
+                body_radii=body_radii,
+                body_mass=body_mass,
+                capsules=capsules,
+                boxes=boxes,
+                box_aniso_mu=box_aniso_mu,
+                strip_capsules=strip_capsules,
+                strip_mu=strip_mu,
+                body_mu=body_mu,
+                body_restitution=body_restitution,
+                body_k=body_k,
+                body_c=body_c,
+                wrench_out=wrench_out,
+            )
         dt_tot = float(self.dt if dt is None else dt)
         if dt_tot <= 0.0:
             return None
@@ -2683,7 +4513,7 @@ class GranularDemGpuSolver:
                     sc_ob = torch.as_tensor(raw_ob, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
                     sc_u0 = torch.as_tensor(raw_u0, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
                     sc_u1 = torch.as_tensor(raw_u1, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
-                    r_max_st = float(self.radii.max().item()) if self.N > 0 else 0.01
+                    r_max_st = self._r_max
                     pad_s = sc_r.max() + 1.5 * r_max_st
                     s_lo = torch.minimum(sc_a, sc_b).amin(dim=1) - pad_s
                     s_hi = torch.maximum(sc_a, sc_b).amax(dim=1) + pad_s
@@ -2704,7 +4534,10 @@ class GranularDemGpuSolver:
         k_u = float(body_k) if body_k is not None else -1.0
         c_u = float(body_c) if body_c is not None else -1.0
 
+        en_sleep_int = 1 if self.enable_sleep else 0
         for _ in range(n_sub):
+            if self.enable_sleep:
+                self._wake_next.zero_()
             self._mod.launch(
                 'dem_clear_hash_kernel',
                 (h_blocks, 1, 1), (self.BLOCK_THREADS, 1, 1),
@@ -2729,8 +4562,10 @@ class GranularDemGpuSolver:
                     cs(self.E_star), cs(self.G_star), cs(self.beta_e),
                     cs(self.mu), cs(self.mu_roll),
                     cs(self.E_star_wall), cs(self.mu_wall),
+                    ctypes.c_int(en_sleep_int), cs(self.sleep_wake_v),
+                    _ptr(self._awake), _ptr(self._wake_next),
                     _ptr(self.radii), _ptr(self.mass),
-                    _ptr(self.x), _ptr(self.v), _ptr(self.omega),
+                    _ptr(self.x), _ptr(self._sleep_ref_pos), _ptr(self.v), _ptr(self.omega),
                     _ptr(self._cell_head), _ptr(self._cell_next), _ptr(self._cell_coord),
                     _ptr(self._sdf_buf), _ptr(self._f), _ptr(self._tau),
                 ],
@@ -2741,6 +4576,9 @@ class GranularDemGpuSolver:
                 [
                     ctypes.c_int(self.batch), ctypes.c_int(self.N),
                     cs(dt_sub), cs(self.linear_damp), cs(self.angular_damp), cs(self.max_speed),
+                    cs(self.sleep_v_thresh), cs(self.sleep_w_thresh), cs(self.sleep_a_thresh),
+                    ctypes.c_int(en_sleep_int), ctypes.c_int(self.sleep_calm_ticks),
+                    _ptr(self._awake), _ptr(self._wake_next), _ptr(self._calm_steps),
                     _ptr(self.radii), _ptr(self.mass),
                     _ptr(self._f), _ptr(self._tau),
                     _ptr(self.x), _ptr(self.v), _ptr(self.omega), _ptr(self.q),
@@ -2821,6 +4659,10 @@ class MlsMpmSoilGpuSolver:
         enable_domain_walls: bool = True,
         gravity: tuple[float, float, float] | None = None,
         quaternion_seed: int = 123,
+        use_rust_driver: bool = True,
+        use_g2p2g: bool = True,
+        use_sparse_grid: bool = True,
+        spatial_sort: bool = False,
         device: str | torch.device = 'cuda',
         dtype: torch.dtype = torch.float32,
     ):
@@ -2897,26 +4739,72 @@ class MlsMpmSoilGpuSolver:
         self.vc = torch.zeros((self.batch, self.N), device=self.device, dtype=self.dtype)
         self._grid_m = torch.zeros((self.batch, self.G), device=self.device, dtype=self.dtype)
         self._grid_v = torch.zeros((self.batch, self.G, 3), device=self.device, dtype=self.dtype)
+        self.use_g2p2g = bool(use_g2p2g) and self.N > 0
+        self.use_sparse_grid = bool(use_sparse_grid) and bool(use_rust_driver) and self.N > 0
+        if self.use_g2p2g:
+            self._grid_m_b: torch.Tensor | None = torch.zeros((self.batch, self.G), device=self.device, dtype=self.dtype)
+            self._grid_v_b: torch.Tensor | None = torch.zeros((self.batch, self.G, 3), device=self.device, dtype=self.dtype)
+        else:
+            self._grid_m_b = None
+            self._grid_v_b = None
+        if self.use_sparse_grid:
+            self._grid_mv_a: torch.Tensor | None = torch.zeros((self.batch, self.G, 4), device=self.device, dtype=self.dtype)
+            self._grid_mv_b: torch.Tensor | None = torch.zeros((self.batch, self.G, 4), device=self.device, dtype=self.dtype)
+            self._active_cells_a: torch.Tensor | None = torch.zeros((self.batch, self.G), device=self.device, dtype=torch.int32)
+            self._active_cells_b: torch.Tensor | None = torch.zeros((self.batch, self.G), device=self.device, dtype=torch.int32)
+            self._active_count_a: torch.Tensor | None = torch.zeros((self.batch,), device=self.device, dtype=torch.int32)
+            self._active_count_b: torch.Tensor | None = torch.zeros((self.batch,), device=self.device, dtype=torch.int32)
+        else:
+            self._grid_mv_a = None
+            self._grid_mv_b = None
+            self._active_cells_a = None
+            self._active_cells_b = None
+            self._active_count_a = None
+            self._active_count_b = None
         self.diag_counters = torch.zeros((len(self.DIAG_COUNTER_NAMES),), device=self.device, dtype=torch.int32)
+
+        if spatial_sort and self.N > 0:
+            self.sort_particles_spatial()
 
         use_fp64 = self.dtype == torch.float64
         src, sdf_vals = _generate_mpm_cuda_source(self.world, use_fp64)
         self._sdf_buf = torch.tensor(sdf_vals, device=self.device, dtype=self.dtype)
         self._mod = _compile_continuum_module(
             src,
-            'fg_mpm_dp_v8',
+            'fg_mpm_dp_v11',
             use_fp64=use_fp64,
             kernel_names=(
                 'mpm_clear_grid_kernel',
                 'mpm_p2g_kernel',
                 'mpm_grid_update_kernel',
                 'mpm_g2p_kernel',
+                'mpm_g2p2g_kernel',
+                'mpm_p2g_sparse_kernel',
+                'mpm_g2p2g_sparse_kernel',
+                'mpm_grid_update_and_clear_prev_kernel',
+                'mpm_g2p_sparse_kernel',
                 'mpm_tall_wheel_contact_kernel',
                 'mpm_strip_capsule_contact_kernel',
                 'mpm_couple_particles_kernel',
             ),
         )
         self._c_scalar = ctypes.c_double if use_fp64 else ctypes.c_float
+        self._use_rust_driver = bool(use_rust_driver)
+        self._rust_driver = None
+        if self._use_rust_driver:
+            try:
+                from flexgraph.rust_core import RustMpmGpuDriver, is_rust_terrain_gpu_available
+
+                if is_rust_terrain_gpu_available():
+                    dev_ord = int(self.device.index or 0)
+                    self._rust_driver = RustMpmGpuDriver(
+                        src,
+                        f'fg_mpm_dp_v11_{"f64" if use_fp64 else "f32"}',
+                        is_fp64=use_fp64,
+                        device_ordinal=dev_ord,
+                    )
+            except Exception:
+                self._rust_driver = None
 
     @property
     def particle_pos(self) -> torch.Tensor:
@@ -2940,7 +4828,42 @@ class MlsMpmSoilGpuSolver:
         self.vc.zero_()
         self._grid_m.zero_()
         self._grid_v.zero_()
+        if self._grid_m_b is not None:
+            self._grid_m_b.zero_()
+        if self._grid_v_b is not None:
+            self._grid_v_b.zero_()
+        if self._grid_mv_a is not None:
+            self._grid_mv_a.zero_()
+        if self._grid_mv_b is not None:
+            self._grid_mv_b.zero_()
+        if self._active_count_a is not None:
+            self._active_count_a.zero_()
+        if self._active_count_b is not None:
+            self._active_count_b.zero_()
         self.diag_counters.zero_()
+
+    def sort_particles_spatial(self) -> None:
+        """Opt-in 4x4x4 tile spatial reorder on GPU to improve P2G/G2P L2 locality.
+
+        Copies reordered arrays back in-place so CUDA Graph device pointers remain valid.
+        """
+        if self.N <= 1:
+            return
+        ox, oy, oz = self.grid_origin
+        tx = torch.floor((self.x[..., 0] - ox) * self.inv_dx).clamp(0, max(self.nx - 1, 0)).to(torch.int64) >> 2
+        ty = torch.floor((self.x[..., 1] - oy) * self.inv_dx).clamp(0, max(self.ny - 1, 0)).to(torch.int64) >> 2
+        tz = torch.floor((self.x[..., 2] - oz) * self.inv_dx).clamp(0, max(self.nz - 1, 0)).to(torch.int64) >> 2
+        ny_t = max((self.ny + 3) >> 2, 1)
+        nz_t = max((self.nz + 3) >> 2, 1)
+        keys = (tx * ny_t + ty) * nz_t + tz
+        order = torch.argsort(keys, dim=1)
+        idx3 = order.unsqueeze(-1).expand(-1, -1, 3)
+        idx9 = order.unsqueeze(-1).expand(-1, -1, 9)
+        self.x.copy_(torch.gather(self.x, 1, idx3))
+        self.v.copy_(torch.gather(self.v, 1, idx3))
+        self.C.copy_(torch.gather(self.C, 1, idx9))
+        self.F.copy_(torch.gather(self.F, 1, idx9))
+        self.vc.copy_(torch.gather(self.vc, 1, order))
 
     def reset_diagnostics(self) -> None:
         """Zero GPU diagnostic counters without modifying simulation state (zero host sync)."""
@@ -2959,6 +4882,20 @@ class MlsMpmSoilGpuSolver:
         self.grid_origin = (ox + float(delta_xyz[0]), oy + float(delta_xyz[1]), oz + float(delta_xyz[2]))
         self._grid_m.zero_()
         self._grid_v.zero_()
+        if self._grid_m_b is not None:
+            self._grid_m_b.zero_()
+        if self._grid_v_b is not None:
+            self._grid_v_b.zero_()
+        if self._grid_mv_a is not None:
+            self._grid_mv_a.zero_()
+        if self._grid_mv_b is not None:
+            self._grid_mv_b.zero_()
+        if self._active_count_a is not None:
+            self._active_count_a.zero_()
+        if self._active_count_b is not None:
+            self._active_count_b.zero_()
+        if self._rust_driver is not None:
+            self._rust_driver.invalidate_graph()
         return self.grid_origin
 
     def reset_envs(self, env_mask: torch.Tensor | Sequence[bool] | None) -> None:
@@ -3075,6 +5012,207 @@ class MlsMpmSoilGpuSolver:
         self._mod.launch('mpm_couple_particles_kernel', (blocks, 1, 1), (self.BLOCK_THREADS, 1, 1), args)
         return wrench
 
+    def step_many(
+        self,
+        n_steps: int,
+        dt: float | None = None,
+        *,
+        substeps: int | None = None,
+        body_x: torch.Tensor | None = None,
+        body_v: torch.Tensor | None = None,
+        body_radii: torch.Tensor | None = None,
+        body_mass: torch.Tensor | None = None,
+        capsules: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        boxes: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        box_aniso_mu: torch.Tensor | None = None,
+        strip_capsules: tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+        ] | None = None,
+        strip_mu: float = 0.25,
+        body_mu: float = 0.6,
+        body_restitution: float = 0.0,
+        body_k: float | None = None,
+        body_c: float | None = None,
+        wrench_out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Advance `n_steps` MLS-MPM frames via Rust ping-pong G2P2G CUDA Graph (or legacy fallback)."""
+        n_steps_i = int(n_steps)
+        if n_steps_i <= 0:
+            return wrench_out
+        if self._rust_driver is None:
+            out = None
+            w_acc = None
+            for _ in range(n_steps_i):
+                out = self.step(
+                    dt=dt,
+                    substeps=substeps,
+                    body_x=body_x,
+                    body_v=body_v,
+                    body_radii=body_radii,
+                    body_mass=body_mass,
+                    capsules=capsules,
+                    boxes=boxes,
+                    box_aniso_mu=box_aniso_mu,
+                    strip_capsules=strip_capsules,
+                    strip_mu=strip_mu,
+                    body_mu=body_mu,
+                    body_restitution=body_restitution,
+                    body_k=body_k,
+                    body_c=body_c,
+                    wrench_out=wrench_out,
+                )
+                if out is not None:
+                    w_acc = out.clone() if w_acc is None else (w_acc + out)
+            if w_acc is not None:
+                w_acc.mul_(1.0 / float(n_steps_i))
+                if wrench_out is not None:
+                    wrench_out.copy_(w_acc)
+                    return wrench_out
+                return w_acc
+            return out
+
+        dt_tot = float(self.dt if dt is None else dt)
+        if dt_tot <= 0.0:
+            return None
+        n_sub = max(1, int(self.substeps if substeps is None else substeps))
+        dt_sub = dt_tot / float(n_sub)
+
+        wrench: torch.Tensor | None = None
+        N_b = N_c = N_box = has_aniso = N_sc = 0
+        bx = bv = br = bm = ca = cb = cr = co = bp = bq = bh = bo = ba = None
+        box_aabb = strip_aabb = None
+        sc_a = sc_b = sc_r = sc_oa = sc_ob = sc_u0 = sc_u1 = None
+        if body_x is not None and body_v is not None and body_radii is not None and body_mass is not None:
+            bx, bv, br, bm, N_b, N_c, ca, cb, cr, co = _prepare_body_inputs(
+                self.batch, self.device, self.dtype, body_x, body_v, body_radii, body_mass, capsules
+            )
+            N_box, bp, bq, bh, bo = _prepare_box_inputs(self.batch, self.device, self.dtype, boxes)
+            has_aniso, ba = _prepare_box_aniso_inputs(self.batch, self.device, self.dtype, N_box, box_aniso_mu)
+            if has_aniso and N_box > 0 and bp is not None and bh is not None:
+                pad_b = bh.sum(dim=-1).max() + 0.35 * self.dx
+                b_lo = bp.amin(dim=1) - pad_b
+                b_hi = bp.amax(dim=1) + pad_b
+                box_aabb = torch.cat((b_lo, b_hi), dim=-1).contiguous()
+            if strip_capsules is not None:
+                raw_a, raw_b, raw_r, raw_oa, raw_ob, raw_u0, raw_u1 = strip_capsules
+                sc_a = torch.as_tensor(raw_a, device=self.device, dtype=self.dtype)
+                sc_b = torch.as_tensor(raw_b, device=self.device, dtype=self.dtype)
+                if sc_a.ndim == 2:
+                    sc_a = sc_a[None].expand(self.batch, -1, 3)
+                if sc_b.ndim == 2:
+                    sc_b = sc_b[None].expand(self.batch, -1, 3)
+                sc_a = sc_a.contiguous()
+                sc_b = sc_b.contiguous()
+                N_sc = int(sc_a.shape[1])
+                if N_sc > 0:
+                    sc_r = torch.as_tensor(raw_r, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    sc_oa = torch.as_tensor(raw_oa, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
+                    sc_ob = torch.as_tensor(raw_ob, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
+                    sc_u0 = torch.as_tensor(raw_u0, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    sc_u1 = torch.as_tensor(raw_u1, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    pad_s = sc_r.max() + 0.30 * self.dx
+                    s_lo = torch.minimum(sc_a, sc_b).amin(dim=1) - pad_s
+                    s_hi = torch.maximum(sc_a, sc_b).amax(dim=1) + pad_s
+                    strip_aabb = torch.cat((s_lo, s_hi), dim=-1).contiguous()
+            if wrench_out is not None:
+                wrench = wrench_out
+            else:
+                wrench = torch.zeros((self.batch, N_b, 6), device=self.device, dtype=self.dtype)
+
+        if self.batch * self.N == 0:
+            return wrench
+
+        from flexgraph.rust_core import _FgMpmGpuStepParams
+
+        def _u64(t: torch.Tensor | None) -> int:
+            return 0 if t is None else int(t.data_ptr())
+
+        k_u = float(body_k) if body_k is not None else -1.0
+        c_u = float(body_c) if body_c is not None else -1.0
+        ox, oy, oz = self.grid_origin
+        params = _FgMpmGpuStepParams(
+            batch=self.batch,
+            n_particles=self.N,
+            nx=self.nx,
+            ny=self.ny,
+            nz=self.nz,
+            n_sub=n_sub,
+            enable_domain_walls=1 if self.enable_domain_walls else 0,
+            use_g2p2g=1 if self.use_g2p2g else 0,
+            n_b=N_b,
+            n_c=N_c,
+            n_box=N_box,
+            has_aniso=has_aniso,
+            n_sc=N_sc,
+            use_sparse=1 if self.use_sparse_grid else 0,
+            ox=ox,
+            oy=oy,
+            oz=oz,
+            dx=self.dx,
+            inv_dx=self.inv_dx,
+            dt_sub=dt_sub,
+            dt_wrench=dt_tot * float(n_steps_i),
+            p_mass=self.p_mass,
+            p_vol0=self.p_vol0,
+            mu=self.mu,
+            lam=self.lam,
+            alpha_dp=self.alpha_dp,
+            cohesion=self.cohesion,
+            gx=self.gravity[0],
+            gy=self.gravity[1],
+            gz=self.gravity[2],
+            grid_damp=self.grid_damp,
+            sdf_mu=self.sdf_mu,
+            sdf_margin=self.sdf_margin,
+            body_mu=float(body_mu),
+            body_restitution=float(body_restitution),
+            body_k=k_u,
+            body_c=c_u,
+            strip_mu=float(strip_mu),
+            x=_u64(self.x),
+            v=_u64(self.v),
+            c_mat=_u64(self.C),
+            f_mat=_u64(self.F),
+            vc=_u64(self.vc),
+            grid_m_a=_u64(self._grid_m),
+            grid_v_a=_u64(self._grid_v),
+            grid_m_b=_u64(self._grid_m_b),
+            grid_v_b=_u64(self._grid_v_b),
+            grid_mv_a=_u64(self._grid_mv_a),
+            grid_mv_b=_u64(self._grid_mv_b),
+            active_cells_a=_u64(self._active_cells_a),
+            active_cells_b=_u64(self._active_cells_b),
+            active_count_a=_u64(self._active_count_a),
+            active_count_b=_u64(self._active_count_b),
+            diag_counters=_u64(self.diag_counters),
+            sdf_buf=_u64(self._sdf_buf),
+            body_x=_u64(bx),
+            body_v=_u64(bv),
+            body_r=_u64(br),
+            body_m=_u64(bm),
+            cap_a=_u64(ca),
+            cap_b=_u64(cb),
+            cap_r=_u64(cr),
+            cap_owner=_u64(co),
+            box_p=_u64(bp),
+            box_q=_u64(bq),
+            box_h=_u64(bh),
+            box_owner=_u64(bo),
+            box_aniso_mu=_u64(ba),
+            box_aabb=_u64(box_aabb),
+            sc_a=_u64(sc_a),
+            sc_b=_u64(sc_b),
+            sc_r=_u64(sc_r),
+            sc_oa=_u64(sc_oa),
+            sc_ob=_u64(sc_ob),
+            sc_u0=_u64(sc_u0),
+            sc_u1=_u64(sc_u1),
+            strip_aabb=_u64(strip_aabb),
+            body_wrench=_u64(wrench),
+        )
+        self._rust_driver.step_many(params, n_steps_i, device=self.device)
+        return wrench
+
     def step(
         self,
         dt: float | None = None,
@@ -3098,6 +5236,26 @@ class MlsMpmSoilGpuSolver:
         wrench_out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Advance MLS-MPM soil state via P2G -> Grid Update (SDF + Coupling) -> G2P (Particle Tire & Virtual-Work Strip Coupling)."""
+        if self._rust_driver is not None:
+            return self.step_many(
+                1,
+                dt=dt,
+                substeps=substeps,
+                body_x=body_x,
+                body_v=body_v,
+                body_radii=body_radii,
+                body_mass=body_mass,
+                capsules=capsules,
+                boxes=boxes,
+                box_aniso_mu=box_aniso_mu,
+                strip_capsules=strip_capsules,
+                strip_mu=strip_mu,
+                body_mu=body_mu,
+                body_restitution=body_restitution,
+                body_k=body_k,
+                body_c=body_c,
+                wrench_out=wrench_out,
+            )
         dt_tot = float(self.dt if dt is None else dt)
         if dt_tot <= 0.0:
             return None

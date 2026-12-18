@@ -173,7 +173,7 @@ def pack_beam_matrix(mat:torch.Tensor)->torch.Tensor:
     ),dim=-1).contiguous()
 
 class GPUCore:
-    def __init__(self,count=1,batch=1,dt=.00025,device='cuda',dtype=torch.float64,sofa_mass_compat=False,legacy_rolling=False,yaw_motor_speed=None,ground_contact=True,budget=False,strain_jacobian=False,plate_solver='legacy',inputs_dir=None,hardware=None,elements_per_strip=None,tangent_interval=1):
+    def __init__(self,count=1,batch=1,dt=.00025,device='cuda',dtype=torch.float64,sofa_mass_compat=False,legacy_rolling=False,yaw_motor_speed=None,ground_contact=True,budget=False,strain_jacobian=False,plate_solver='legacy',inputs_dir=None,hardware=None,elements_per_strip=None,tangent_interval=1,world_fixed_inertia=False):
         if count<1 or batch<1 or not 0<dt<=.002:raise ValueError('Invalid topology/time step')
         if plate_solver not in ('legacy','segment_lu','fused_cuda'):raise ValueError('Invalid plate solver')
         if int(tangent_interval)<1:raise ValueError('tangent_interval must be >= 1')
@@ -183,6 +183,7 @@ class GPUCore:
         self.sofa_mass_compat=sofa_mass_compat
         self.legacy_rolling=legacy_rolling or sofa_mass_compat
         self.ground_contact=bool(ground_contact)
+        self.world_fixed_inertia=bool(world_fixed_inertia)
         self.budget_enabled=bool(budget)
         self.strain_jacobian=bool(strain_jacobian)
         if self.tangent_interval>1 and (plate_solver!='segment_lu' or self.strain_jacobian or self.budget_enabled):
@@ -206,6 +207,8 @@ class GPUCore:
             self.tendon_stiffness=float(getattr(hardware,'tendon_stiffness_n_m',2000.0))
             self.tendon_damping=float(getattr(hardware,'tendon_damping_ns_m',0.5))
             self.tendon_y_m=float(getattr(hardware,'tendon_y_m',0.0285))
+            self.tendon_rest_base=float(getattr(hardware,'tendon_rest_base_m',0.101))
+            self.wheel_radius=float(getattr(hardware,'wheel_radius_m',0.018))
             self.contact_model=str(getattr(hardware,'contact_model','kelvin'))
             self.implicit_contact=bool(getattr(hardware,'implicit_contact',False))
             self.ground_kn=float(getattr(hardware,'ground_kn_n_m',5000.0))
@@ -240,6 +243,7 @@ class GPUCore:
             self.tendon_crank_mode=False
             self.horn_radius=.0235;self.guide_dist=.035;self.tendon_slack=0.
             self.tendon_stiffness=2000.;self.tendon_damping=.5;self.tendon_y_m=.0285
+            self.tendon_rest_base=0.101;self.wheel_radius=0.018
             self.contact_model='kelvin';self.implicit_contact=False
             self.ground_kn=5000.;self.ground_cn=8.
             self.ground_hc_k=1.6e5;self.ground_hc_alpha=3.5;self.ground_soil_exp=1.5
@@ -274,6 +278,12 @@ class GPUCore:
         self.env_terrain[:,2]=self.ground_soil_unload_ratio
         self.env_terrain[:,3]=self.ground_rut_lat_k
         self.env_terrain[:,4]=self.wheel_mu_lat_ratio
+        # Optional per-plate heterogeneous terrain override: [roll, hc_k, unload_r, rut_lat_k, mu_lat_r, mu, wave_amp, wave_kx, wave_ky]
+        self.plate_terrain=torch.zeros((batch,2*count,9),device=self.device,dtype=dtype)
+        self.use_plate_terrain=torch.zeros((batch,),device=self.device,dtype=torch.bool)
+        # Optional parametric compound geometric obstacle field: (B, 16)
+        # Slot 0: [h0, x_start, x_end, steep_k]; Slots 1..3: [h_i, cx_i, cy_i, inv_2r_i_sq]
+        self.obs_field=torch.zeros((batch,16),device=self.device,dtype=dtype)
         # Per-env contact/tendon/gearbox dynamics: [backlash, static_mu_r, patch_r, capstan_mt, slack, yaw_sf, sv_db, clutch_drag_nm]
         self.env_dynamics=torch.empty((batch,8),device=self.device,dtype=dtype)
         self.env_dynamics[:,0]=self.ratchet_backlash
@@ -372,6 +382,10 @@ class GPUCore:
         self.plate_dofs=(self.nodes[:,[0,-1],None]*6+torch.arange(6,device=self.device)).reshape(self.S,12)
         self.scatter_mat=(self.plate_dofs[:,:,None]*(self.P*6)+self.plate_dofs[:,None,:]).reshape(-1)
         self.gravity=torch.zeros_like(self.v);self.gravity[...,2]=-9.81
+        self._gravity_z=-9.81
+        self._gravity_id=id(self.gravity)
+        self._gravity_ver=self.gravity._version
+        self._captured_gravity_z=None
         self.connector_arm=self.tensor([-.058,0.,-.0010452742534])
         self.plate_inertia_diag=self.tensor([.0016,.0009,.0009])*.28
         self.plate_inertia=torch.diag(self.plate_inertia_diag)
@@ -386,8 +400,8 @@ class GPUCore:
         if plate_solver=='fused_cuda':
             if self.device.type!='cuda' or self.dtype!=torch.float64:
                 raise ValueError('fused_cuda requires CUDA float64')
-            if self.strain_jacobian or self.legacy_rolling or self.sofa_mass_compat or self.budget_enabled:
-                raise ValueError('fused_cuda supports standard implicit-stiction non-budget physics')
+            if self.strain_jacobian or self.legacy_rolling or self.sofa_mass_compat or self.budget_enabled or self.world_fixed_inertia:
+                raise ValueError('fused_cuda supports standard implicit-stiction rotating-inertia non-budget physics')
             from serpworm.physics.fused_cuda import get_extension
             self._fused_ext=get_extension()
             self._nodes_i32=self.nodes.to(torch.int32).contiguous()
@@ -406,20 +420,49 @@ class GPUCore:
 
     def tensor(self,x,dtype=None):return torch.as_tensor(x,device=self.device,dtype=dtype or self.dtype)
 
-    def ground_height_and_normal(self,xy):
-        """Evaluate per-env ground height z_g(x,y) and local unit normal up_g(x,y) for xy shape (B, ..., 2)."""
+    def ground_height_and_normal(self,xy,*,use_plate_geom=False):
+        """Evaluate per-env (or per-plate when use_plate_geom=True) ground height z_g(x,y) and unit normal up_g(x,y)."""
         shape_b=(self.batch,)+(1,)*(xy.ndim-2)
         sx=self.ground_geom[:,0].reshape(shape_b)
         sy=self.ground_geom[:,1].reshape(shape_b)
         amp=self.ground_geom[:,2].reshape(shape_b)
         kx=self.ground_geom[:,3].reshape(shape_b)
         ky=self.ground_geom[:,4].reshape(shape_b)
+        if use_plate_geom and xy.ndim==4 and xy.shape[1]==self.P:
+            pt_mask=self.use_plate_terrain[:,None,None]
+            amp=torch.where(pt_mask,self.plate_terrain[:,:,6:7],amp)
+            kx=torch.where(pt_mask,self.plate_terrain[:,:,7:8],kx)
+            ky=torch.where(pt_mask,self.plate_terrain[:,:,8:9],ky)
         wx=xy[...,0];wy=xy[...,1]
         s_x=torch.sin(kx*wx);c_x=torch.cos(kx*wx)
         s_y=torch.sin(ky*wy);c_y=torch.cos(ky*wy)
         z_g=sx*wx+sy*wy+amp*s_x*c_y
         dz_dx=sx+amp*kx*c_x*c_y
         dz_dy=sy-amp*ky*s_x*s_y
+        obs=self.obs_field
+        h0=obs[:,0].reshape(shape_b)
+        xs0=obs[:,1].reshape(shape_b)
+        xe0=obs[:,2].reshape(shape_b)
+        sk0=obs[:,3].reshape(shape_b)
+        act0=(h0!=0.0)&(sk0>0.0)
+        u1=(sk0*(xs0-wx)).clamp(-30.0,30.0)
+        s1=torch.sigmoid(u1)
+        u2=(sk0*(xe0-wx)).clamp(-30.0,30.0)
+        s2=torch.where(xe0>-1e3,torch.sigmoid(u2),torch.zeros_like(s1))
+        z_g=z_g+torch.where(act0,h0*(s1-s2),torch.zeros_like(z_g))
+        dz_dx=dz_dx+torch.where(act0,-sk0*h0*(s1*(1.0-s1)-s2*(1.0-s2)),torch.zeros_like(dz_dx))
+        for slot in (1,2,3):
+            hi=obs[:,slot*4+0].reshape(shape_b)
+            cxi=obs[:,slot*4+1].reshape(shape_b)
+            cyi=obs[:,slot*4+2].reshape(shape_b)
+            inv2r2=obs[:,slot*4+3].reshape(shape_b)
+            dx=wx-cxi;dy=wy-cyi
+            arg=(dx*dx+dy*dy)*inv2r2
+            acti=(hi!=0.0)&(inv2r2>0.0)&(arg<20.0)
+            he=torch.where(acti,hi*torch.exp(-arg.clamp(0.0,20.0)),torch.zeros_like(z_g))
+            z_g=z_g+he
+            dz_dx=dz_dx-2.0*inv2r2*dx*he
+            dz_dy=dz_dy-2.0*inv2r2*dy*he
         up_raw=torch.stack((-dz_dx,-dz_dy,torch.ones_like(z_g)),dim=-1)
         return z_g,unit(up_raw)
 
@@ -533,7 +576,7 @@ class GPUCore:
         delta=x[:,1::2,None,:3]+br-x[:,0::2,None,:3]-ar;length=norm(delta);direction=delta/length.clamp_min(1e-15)
         va=v[:,0::2,None,:3]+cross(v[:,0::2,None,3:].expand_as(ar),ar);vb=v[:,1::2,None,:3]+cross(v[:,1::2,None,3:].expand_as(br),br)
         env_slack=self.env_dynamics[:,4:5,None]
-        rest=(.101+env_slack)-takeup.reshape(self.batch,self.count,2).repeat_interleave(2,-1)
+        rest=(self.tendon_rest_base+env_slack)-takeup.reshape(self.batch,self.count,2).repeat_interleave(2,-1)
         extension=length[...,0]-rest;speed=((vb-va)*direction).sum(-1)
         cap_mt_t=cap_mt[:,:,None]
         c_eff=self.tendon_damping+12.0*cap_mt_t
@@ -570,41 +613,43 @@ class GPUCore:
         self.internal_torque=(cross(self.x[...,:3],f[...,:3])+f[...,3:]).sum(1)
         if self.budget_enabled:self.last_internal_load=f.clone()
         axle=R[...,1];up0=torch.zeros_like(axle);up0[...,2]=1
-        rim=-.018*unit(up0-axle*axle[...,2:])
+        rim=-self.wheel_radius*unit(up0-axle*axle[...,2:])
         offset=rotate(q[...,None,:].expand(-1,-1,2,-1),self.mounts.expand(self.batch,-1,-1,-1))
         arm=offset+rim[...,None,:]
         velocity=v[...,None,:3]+cross(v[...,None,3:].expand_as(offset),arm)
         contact_pos=x[...,None,:3]+arm
-        z_g,up_g=self.ground_height_and_normal(contact_pos[...,:2])
+        z_g,up_g=self.ground_height_and_normal(contact_pos[...,:2],use_plate_geom=True)
         penetration=(z_g-contact_pos[...,2])*up_g[...,2]
         axle_w=axle[:,:,None,:].expand_as(up_g)
         forward=unit(cross(up_g,axle_w));lateral=cross(up_g,forward)
         vn=(velocity*up_g).sum(-1)
         basis=torch.stack((forward,lateral),-2)
         tangent_v=torch.einsum('bpskc,bpsc->bpsk',basis,velocity);original_mem=torch.einsum('bpskc,bpsc->bpsk',basis,self.memory)
-        inertia=.5*self.wheel_mass_kg*.018**2
-        w_roll=self.env_terrain[:,0:1,None]
-        hc_k=self.env_terrain[:,1:2,None]
-        unload_r=self.env_terrain[:,2:3,None]
-        rut_lat_k=self.env_terrain[:,3:4,None]
-        mu_lat_r=self.env_terrain[:,4:5,None]
+        inertia=.5*self.wheel_mass_kg*(self.wheel_radius**2)
+        pt_mask=self.use_plate_terrain[:,None,None]
+        w_roll=torch.where(pt_mask,self.plate_terrain[:,:,0:1],self.env_terrain[:,0:1,None])
+        hc_k=torch.where(pt_mask,self.plate_terrain[:,:,1:2],self.env_terrain[:,1:2,None])
+        unload_r=torch.where(pt_mask,self.plate_terrain[:,:,2:3],self.env_terrain[:,2:3,None])
+        rut_lat_k=torch.where(pt_mask,self.plate_terrain[:,:,3:4],self.env_terrain[:,3:4,None])
+        mu_lat_r=torch.where(pt_mask,self.plate_terrain[:,:,4:5],self.env_terrain[:,4:5,None])
+        mu_eff=torch.where(pt_mask,self.plate_terrain[:,:,5:6],self.wheel_mu)
         if self.contact_model_id==0 and not self.implicit_contact:
             active=(penetration>0)&self.ground_contact
             normal=torch.where(active,(self.ground_kn*penetration-self.ground_cn*vn).clamp_min(0),0.)
             if self.legacy_rolling:
-                mem=original_mem;gain=2000*h+8
-                resistance=torch.minimum(w_roll*normal*.018+2e-6*self.spin,inertia*self.spin/h)
+                mem=original_mem;gain=2000*h+8;wrad=self.wheel_radius
+                resistance=torch.minimum(w_roll*normal*wrad+2e-6*self.spin,inertia*self.spin/h)
                 base=-2000*mem-gain*tangent_v
-                omega=((self.spin-h*(.018*base[...,0]+resistance)/inertia)/(1+h*.018**2*gain/inertia)).clamp_min(0)
-                tang=base.clone();tang[...,0]+=gain*.018*omega
-                mag=norm(tang);cap=self.wheel_mu*normal;sliding=mag[...,0]>cap
+                omega=((self.spin-h*(wrad*base[...,0]+resistance)/inertia)/(1+h*(wrad**2)*gain/inertia)).clamp_min(0)
+                tang=base.clone();tang[...,0]+=gain*wrad*omega
+                mag=norm(tang);cap=mu_eff*normal;sliding=mag[...,0]>cap
                 tang=tang*torch.minimum(torch.ones_like(mag),cap[...,None]/mag.clamp_min(1e-15))
-                free=self.spin-h*(.018*tang[...,0]+resistance)/inertia;omega=free.clamp_min(0)
+                free=self.spin-h*(wrad*tang[...,0]+resistance)/inertia;omega=free.clamp_min(0)
                 reaction=inertia*(omega-free)/h-resistance
-                slip=tangent_v.clone();slip[...,0]-=.018*omega
+                slip=tangent_v.clone();slip[...,0]-=wrad*omega
                 mem=torch.where(sliding[...,None],-(tang+8*slip)/2000,mem+h*slip)
             else:
-                tang,omega,mem,reaction,slip=implicit_wheel_contact(tangent_v,self.spin,original_mem,normal,h,mu=self.wheel_mu,rolling=w_roll,wheel_mass=self.wheel_mass_kg)
+                tang,omega,mem,reaction,slip=implicit_wheel_contact(tangent_v,self.spin,original_mem,normal,h,radius=self.wheel_radius,mu=mu_eff,rolling=w_roll,wheel_mass=self.wheel_mass_kg)
             self.last_slip=slip
             self.memory.copy_(torch.where(active[...,None],torch.einsum('bpsk,bpskc->bpsc',mem,basis),0.))
             self.spin.copy_(torch.where(active,omega,self.spin*max(0,1-h*2e-6/inertia)));self.angle.add_(h*self.spin);self.support.copy_(normal)
@@ -635,15 +680,15 @@ class GPUCore:
                 active=normal>0.0
             self.soil_sinkage.copy_(new_rut)
             wz_plate=v[...,None,5].expand_as(normal)
-            mu_fwd=self.wheel_mu
-            mu_lat=self.wheel_mu*mu_lat_r
+            mu_fwd=mu_eff
+            mu_lat=mu_eff*mu_lat_r
             env_backlash=self.env_dynamics[:,0:1,None]
             env_static_mu_r=self.env_dynamics[:,1:2,None]
             env_patch_r=self.env_dynamics[:,2:3,None]
             env_clutch_drag=self.env_dynamics[:,7:8,None].clamp_min(0.0)
             tang,omega,mem,new_play,reaction,slip,tau_z,ct_fwd_tan,ct_lat_tan,c_piv_tan=arpc_tangential_contact(
                 tangent_v,self.spin,original_mem,self.ratchet_play,normal,new_rut,wz_plate,h,
-                radius=0.018,mu_fwd=mu_fwd,mu_lat=mu_lat,rolling=w_roll,
+                radius=self.wheel_radius,mu_fwd=mu_fwd,mu_lat=mu_lat,rolling=w_roll,
                 backlash_rad=env_backlash,patch_radius=env_patch_r,
                 pivot_mu=self.wheel_pivot_mu,rut_lat_k=rut_lat_k,
                 static_mu_ratio=env_static_mu_r,
@@ -782,7 +827,7 @@ class GPUCore:
         kinetic=.5*(self.v*p).sum((1,2))
         beam=.5*(du*(self.K@du[...,None])[...,0]).sum((1,2,3))
         R=matrix(self.x[:,:self.P,3:]);axle=R[...,1]
-        wheel_inertia=.5*self.wheel_mass_kg*.018**2
+        wheel_inertia=.5*self.wheel_mass_kg*(self.wheel_radius**2)
         spin_momentum=-(wheel_inertia*self.spin[...,None]*axle[...,None,:]).sum((1,2))
         spin_energy=.5*wheel_inertia*(self.spin**2).sum((1,2))
         ar=rotate(self.x[:,:self.P:2,None,3:].expand(-1,-1,4,-1),self.anchors.expand(self.batch,self.count,-1,-1))
@@ -795,7 +840,7 @@ class GPUCore:
         else:
             alpha=math.acos(radius/guide)
             takeup=torch.where(self.servo<=alpha,chord,math.sqrt(guide**2-radius**2)+radius*(self.servo-alpha))-(guide-radius)
-        extension=norm(delta)[...,0]-(.101+self.env_dynamics[:,4:5,None])+takeup.reshape(self.batch,self.count,2).repeat_interleave(2,-1)
+        extension=norm(delta)[...,0]-(self.tendon_rest_base+self.env_dynamics[:,4:5,None])+takeup.reshape(self.batch,self.count,2).repeat_interleave(2,-1)
         tendon=.5*self.tendon_stiffness*extension.clamp_min(0).square().sum((1,2))
         gap=((self.x[:,1:self.P:2,:3]-self.x[:,:self.P:2,:3])*(-R[:,:self.P:2,:,0])).sum(-1)
         stop=25000*(self.stop_gap-gap).clamp_min(0).square().sum(1)
@@ -807,7 +852,7 @@ class GPUCore:
             connector=5000*err.square().sum((1,2))+20*(1-(R[:,a,:,2]*R[:,b,:,2]).sum(-1)).sum(1)
         offset=rotate(self.x[:,:self.P,None,3:].expand(-1,-1,2,-1),self.mounts.expand(self.batch,-1,-1,-1))
         up=torch.zeros_like(axle);up[...,2]=1
-        rim=-.018*unit(up-axle*axle[...,2:])
+        rim=-self.wheel_radius*unit(up-axle*axle[...,2:])
         penetration=-(self.x[:,:self.P,None,2]+offset[...,2]+rim[...,None,2])
         if self.contact_model_id==0:
             normal_storage=0.5*self.ground_kn*penetration.clamp_min(0).square().sum((1,2))*self.ground_contact
@@ -835,9 +880,14 @@ class GPUCore:
         if self.sofa_mass_compat:
             vv=(old_v-self.gravity)[:,self.edges].reshape(self.batch,self.S,self.E,12)
             compat=.05*self.scatter_vector((M@vv[...,None])[...,0])
+        gyro_load=torch.zeros_like(ext)
+        if not self.world_fixed_inertia:
+            w0=old_v[:,:self.P,3:6]
+            Iw0=(pm[...,3:,3:]@w0[...,None])[...,0]
+            gyro_load[:,:self.P,3:]=-cross(w0,Iw0)
         loads=dict(beam=elastic,internal=self.last_internal_load,
             ground=self.last_ground_load,gravity=gravity,rayleigh=rayleigh,
-            implicit_stiffness=implicit,compatibility=compat)
+            implicit_stiffness=implicit,compatibility=compat,gyro=gyro_load)
         impulses={name:h*self.project_resultant(value,old_x) for name,value in loads.items()}
         expected=sum(impulses.values())
         frozen_delta=self.project_resultant(p1-p0,old_x)
@@ -876,8 +926,21 @@ class GPUCore:
         m_bp=self.plate_masses*self.mass_scale[:,None]
         m=torch.zeros((self.batch,self.P,6,6),device=self.device,dtype=self.dtype)
         m[...,:3,:3]=m_bp[...,None,None]*torch.eye(3,device=self.device,dtype=self.dtype)
-        m[...,3:,3:]=(m_bp/0.28)[...,None,None]*self.plate_inertia
+        s=(m_bp/0.28)[...,None]
+        if self.world_fixed_inertia:
+            m[...,3:,3:]=s[...,None]*self.plate_inertia
+        else:
+            R=matrix(self.x[:,:self.P,3:])
+            I_diag=s*self.plate_inertia_diag[None,None,:]
+            m[...,3:,3:]=(R*I_diag[...,None,:])@R.transpose(-1,-2)
         return m
+
+    def _plate_gyro_torque(self,pm):
+        if self.world_fixed_inertia:
+            return None
+        w=self.v[:,:self.P,3:6]
+        Iw_w=(pm[...,3:,3:]@w[...,None])[...,0]
+        return cross(w,Iw_w)
 
     def _strip_interior_contact(self,h:float):
         """Exact implicit ground & 8-type pipe-wall contact on all S*(E-1) steel-strip interior nodes."""
@@ -988,10 +1051,12 @@ class GPUCore:
     def physics(self,reuse_tangent=False):
         if self.budget_enabled:
             before=self.budget_state();old_x=self.x[...,:3].clone();old_v=self.v.clone()
-        h=self.dt;ext=self.external();pm=self.plate_mass()
+        h=self.dt;ext=self.external();pm=self.plate_mass();gyro=self._plate_gyro_torque(pm)
         if reuse_tangent and self._tangent_cache is not None:
             rhs=self.beam_rhs_only(h,self._frozen_r,self._frozen_offset)+h*ext
             rhs[:,:self.P]+=(pm@(self.v[:,:self.P]+h*self.gravity[:,:self.P])[...,None])[...,0]
+            if gyro is not None:
+                rhs[:,:self.P,3:]-=h*gyro
             vnew=self._solve_cached(rhs)
         else:
             if self.tangent_interval>1:
@@ -1004,6 +1069,8 @@ class GPUCore:
                 diff=(self.v-self.gravity)[:,self.edges].reshape(self.batch,self.S,self.E,12)
                 rhs+=h*.05*self.scatter_vector((M@diff[...,None])[...,0])
             rhs[:,:self.P]+=(pm@(self.v[:,:self.P]+h*self.gravity[:,:self.P])[...,None])[...,0]
+            if gyro is not None:
+                rhs[:,:self.P,3:]-=h*gyro
             strip_f,strip_K=self._strip_interior_contact(h)
             if strip_f is not None:
                 rhs[:,self.interior_ids,:3]+=h*strip_f.reshape(self.batch,-1,3)
@@ -1015,6 +1082,13 @@ class GPUCore:
         exp=torch.cat((omega*torch.sinc(theta/math.pi),torch.cos(theta)),-1)
         self.x[...,3:].copy_(unit(mul(exp,self.x[...,3:])))
         if self.budget_enabled:self.finish_budget(before,old_x,old_v,vnew,ext,elastic,K,M,pm)
+
+    def _get_gravity_z(self)->float:
+        if (not self._capturing_graph) and (id(self.gravity)!=self._gravity_id or self.gravity._version!=self._gravity_ver):
+            self._gravity_z=float(self.gravity[0,0,2].item())
+            self._gravity_id=id(self.gravity)
+            self._gravity_ver=self.gravity._version
+        return self._gravity_z
 
     def _call_fused(self,steps:int):
         self._fused_ext.advance_steps(
@@ -1047,7 +1121,12 @@ class GPUCore:
             self.pipe_cfg,bool(self.strip_node_contact),
             self.last_strip_wall_force,self.last_strip_min_z,
             float(self.wheel_mass_kg),
-            float(self.gravity[0,0,2].item()),
+            self._get_gravity_z(),
+            self.plate_terrain,
+            self.use_plate_terrain,
+            self.obs_field,
+            float(self.tendon_rest_base),
+            float(self.wheel_radius),
         )
 
     def capture(self,steps=1):
@@ -1065,6 +1144,7 @@ class GPUCore:
             ) if hasattr(self,name)),
         )
         saved=[a.clone() for a in state_tensors]
+        grav_z=self._get_gravity_z()
         self._capture_has_gpipe=bool(((self.pipe_cfg[:,0]>0.5)&(self.pipe_cfg[:,10]>0.0)).any())
         self._capture_has_legacy_wall=bool((self.pipe_cfg[:,0]<=0.5).any())
         self._capturing_graph=True
@@ -1087,6 +1167,7 @@ class GPUCore:
             self._capturing_graph=False
         for a,b in zip(state_tensors,saved):a.copy_(b)
         self.graph_steps=steps
+        self._captured_gravity_z=grav_z
         self._substep_counter=0
 
     def advance_steps(self,steps):
@@ -1097,6 +1178,8 @@ class GPUCore:
                 has_leg_now=bool((self.pipe_cfg[:,0]<=0.5).any())
                 if has_pipe_now!=self._capture_has_gpipe or has_leg_now!=self._capture_has_legacy_wall:
                     self.capture(self.graph_steps)
+            elif self._get_gravity_z()!=self._captured_gravity_z:
+                self.capture(self.graph_steps)
             for _ in range(steps//self.graph_steps):self.graph.replay()
             return
         if self._fused_ext is not None:

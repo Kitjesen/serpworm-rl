@@ -37,6 +37,7 @@ pub mod nvrtc_driver;
 pub mod rom;
 pub mod rom_adjoint;
 pub mod schur;
+pub mod terrain_gpu;
 pub mod unified_world;
 pub mod world;
 
@@ -67,8 +68,8 @@ pub use integrator::{
 };
 pub use nvrtc_driver::{
     default_nvrtc_cache_dir, probe_nvrtc_cuda, sha256_bytes, sha256_hex, CompiledKernelArtifact,
-    CudaDeviceBuf, CudaFunction, CudaModule, NvrtcCudaRuntime, NvrtcDeviceInfo,
-    NvrtcSelfTestReport,
+    CudaDeviceBuf, CudaEvent, CudaFunction, CudaGraphExec, CudaModule, CudaStream,
+    NvrtcCudaRuntime, NvrtcDeviceInfo, NvrtcSelfTestReport,
 };
 pub use rom::{
     clamp_strip_u6, eval_1strip_nl_basis_grad, eval_1strip_nl_energy_grad_hess,
@@ -86,6 +87,10 @@ pub use schur::{
     CorotationalBeamFactor, CorotationalBeamInput, LinearSolveError, PairBlocksFactor,
     RigidSchurFactor, RigidSchurMatrix, SparseBackend, SparseBlockLdltFactor, SymmetricBandedLdlt,
     TreeBlockLdltFactor,
+};
+pub use terrain_gpu::{
+    FgDemGpuStepParams, FgGrassGpuStepParams, FgMpmGpuStepParams, RustDemGpuEngine,
+    RustGrassGpuEngine, RustMpmGpuEngine,
 };
 pub use unified_world::{
     CompoundChildRs, CompoundShapeRs, DynamicRigidBodyRs, PrimitiveShapeRs, RigidShapeRs,

@@ -1,0 +1,39 @@
+{
+  "sand": {
+    "robot_model": "integrated_head_v2",
+    "wide_ring_build_ms": 1003.1,
+    "eval_ribs_ms": 12.83,
+    "gl_init_515k_ms": 3426.1,
+    "cuda_init_ms": 1725.6,
+    "init_speedup": 0.5,
+    "cuda_ms_per_frame": 1405.35,
+    "gl_ms_per_frame": 13.76,
+    "gl_fps": 72.7,
+    "speedup": 102.1
+  },
+  "gravel": {
+    "n_stones": 16248,
+    "cuda_ms_per_frame": 4351.35,
+    "gl_ms_per_frame": 31.37,
+    "gl_fps": 31.9,
+    "speedup": 138.7
+  },
+  "grass": {
+    "n_blades_vis": 30600,
+    "cuda_ms_per_frame": 5176.15,
+    "gl_ms_per_frame": 26.1,
+    "gl_fps": 38.3,
+    "speedup": 198.3
+  },
+  "particles_175k": {
+    "cuda_ms_per_frame": 36.3,
+    "gl_ms_per_frame": 13.93,
+    "gl_fps": 71.8,
+    "speedup": 2.6
+  },
+  "plot_strip": {
+    "cla_ms_per_frame": 238.49,
+    "blit_ms_per_frame": 16.37,
+    "speedup": 14.6
+  }
+}

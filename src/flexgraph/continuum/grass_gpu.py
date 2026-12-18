@@ -136,6 +136,12 @@ def _generate_grass_cuda_source(num_segments: int, use_fp64: bool) -> str:
     body = f"""
 #define GRASS_M {M}
 
+#if FG_USE_FP64
+#define r_sincos(x, sp, cp) sincos((x), &(sp), &(cp))
+#else
+#define r_sincos(x, sp, cp) sincosf((x), &(sp), &(cp))
+#endif
+
 // S^2 exponential map tangent t(psi) and exact 3x2 analytical Jacobian dt/dpsi.
 __device__ __forceinline__ void grass_exp_s2(
     real_t px, real_t py,
@@ -152,8 +158,8 @@ __device__ __forceinline__ void grass_exp_s2(
         ds_dphi_over_phi = -R(1.0) / R(3.0) + phi2 * (R(1.0) / R(30.0)) - p4 * (R(1.0) / R(840.0));
         cphi = R(1.0) - R(0.5) * phi2 + p4 * (R(1.0) / R(24.0));
     }} else {{
-        real_t sphi = r_sin(phi);
-        cphi = r_cos(phi);
+        real_t sphi;
+        r_sincos(phi, sphi, cphi);
         real_t inv_p = R(1.0) / phi;
         s = sphi * inv_p;
         ds_dphi_over_phi = (phi * cphi - sphi) * (inv_p * inv_p * inv_p);
@@ -1021,6 +1027,191 @@ extern "C" __global__ void grass_blades_kernel(
         dpsi_dot[state_base + k * 2 + 1] = nvy;
     }}
 }}
+
+// Kernel 3: Low-register 64-thread register-resident multi-substep/multi-frame fused grass kernel.
+// Eliminates global DRAM round-trips, hoists hinge integration constants outside the substep loop,
+// uses scalar forward kinematics + symmetric 5-entry Jacobian, and skips soil_z reads when flat.
+extern "C" __global__ __launch_bounds__(64, 4) void grass_blades_fused_kernel(
+    int B, int N, int n_sub_inner,
+    real_t dt_sub,
+    int nx_s, int ny_s,
+    real_t ox_s, real_t oy_s, real_t inv_dx_s, real_t inv_dy_s, real_t z0,
+    real_t blade_mass_kg,
+    real_t hinge_damp_ratio,
+    real_t k_contact, real_t c_contact,
+    real_t plastic_yield_rad, real_t plastic_gain, real_t plastic_max_frac,
+    real_t max_tilt_rad,
+    int has_ext_tip,
+    int soil_flat,
+    const real_t* __restrict__ ext_tip_force,
+    const real_t* __restrict__ root_xy,
+    const real_t* __restrict__ blade_len,
+    const real_t* __restrict__ blade_ei,
+    const real_t* __restrict__ dpsi_nat,
+    const real_t* __restrict__ soil_z,
+    real_t* __restrict__ dpsi,
+    real_t* __restrict__ dpsi_dot,
+    real_t* __restrict__ dpsi_pl
+) {{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * N) return;
+    int e = idx / N;
+    int i = idx - e * N;
+
+    real_t rx = root_xy[i * 2 + 0];
+    real_t ry = root_xy[i * 2 + 1];
+    real_t rz = soil_flat ? z0 : grass_query_soil_z(rx, ry, e, nx_s, ny_s, ox_s, oy_s, inv_dx_s, inv_dy_s, z0, soil_z);
+    real_t L = blade_len[i];
+    real_t l_seg = L / (real_t)GRASS_M;
+    real_t ei = blade_ei[i];
+
+    int state_base = idx * GRASS_M * 2;
+    int nat_base = i * GRASS_M * 2;
+
+    real_t dp_x[GRASS_M], dp_y[GRASS_M];
+    real_t dv_x[GRASS_M], dv_y[GRASS_M];
+    real_t pl_x[GRASS_M], pl_y[GRASS_M];
+
+    #pragma unroll
+    for (int k = 0; k < GRASS_M; ++k) {{
+        dp_x[k] = dpsi[state_base + k * 2 + 0];
+        dp_y[k] = dpsi[state_base + k * 2 + 1];
+        dv_x[k] = dpsi_dot[state_base + k * 2 + 0];
+        dv_y[k] = dpsi_dot[state_base + k * 2 + 1];
+        pl_x[k] = dpsi_pl[state_base + k * 2 + 0];
+        pl_y[k] = dpsi_pl[state_base + k * 2 + 1];
+    }}
+
+    real_t f_ext0 = R(0.0), f_ext1 = R(0.0), f_ext2 = R(0.0);
+    if (has_ext_tip && ext_tip_force != nullptr) {{
+        f_ext0 = ext_tip_force[idx * 3 + 0];
+        f_ext1 = ext_tip_force[idx * 3 + 1];
+        f_ext2 = ext_tip_force[idx * 3 + 2];
+    }}
+
+    real_t eta_m = R(1.0) + R(0.5) / ((real_t)GRASS_M * (real_t)GRASS_M);
+    real_t k_int = eta_m * ei / r_max(l_seg, EPS_SAFE);
+    real_t m_node = blade_mass_kg / (real_t)GRASS_M;
+    real_t yield_k = plastic_yield_rad / (real_t)GRASS_M;
+    real_t alpha_pl = r_min(R(1.0), plastic_gain * dt_sub);
+    bool do_plastic = (plastic_gain > R(0.0));
+
+    // Hoist loop-invariant hinge stiffness / damping / implicit Euler factors out of the substep loop
+    real_t v_fac[GRASS_M], q_fac[GRASS_M];
+    #pragma unroll
+    for (int k = 0; k < GRASS_M; ++k) {{
+        real_t kj = (k == 0) ? (R(2.0) * k_int) : k_int;
+        real_t rem = (real_t)(GRASS_M - k);
+        real_t Ij = r_max(m_node * l_seg * l_seg * (rem * rem * rem) / R(3.0), R(4e-9));
+        real_t cj = R(2.0) * hinge_damp_ratio * r_sqrt(kj * Ij);
+        real_t inv_I = R(1.0) / Ij;
+        real_t vf = R(1.0) / (R(1.0) + dt_sub * inv_I * (cj + dt_sub * kj));
+        v_fac[k] = vf;
+        q_fac[k] = (dt_sub * inv_I) * vf;
+    }}
+
+    for (int sub = 0; sub < n_sub_inner; ++sub) {{
+        real_t j00[GRASS_M], j01[GRASS_M], j11[GRASS_M], j02[GRASS_M], j12[GRASS_M];
+        real_t Fz_node[GRASS_M];
+
+        real_t px_c = rx, py_c = ry, pz_c = rz, vz_c = R(0.0);
+        real_t psi_x = R(0.0), psi_y = R(0.0);
+        real_t psid_x = R(0.0), psid_y = R(0.0);
+
+        #pragma unroll
+        for (int k = 0; k < GRASS_M; ++k) {{
+            psi_x += dp_x[k]; psi_y += dp_y[k];
+            psid_x += dv_x[k]; psid_y += dv_y[k];
+
+            real_t tk[3], J0k[3], J1k[3];
+            grass_exp_s2(psi_x, psi_y, tk, J0k, J1k);
+            j00[k] = J0k[0];
+            j01[k] = J0k[1];
+            j11[k] = J1k[1];
+            j02[k] = J0k[2];
+            j12[k] = J1k[2];
+
+            px_c += l_seg * tk[0];
+            py_c += l_seg * tk[1];
+            pz_c += l_seg * tk[2];
+            vz_c += l_seg * (J0k[2] * psid_x + J1k[2] * psid_y);
+
+            real_t z_loc = soil_flat ? z0 : grass_query_soil_z(
+                px_c, py_c, e, nx_s, ny_s, ox_s, oy_s, inv_dx_s, inv_dy_s, z0, soil_z
+            );
+            real_t pen_floor = (z_loc + R(0.001)) - pz_c;
+            Fz_node[k] = (pen_floor > R(0.0)) ? r_max(R(0.0), k_contact * pen_floor - c_contact * vz_c) : R(0.0);
+        }}
+
+        real_t Qx[GRASS_M], Qy[GRASS_M];
+        real_t Rf0 = f_ext0, Rf1 = f_ext1, Rf2 = f_ext2;
+        real_t acc_qx = R(0.0), acc_qy = R(0.0);
+        for (int k = GRASS_M - 1; k >= 0; --k) {{
+            Rf2 += Fz_node[k];
+            acc_qx += l_seg * (j00[k] * Rf0 + j01[k] * Rf1 + j02[k] * Rf2);
+            acc_qy += l_seg * (j01[k] * Rf0 + j11[k] * Rf1 + j12[k] * Rf2);
+            Qx[k] = acc_qx;
+            Qy[k] = acc_qy;
+        }}
+
+        real_t cum_x = R(0.0), cum_y = R(0.0);
+        #pragma unroll
+        for (int k = 0; k < GRASS_M; ++k) {{
+            real_t kj = (k == 0) ? (R(2.0) * k_int) : k_int;
+            real_t natx = dpsi_nat[nat_base + k * 2 + 0];
+            real_t naty = dpsi_nat[nat_base + k * 2 + 1];
+            real_t ex = dp_x[k] - natx - pl_x[k];
+            real_t ey = dp_y[k] - naty - pl_y[k];
+
+            real_t nvx = dv_x[k] * v_fac[k] + q_fac[k] * (Qx[k] - kj * ex);
+            real_t nvy = dv_y[k] * v_fac[k] + q_fac[k] * (Qy[k] - kj * ey);
+            nvx = r_isfinite(nvx) ? r_clamp(nvx, R(-45.0), R(45.0)) : R(0.0);
+            nvy = r_isfinite(nvy) ? r_clamp(nvy, R(-45.0), R(45.0)) : R(0.0);
+            real_t npx = dp_x[k] + dt_sub * nvx;
+            real_t npy = dp_y[k] + dt_sub * nvy;
+            if (!r_isfinite(npx)) npx = natx;
+            if (!r_isfinite(npy)) npy = naty;
+
+            if (do_plastic) {{
+                real_t defx = npx - natx;
+                real_t defy = npy - naty;
+                real_t def_mag = r_sqrt(defx * defx + defy * defy);
+                if (def_mag > yield_k && def_mag > EPS_SAFE) {{
+                    real_t target_pl_mag = r_min(plastic_max_frac * def_mag, (def_mag - yield_k) * R(0.45));
+                    real_t inv_dm = target_pl_mag / def_mag;
+                    pl_x[k] += alpha_pl * (defx * inv_dm - pl_x[k]);
+                    pl_y[k] += alpha_pl * (defy * inv_dm - pl_y[k]);
+                }}
+            }}
+
+            real_t next_cx = cum_x + npx;
+            real_t next_cy = cum_y + npy;
+            real_t next_mag = r_sqrt(next_cx * next_cx + next_cy * next_cy);
+            if (next_mag > max_tilt_rad && next_mag > EPS_SAFE) {{
+                real_t sc = max_tilt_rad / next_mag;
+                next_cx *= sc; next_cy *= sc;
+                npx = next_cx - cum_x;
+                npy = next_cy - cum_y;
+                nvx *= R(0.4); nvy *= R(0.4);
+            }}
+            cum_x = next_cx; cum_y = next_cy;
+            dp_x[k] = npx; dp_y[k] = npy;
+            dv_x[k] = nvx; dv_y[k] = nvy;
+        }}
+    }}
+
+    #pragma unroll
+    for (int k = 0; k < GRASS_M; ++k) {{
+        dpsi[state_base + k * 2 + 0] = dp_x[k];
+        dpsi[state_base + k * 2 + 1] = dp_y[k];
+        dpsi_dot[state_base + k * 2 + 0] = dv_x[k];
+        dpsi_dot[state_base + k * 2 + 1] = dv_y[k];
+        if (do_plastic) {{
+            dpsi_pl[state_base + k * 2 + 0] = pl_x[k];
+            dpsi_pl[state_base + k * 2 + 1] = pl_y[k];
+        }}
+    }}
+}}
 """
     return preamble + body
 
@@ -1069,6 +1260,7 @@ class GrassTurfGpuSolver:
         max_tilt_rad: float = 1.48,
         device: str | torch.device = 'cuda',
         dtype: torch.dtype = torch.float32,
+        use_rust_driver: bool = True,
     ):
         if not is_gpu_nvrtc_available():
             raise RuntimeError('CUDA GPU + NVRTC runtime required for GrassTurfGpuSolver')
@@ -1144,15 +1336,38 @@ class GrassTurfGpuSolver:
 
         use_fp64 = self.dtype == torch.float64
         src = _generate_grass_cuda_source(self.M, use_fp64)
+        self._cuda_src = src
+        self._use_fp64 = use_fp64
+        self._soil_flat = True
         self._mod = _compile_continuum_module(
             src,
-            'fg_grass_v2',
+            'fg_grass_v4',
             use_fp64=use_fp64,
-            kernel_names=('grass_rootmat_soil_kernel', 'grass_blades_kernel'),
+            kernel_names=(
+                'grass_rootmat_soil_kernel',
+                'grass_blades_kernel',
+                'grass_blades_fused_kernel',
+            ),
         )
         self._c_scalar = ctypes.c_double if use_fp64 else ctypes.c_float
+        self._rust_driver = None
+        if use_rust_driver:
+            try:
+                from flexgraph.rust_core import RustGrassGpuDriver, is_rust_terrain_gpu_available
+
+                if is_rust_terrain_gpu_available():
+                    dev_ord = int(self.device.index or 0)
+                    self._rust_driver = RustGrassGpuDriver(
+                        src,
+                        f'fg_grass_v4_m{self.M}_{"f64" if use_fp64 else "f32"}',
+                        is_fp64=use_fp64,
+                        device_ordinal=dev_ord,
+                    )
+            except Exception:
+                self._rust_driver = None
 
     def reset(self) -> None:
+        self._soil_flat = True
         self.soil_z.fill_(self.soil_z0)
         self.soil_vz.zero_()
         self.soil_pl.zero_()
@@ -1173,6 +1388,210 @@ class GrassTurfGpuSolver:
         self.dpsi.copy_(torch.where(m4, nat_exp, self.dpsi))
         self.dpsi_dot.copy_(torch.where(m4, torch.zeros_like(self.dpsi_dot), self.dpsi_dot))
         self.dpsi_pl.copy_(torch.where(m4, torch.zeros_like(self.dpsi_pl), self.dpsi_pl))
+
+    def step_many(
+        self,
+        n_steps: int,
+        dt: float | None = None,
+        *,
+        substeps: int | None = None,
+        body_x: torch.Tensor | None = None,
+        body_v: torch.Tensor | None = None,
+        body_radii: torch.Tensor | None = None,
+        body_mass: torch.Tensor | None = None,
+        capsules: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        boxes: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        box_aniso_mu: torch.Tensor | None = None,
+        strip_capsules: tuple[
+            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+        ] | None = None,
+        strip_mu: float = 0.30,
+        ext_tip_force: torch.Tensor | None = None,
+        include_rootmat_contact: bool = True,
+        wrench_out: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Advance `n_steps` grass frames via Rust CUDA Graph / fused kernel (or legacy fallback)."""
+        n_steps_i = int(n_steps)
+        if n_steps_i <= 0:
+            return wrench_out
+        if self._rust_driver is None:
+            out = None
+            w_acc = None
+            for _ in range(n_steps_i):
+                out = self.step(
+                    dt=dt,
+                    substeps=substeps,
+                    body_x=body_x,
+                    body_v=body_v,
+                    body_radii=body_radii,
+                    body_mass=body_mass,
+                    capsules=capsules,
+                    boxes=boxes,
+                    box_aniso_mu=box_aniso_mu,
+                    strip_capsules=strip_capsules,
+                    strip_mu=strip_mu,
+                    ext_tip_force=ext_tip_force,
+                    include_rootmat_contact=include_rootmat_contact,
+                    wrench_out=wrench_out,
+                )
+                if out is not None:
+                    w_acc = out.clone() if w_acc is None else (w_acc + out)
+            if w_acc is not None:
+                w_acc.mul_(1.0 / float(n_steps_i))
+                if wrench_out is not None:
+                    wrench_out.copy_(w_acc)
+                    return wrench_out
+                return w_acc
+            return out
+
+        dt_tot = float(self.dt if dt is None else dt)
+        if dt_tot <= 0.0:
+            return None
+        n_sub = max(1, int(self.substeps if substeps is None else substeps))
+        dt_sub = dt_tot / float(n_sub)
+
+        wrench: torch.Tensor | None = None
+        N_b = N_c = N_box = has_aniso = N_sc = 0
+        bx = bv = br = bm = ca = cb = cr = co = bp = bq = bh = bo = ba = None
+        box_aabb = strip_aabb = None
+        sc_a = sc_b = sc_r = sc_oa = sc_ob = sc_u0 = sc_u1 = None
+
+        if body_x is not None and body_v is not None and body_radii is not None and body_mass is not None:
+            bx, bv, br, bm, N_b, N_c, ca, cb, cr, co = _prepare_body_inputs(
+                self.batch, self.device, self.dtype, body_x, body_v, body_radii, body_mass, capsules
+            )
+            N_box, bp, bq, bh, bo = _prepare_box_inputs(self.batch, self.device, self.dtype, boxes)
+            has_aniso, ba = _prepare_box_aniso_inputs(self.batch, self.device, self.dtype, N_box, box_aniso_mu)
+            if N_box > 0 and bp is not None and bh is not None:
+                pad_b = bh.sum(dim=-1).max() + self.blade_radius + 0.02
+                box_aabb = torch.cat((bp.amin(dim=1) - pad_b, bp.amax(dim=1) + pad_b), dim=-1).contiguous()
+            if strip_capsules is not None:
+                raw_a, raw_b, raw_r, raw_oa, raw_ob, raw_u0, raw_u1 = strip_capsules
+                sc_a = torch.as_tensor(raw_a, device=self.device, dtype=self.dtype)
+                sc_b = torch.as_tensor(raw_b, device=self.device, dtype=self.dtype)
+                if sc_a.ndim == 2:
+                    sc_a = sc_a[None].expand(self.batch, -1, 3)
+                if sc_b.ndim == 2:
+                    sc_b = sc_b[None].expand(self.batch, -1, 3)
+                sc_a = sc_a.contiguous()
+                sc_b = sc_b.contiguous()
+                N_sc = int(sc_a.shape[1])
+                if N_sc > 0:
+                    sc_r = torch.as_tensor(raw_r, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    sc_oa = torch.as_tensor(raw_oa, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
+                    sc_ob = torch.as_tensor(raw_ob, device=self.device, dtype=torch.int32).reshape(N_sc).contiguous()
+                    sc_u0 = torch.as_tensor(raw_u0, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    sc_u1 = torch.as_tensor(raw_u1, device=self.device, dtype=self.dtype).reshape(N_sc).contiguous()
+                    pad_s = sc_r.max() + self.blade_radius + 0.02
+                    s_lo = torch.minimum(sc_a, sc_b).amin(dim=1) - pad_s
+                    s_hi = torch.maximum(sc_a, sc_b).amax(dim=1) + pad_s
+                    strip_aabb = torch.cat((s_lo, s_hi), dim=-1).contiguous()
+            if wrench_out is not None:
+                wrench = wrench_out
+            else:
+                wrench = torch.zeros((self.batch, N_b, 6), device=self.device, dtype=self.dtype)
+
+        has_ext = 0
+        ext_t = None
+        if ext_tip_force is not None:
+            ext_t = torch.as_tensor(ext_tip_force, device=self.device, dtype=self.dtype)
+            if ext_t.ndim == 2:
+                ext_t = ext_t[None].expand(self.batch, self.N, 3)
+            if ext_t.shape != (self.batch, self.N, 3):
+                raise ValueError(f'ext_tip_force must have shape ({self.batch}, {self.N}, 3), got {tuple(ext_t.shape)}')
+            ext_t = ext_t.contiguous()
+            has_ext = 1
+
+        from flexgraph.rust_core import _FgGrassGpuStepParams
+
+        def _u64(t: torch.Tensor | None) -> int:
+            return 0 if t is None else int(t.data_ptr())
+
+        soil_flat_int = 1 if (self._soil_flat and not include_rootmat_contact) else 0
+        if include_rootmat_contact and (N_b > 0 or N_box > 0 or N_sc > 0):
+            self._soil_flat = False
+
+        params = _FgGrassGpuStepParams(
+            batch=self.batch,
+            n_blades=self.N,
+            nx_s=self.nx_s,
+            ny_s=self.ny_s,
+            n_sub=n_sub,
+            include_rootmat=1 if include_rootmat_contact else 0,
+            has_ext_tip=has_ext,
+            soil_flat=soil_flat_int,
+            _pad_g=0,
+            n_b=N_b,
+            n_c=N_c,
+            n_box=N_box,
+            has_aniso=has_aniso,
+            n_sc=N_sc,
+            dt_sub=dt_sub,
+            dt_wrench=dt_tot * float(n_steps_i),
+            ox_s=self.ox_s,
+            oy_s=self.oy_s,
+            dx_s=self.dx_s,
+            dy_s=self.dy_s,
+            inv_dx_s=self.inv_dx_s,
+            inv_dy_s=self.inv_dy_s,
+            soil_z0=self.soil_z0,
+            bw_k=self.bw_k,
+            bw_n=self.bw_n,
+            soil_damp=self.soil_damp,
+            soil_col_mass_per_m2=self.soil_col_mass_per_m2,
+            mat_k_restore=self.mat_k_restore,
+            mat_damp=self.mat_damp,
+            plastic_yield_m=self.plastic_yield_m,
+            plastic_ratio=self.plastic_ratio,
+            max_sink_m=self.max_sink_m,
+            soil_mu=self.soil_mu,
+            strip_mu=float(strip_mu),
+            blade_radius=self.blade_radius,
+            blade_mass_kg=self.blade_mass_kg,
+            hinge_damp_ratio=self.hinge_damp_ratio,
+            k_contact=self.k_contact,
+            c_contact=self.c_contact,
+            mu_stem=self.mu_stem,
+            plastic_yield_rad=self.plastic_yield_rad,
+            plastic_gain=self.plastic_gain,
+            plastic_max_frac=self.plastic_max_frac,
+            max_tilt_rad=self.max_tilt_rad,
+            ext_tip_force=_u64(ext_t),
+            root_xy=_u64(self.root_xy),
+            blade_len=_u64(self.blade_len),
+            blade_ei=_u64(self.blade_ei),
+            dpsi_nat=_u64(self.dpsi_nat),
+            soil_z=_u64(self.soil_z),
+            soil_vz=_u64(self.soil_vz),
+            soil_pl=_u64(self.soil_pl),
+            dpsi=_u64(self.dpsi),
+            dpsi_dot=_u64(self.dpsi_dot),
+            dpsi_pl=_u64(self.dpsi_pl),
+            body_x=_u64(bx),
+            body_v=_u64(bv),
+            body_r=_u64(br),
+            cap_a=_u64(ca),
+            cap_b=_u64(cb),
+            cap_r=_u64(cr),
+            cap_owner=_u64(co),
+            box_p=_u64(bp),
+            box_q=_u64(bq),
+            box_h=_u64(bh),
+            box_owner=_u64(bo),
+            box_aniso_mu=_u64(ba),
+            box_aabb=_u64(box_aabb),
+            sc_a=_u64(sc_a),
+            sc_b=_u64(sc_b),
+            sc_r=_u64(sc_r),
+            sc_oa=_u64(sc_oa),
+            sc_ob=_u64(sc_ob),
+            sc_u0=_u64(sc_u0),
+            sc_u1=_u64(sc_u1),
+            strip_aabb=_u64(strip_aabb),
+            body_wrench=_u64(wrench),
+        )
+        self._rust_driver.step_many(params, n_steps_i, device=self.device)
+        return wrench
 
     def step(
         self,
@@ -1195,6 +1614,24 @@ class GrassTurfGpuSolver:
         wrench_out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Advance coupled root-mat soil + 3D Cosserat grass canopy over ``dt``."""
+        if self._rust_driver is not None:
+            return self.step_many(
+                1,
+                dt=dt,
+                substeps=substeps,
+                body_x=body_x,
+                body_v=body_v,
+                body_radii=body_radii,
+                body_mass=body_mass,
+                capsules=capsules,
+                boxes=boxes,
+                box_aniso_mu=box_aniso_mu,
+                strip_capsules=strip_capsules,
+                strip_mu=strip_mu,
+                ext_tip_force=ext_tip_force,
+                include_rootmat_contact=include_rootmat_contact,
+                wrench_out=wrench_out,
+            )
         dt_tot = float(self.dt if dt is None else dt)
         if dt_tot <= 0.0:
             return None

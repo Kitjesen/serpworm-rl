@@ -73,6 +73,30 @@ def _periodic_value_noise(
     py = max(int(period_y), 1)
     grid = rng.random((py, px), dtype=np.float32)
 
+    if size >= 256 and torch.cuda.is_available():
+        dev = torch.device('cuda')
+        gt = torch.from_numpy(grid).to(dev)
+        ar = torch.arange(size, device=dev, dtype=torch.float32) / float(size)
+        ux = ar * float(px)
+        uy = ar * float(py)
+        fx = ux - torch.floor(ux)
+        fy = uy - torch.floor(uy)
+        x0 = torch.floor(ux).to(torch.long) % px
+        y0 = torch.floor(uy).to(torch.long) % py
+        x1 = (x0 + 1) % px
+        y1 = (y0 + 1) % py
+        sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+        sy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+        row0 = gt.index_select(0, y0)
+        row1 = gt.index_select(0, y1)
+        c00 = row0.index_select(1, x0)
+        c10 = row0.index_select(1, x1)
+        c01 = row1.index_select(1, x0)
+        c11 = row1.index_select(1, x1)
+        top = c00 + (c10 - c00) * sx[None, :]
+        bot = c01 + (c11 - c01) * sx[None, :]
+        return (top + (bot - top) * sy[:, None]).cpu().numpy()
+
     ux = (np.arange(size, dtype=np.float32) / float(size)) * float(px)
     uy = (np.arange(size, dtype=np.float32) / float(size)) * float(py)
 
@@ -104,10 +128,40 @@ def _periodic_fbm(
     rng: np.random.Generator,
     persistence: float = 0.5,
 ) -> np.ndarray:
+    px, py = max(int(base_px), 1), max(int(base_py), 1)
+    if size >= 256 and torch.cuda.is_available():
+        dev = torch.device('cuda')
+        acc = torch.zeros((size, size), device=dev, dtype=torch.float32)
+        ar = torch.arange(size, device=dev, dtype=torch.float32) / float(size)
+        amp = 1.0
+        norm = 0.0
+        for _ in range(max(int(octaves), 1)):
+            grid = rng.random((py, px), dtype=np.float32)
+            gt = torch.from_numpy(grid).to(dev)
+            ux = ar * float(px)
+            uy = ar * float(py)
+            fx = ux - torch.floor(ux)
+            fy = uy - torch.floor(uy)
+            x0 = torch.floor(ux).to(torch.long) % px
+            y0 = torch.floor(uy).to(torch.long) % py
+            x1 = (x0 + 1) % px
+            y1 = (y0 + 1) % py
+            sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+            sy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+            row0 = gt.index_select(0, y0)
+            row1 = gt.index_select(0, y1)
+            top = row0.index_select(1, x0) + (row0.index_select(1, x1) - row0.index_select(1, x0)) * sx[None, :]
+            bot = row1.index_select(1, x0) + (row1.index_select(1, x1) - row1.index_select(1, x0)) * sx[None, :]
+            acc.add_(top + (bot - top) * sy[:, None], alpha=amp)
+            norm += amp
+            amp *= float(persistence)
+            px = min(px * 2, size)
+            py = min(py * 2, size)
+        return (acc / max(norm, 1e-8)).cpu().numpy()
+
     acc = np.zeros((size, size), dtype=np.float32)
     amp = 1.0
     norm = 0.0
-    px, py = max(int(base_px), 1), max(int(base_py), 1)
     for _ in range(max(int(octaves), 1)):
         acc += amp * _periodic_value_noise(size, px, py, rng)
         norm += amp
@@ -120,6 +174,12 @@ def _periodic_fbm(
 def _height_to_normal(height: np.ndarray, strength: float = 1.0) -> np.ndarray:
     """Periodic central-difference heightfield -> unit tangent-space normal ``[H, W, 3]``."""
     h = np.asarray(height, dtype=np.float32)
+    if h.ndim == 2 and h.shape[0] >= 256 and torch.cuda.is_available():
+        ht = torch.from_numpy(np.ascontiguousarray(h)).to(torch.device('cuda'))
+        dx = 0.5 * (torch.roll(ht, -1, dims=1) - torch.roll(ht, 1, dims=1)) * float(strength)
+        dy = 0.5 * (torch.roll(ht, -1, dims=0) - torch.roll(ht, 1, dims=0)) * float(strength)
+        inv = torch.rsqrt((dx * dx + dy * dy + 1.0).clamp_min(1e-12))
+        return torch.stack((-dx * inv, -dy * inv, inv), dim=-1).cpu().numpy()
     dx = 0.5 * (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) * float(strength)
     dy = 0.5 * (np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)) * float(strength)
     nx = -dx

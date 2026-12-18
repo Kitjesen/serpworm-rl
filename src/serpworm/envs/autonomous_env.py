@@ -507,11 +507,7 @@ class AutonomousPhaseEnv:
         if push_p <= 0.0 or (xy_max <= 0.0 and wz_max <= 0.0):
             return
         due = (self.step_count > 0) & (self.step_count.remainder(self._push_interval_steps) == 0)
-        if not bool(due.any()):
-            return
         fire = due & (self._rand(self.n) < push_p)
-        if not bool(fire.any()):
-            return
         dvx = (2.0 * self._rand(self.n) - 1.0) * xy_max
         dvy = (2.0 * self._rand(self.n) - 1.0) * xy_max
         dwz = (2.0 * self._rand(self.n) - 1.0) * wz_max

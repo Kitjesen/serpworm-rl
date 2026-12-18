@@ -75,6 +75,7 @@ class FlexGraphViewer:
         spring_damping_ratio: float = 0.7,
         max_force_per_kg: float = 40.0,
         title: str = 'FlexGraph',
+        backend: str = 'cuda',
     ) -> None:
         if solver is None and graph is None:
             raise ValueError('FlexGraphViewer needs a solver and/or a graph')
@@ -96,7 +97,18 @@ class FlexGraphViewer:
         self.visuals = list(visuals)
         self.cfg = cfg if cfg is not None else PbrCameraCfg.quality(int(width), int(height))
         self.cfg.width, self.cfg.height = int(width), int(height)
-        self.camera = GpuPbrCamera(self.cfg, self.visuals, world=self.world, mesh=self.mesh, batch=1, device=self.device)
+        self.backend = str(backend).lower()
+        use_gl = False
+        if self.backend in ('gl', 'auto'):
+            from flexgraph.render.gl_pbr_camera import GlPbrCamera, is_gl_pbr_available
+            if is_gl_pbr_available():
+                use_gl = True
+            elif self.backend == 'gl':
+                raise RuntimeError('OpenGL 4.3+ Core backend requested but unavailable')
+        if use_gl:
+            self.camera = GlPbrCamera(self.cfg, self.visuals, world=self.world, mesh=self.mesh, batch=1, device=self.device)
+        else:
+            self.camera = GpuPbrCamera(self.cfg, self.visuals, world=self.world, mesh=self.mesh, batch=1, device=self.device)
         self.width, self.height = int(width), int(height)
 
         self._static_x: torch.Tensor | None = None
@@ -415,7 +427,10 @@ class FlexGraphViewer:
     def render_frame(self, *, overlay: bool = True) -> np.ndarray:
         """Render the current state to a ``[H, W, 3]`` uint8 NumPy image."""
         self.camera.render(self.body_x(), self.camera_pose())
-        img = self.camera.rgb_uint8()[0].cpu().numpy()
+        if hasattr(self.camera, 'rgb_uint8_numpy'):
+            img = self.camera.rgb_uint8_numpy().copy()
+        else:
+            img = self.camera.rgb_uint8()[0].cpu().numpy()
         if overlay:
             img = self._draw_overlay(img)
         return img

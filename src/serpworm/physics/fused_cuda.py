@@ -59,14 +59,15 @@ void segment_solve_kernel_v3_e16(
     const double* __restrict__ pipe_cfg,
     double* __restrict__ last_strip_wall_force,
     double* __restrict__ last_strip_min_z,
-    double gravity_z
+    double gravity_z,
+    const double* __restrict__ obs_field
 ) {
     segment_solve_kernel_v3_impl<16>(
         B, count, S, E_rt, D, h, implicit_contact, x, v, plate_ext, plate_K_contact,
         mass_scale, strip_nodes, lengths, transforms, rest_local, K_pack, M_pack, A_pack,
         plate_inertia, strip_buf, failed, rayleigh_alpha, plate_masses, rayleigh_beta,
         ground_contact, strip_node_contact, ground_geom, pipe_cfg,
-        last_strip_wall_force, last_strip_min_z, gravity_z
+        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field
     );
 }
 
@@ -98,14 +99,15 @@ void segment_solve_kernel_v3_e8(
     const double* __restrict__ pipe_cfg,
     double* __restrict__ last_strip_wall_force,
     double* __restrict__ last_strip_min_z,
-    double gravity_z
+    double gravity_z,
+    const double* __restrict__ obs_field
 ) {
     segment_solve_kernel_v3_impl<8>(
         B, count, S, E_rt, D, h, implicit_contact, x, v, plate_ext, plate_K_contact,
         mass_scale, strip_nodes, lengths, transforms, rest_local, K_pack, M_pack, A_pack,
         plate_inertia, strip_buf, failed, rayleigh_alpha, plate_masses, rayleigh_beta,
         ground_contact, strip_node_contact, ground_geom, pipe_cfg,
-        last_strip_wall_force, last_strip_min_z, gravity_z
+        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field
     );
 }
 
@@ -137,14 +139,15 @@ void segment_solve_kernel_v3_e0(
     const double* __restrict__ pipe_cfg,
     double* __restrict__ last_strip_wall_force,
     double* __restrict__ last_strip_min_z,
-    double gravity_z
+    double gravity_z,
+    const double* __restrict__ obs_field
 ) {
     segment_solve_kernel_v3_impl<0>(
         B, count, S, E_rt, D, h, implicit_contact, x, v, plate_ext, plate_K_contact,
         mass_scale, strip_nodes, lengths, transforms, rest_local, K_pack, M_pack, A_pack,
         plate_inertia, strip_buf, failed, rayleigh_alpha, plate_masses, rayleigh_beta,
         ground_contact, strip_node_contact, ground_geom, pipe_cfg,
-        last_strip_wall_force, last_strip_min_z, gravity_z
+        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field
     );
 }
 """
@@ -278,6 +281,11 @@ class _NvrtcFusedExtension:
         last_strip_min_z: torch.Tensor,
         wheel_mass_kg: float,
         gravity_z: float = -9.81,
+        plate_terrain: torch.Tensor | None = None,
+        use_plate_terrain: torch.Tensor | None = None,
+        obs_field: torch.Tensor | None = None,
+        tendon_rest_base: float = 0.101,
+        wheel_radius: float = 0.018,
     ) -> None:
         from serpworm.physics.rom_nvrtc import _ptr_val
 
@@ -291,6 +299,18 @@ class _NvrtcFusedExtension:
         if dev.index != mod_dev:
             raise RuntimeError(f'NVRTC module compiled for cuda:{mod_dev}, got {dev}')
 
+        if plate_terrain is None or use_plate_terrain is None:
+            raise ValueError('plate_terrain and use_plate_terrain tensors are required')
+        if obs_field is None:
+            cache = getattr(self, '_zero_obs_cache', None)
+            if cache is None:
+                cache = {}
+                self._zero_obs_cache = cache
+            key_z = (dev, int(x.size(0)))
+            obs_field = cache.get(key_z)
+            if obs_field is None:
+                obs_field = torch.zeros((int(x.size(0)), 16), device=dev, dtype=torch.float64)
+                cache[key_z] = obs_field
         for name, tensor, exp_dtype in (
             ('x', x, torch.float64),
             ('v', v, torch.float64),
@@ -341,6 +361,9 @@ class _NvrtcFusedExtension:
             ('pipe_cfg', pipe_cfg, torch.float64),
             ('last_strip_wall_force', last_strip_wall_force, torch.float64),
             ('last_strip_min_z', last_strip_min_z, torch.float64),
+            ('plate_terrain', plate_terrain, torch.float64),
+            ('use_plate_terrain', use_plate_terrain, torch.bool),
+            ('obs_field', obs_field, torch.float64),
         ):
             _check_cuda_tensor(name, tensor, exp_dtype, dev)
 
@@ -391,6 +414,9 @@ class _NvrtcFusedExtension:
             _ptr_val(env_terrain), _ptr_val(wall_cfg), _ptr_val(last_wall_force),
             _ptr_val(env_dynamics), _ptr_val(ground_geom), _ptr_val(pipe_cfg),
             ctypes.c_double(float(wheel_mass_kg)),
+            _ptr_val(plate_terrain), _ptr_val(use_plate_terrain), _ptr_val(obs_field),
+            ctypes.c_double(float(tendon_rest_base)),
+            ctypes.c_double(float(wheel_radius)),
         ]
         seg_args = [
             ctypes.c_int(B), ctypes.c_int(cnt), ctypes.c_int(S), ctypes.c_int(E), ctypes.c_int(D),
@@ -403,7 +429,7 @@ class _NvrtcFusedExtension:
             ctypes.c_int(gc_i), ctypes.c_int(snc_i),
             _ptr_val(ground_geom), _ptr_val(pipe_cfg),
             _ptr_val(last_strip_wall_force), _ptr_val(last_strip_min_z),
-            ctypes.c_double(float(gravity_z)),
+            ctypes.c_double(float(gravity_z)), _ptr_val(obs_field),
         ]
 
         for _ in range(int(steps)):

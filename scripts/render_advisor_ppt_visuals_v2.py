@@ -37,9 +37,9 @@ from flexgraph.render.mesh_textures import (
     make_sculpted_go2_shell_mesh,
     make_studio_softbox_hdri,
 )
+from flexgraph.render import create_pbr_camera
 from flexgraph.render.pbr_camera_gpu import (
     PBR_PALETTE,
-    GpuPbrCamera,
     LinkVisualSpec,
     MeshVisualSpec,
     PbrCameraCfg,
@@ -391,19 +391,22 @@ def build_s5_c3_go2_photoreal_disturb(p5: dict[str, Any], out_path: Path, device
         sun_intensity=3.1, fill_intensity=0.20, ambient_scale=0.60, exposure=0.95,
         fog_density=0.004, indirect_bounces=1, gi_samples=4, gi_intensity=0.80,
     )
-    cam = GpuPbrCamera(
-        cfg_cam, g_vis, mesh_visuals=mesh_vis, texture_atlas=atlas, hdri=h_day,
+    cam = create_pbr_camera(
+        cfg_cam, g_vis, backend='auto', mesh_visuals=mesh_vis, texture_atlas=atlas, hdri=h_day,
         mesh=env.bvh, batch=4, device=device,
     )
-    res = cam.render(bx, cp)
-    imgs = [_rgb_to_u8(res.rgb[i]) for i in range(4)]
+    try:
+        res = cam.render(bx, cp)
+        imgs = [_rgb_to_u8(res.rgb[i]) for i in range(4)]
 
-    b1 = base_pos[1].detach().cpu().numpy()
-    u_push, v_push, _ = _project_points(
-        np.stack([b1 + np.array([0.0, -0.35, 0.06]), b1 + np.array([0.0, -0.04, 0.06])]),
-        eyes[1].detach().cpu().numpy(), targets[1].detach().cpu().numpy(),
-        width=640, height=400, fov_y_deg=38.0,
-    )
+        b1 = base_pos[1].detach().cpu().numpy()
+        u_push, v_push, _ = _project_points(
+            np.stack([b1 + np.array([0.0, -0.35, 0.06]), b1 + np.array([0.0, -0.04, 0.06])]),
+            eyes[1].detach().cpu().numpy(), targets[1].detach().cpu().numpy(),
+            width=640, height=400, fov_y_deg=38.0,
+        )
+    finally:
+        cam.close()
     del cam, env
 
     stages = {s['stage_name']: s for s in p5['go2_adaptation']['terrain_5stage']}
@@ -503,23 +506,26 @@ def build_s6_c1_go2_slope_multimodal(p6: dict[str, Any], out_path: Path, device:
         sun_intensity=3.2, fill_intensity=0.20, ambient_scale=0.60, exposure=0.95,
         fog_density=0.004, indirect_bounces=1, gi_samples=4, gi_intensity=0.80,
     )
-    cam = GpuPbrCamera(
-        cfg, g_vis, mesh_visuals=mesh_vis, texture_atlas=atlas, hdri=h_day, world=w, batch=1, device=device,
+    cam = create_pbr_camera(
+        cfg, g_vis, backend='auto', mesh_visuals=mesh_vis, texture_atlas=atlas, hdri=h_day, world=w, batch=1, device=device,
     )
-    img_go2 = _rgb_to_u8(cam.render(bx, cp).rgb[0])
+    try:
+        img_go2 = _rgb_to_u8(cam.render(bx, cp).rgb[0])
 
-    calf_ids = [i for i, b in enumerate(g.bodies) if 'calf' in b.name]
-    bx_np = bx[0].detach().cpu().numpy()
-    q_calf = bx_np[calf_ids, 3:7]
-    v_foot_loc = np.broadcast_to(np.array([[0.0, 0.0, -0.213]], dtype=np.float32), (len(calf_ids), 3))
-    foot_pts = bx_np[calf_ids, :3] + _rot_vec_xyzw(q_calf, v_foot_loc)
-    grf_k = grf[0, k_frame].detach().cpu().numpy()
-    grf_dir = grf_k / max(np.linalg.norm(grf_k), 1e-6)
-    grf_mag = float(np.linalg.norm(grf_k))
+        calf_ids = [i for i, b in enumerate(g.bodies) if 'calf' in b.name]
+        bx_np = bx[0].detach().cpu().numpy()
+        q_calf = bx_np[calf_ids, 3:7]
+        v_foot_loc = np.broadcast_to(np.array([[0.0, 0.0, -0.213]], dtype=np.float32), (len(calf_ids), 3))
+        foot_pts = bx_np[calf_ids, :3] + _rot_vec_xyzw(q_calf, v_foot_loc)
+        grf_k = grf[0, k_frame].detach().cpu().numpy()
+        grf_dir = grf_k / max(np.linalg.norm(grf_k), 1e-6)
+        grf_mag = float(np.linalg.norm(grf_k))
 
-    u_f0, v_f0, _ = _project_points(foot_pts - 0.14 * grf_dir[None, :], eye, target, width=700, height=560, fov_y_deg=36.0)
-    u_f1, v_f1, _ = _project_points(foot_pts - 0.015 * grf_dir[None, :], eye, target, width=700, height=560, fov_y_deg=36.0)
-    u_j, v_j, _ = _project_points(bx_np[calf_ids, :3], eye, target, width=700, height=560, fov_y_deg=36.0)
+        u_f0, v_f0, _ = _project_points(foot_pts - 0.14 * grf_dir[None, :], eye, target, width=700, height=560, fov_y_deg=36.0)
+        u_f1, v_f1, _ = _project_points(foot_pts - 0.015 * grf_dir[None, :], eye, target, width=700, height=560, fov_y_deg=36.0)
+        u_j, v_j, _ = _project_points(bx_np[calf_ids, :3], eye, target, width=700, height=560, fov_y_deg=36.0)
+    finally:
+        cam.close()
     del cam, s_gt
 
     img_conv = _crop_frac(ROOT / 'benchmarks' / 'results' / 'fig5_shac_vs_ppo_efficiency.png', 0.666, 0.0, 0.996, 0.995)
@@ -663,12 +669,15 @@ def build_s6_c2_mechanical_gripper_recovery(p6: dict[str, Any], out_path: Path, 
         fog_density=0.0, indirect_bounces=1, gi_samples=4, gi_intensity=0.85,
     )
     cp = look_at_pose((0.05, -0.37, 0.24), (0.0, 0.0, 0.14), device=device)
-    cam = GpuPbrCamera(
-        cfg, vis, mesh_visuals=static_meshes, texture_atlas=atlas, hdri=h_studio,
+    cam = create_pbr_camera(
+        cfg, vis, backend='auto', mesh_visuals=static_meshes, texture_atlas=atlas, hdri=h_studio,
         world=w_tf, batch=1, device=device,
     )
-    img_mis = _rgb_to_u8(cam.render(x_mis[:, -1].float(), cp).rgb[0])
-    img_rec = _rgb_to_u8(cam.render(x_rec[:, -1].float(), cp).rgb[0])
+    try:
+        img_mis = _rgb_to_u8(cam.render(x_mis[:, -1].float(), cp).rgb[0])
+        img_rec = _rgb_to_u8(cam.render(x_rec[:, -1].float(), cp).rgb[0])
+    finally:
+        cam.close()
     del cam, s_ctrl
 
     img_shac = _crop_frac(ROOT / 'benchmarks' / 'results' / 'fig5_shac_vs_ppo_efficiency.png', 0.334, 0.0, 0.662, 0.995)

@@ -993,10 +993,59 @@ __device__ __forceinline__ void eval_pipe_contact_cuda(
     }
 }
 
+__device__ __forceinline__ void eval_obs_field_d(
+    double wx,
+    double wy,
+    const double* __restrict__ obs,
+    double& z_g,
+    double& dz_dx,
+    double& dz_dy
+) {
+    if (obs == nullptr) return;
+    // Slot 0: [h0, x_start, x_end, steep_k] smooth step/plateau along -X
+    const double h0 = obs[0];
+    const double steep_k = obs[3];
+    if (h0 != 0.0 && steep_k > 0.0) {
+        const double x_start = obs[1];
+        const double x_end = obs[2];
+        double u1 = steep_k * (x_start - wx);
+        if (u1 < -30.0) u1 = -30.0;
+        if (u1 > 30.0) u1 = 30.0;
+        const double s1 = 1.0 / (1.0 + exp(-u1));
+        double s2 = 0.0;
+        if (x_end > -1e3) {
+            double u2 = steep_k * (x_end - wx);
+            if (u2 < -30.0) u2 = -30.0;
+            if (u2 > 30.0) u2 = 30.0;
+            s2 = 1.0 / (1.0 + exp(-u2));
+        }
+        z_g += h0 * (s1 - s2);
+        dz_dx += -steep_k * h0 * (s1 * (1.0 - s1) - s2 * (1.0 - s2));
+    }
+    // Slots 1..3: [h_i, cx_i, cy_i, inv_2r_i_sq] Gaussian boulder/pothole mounds
+    #pragma unroll
+    for (int slot = 1; slot < 4; ++slot) {
+        const double hi = obs[slot * 4 + 0];
+        const double inv2r2 = obs[slot * 4 + 3];
+        if (hi != 0.0 && inv2r2 > 0.0) {
+            const double dx = wx - obs[slot * 4 + 1];
+            const double dy = wy - obs[slot * 4 + 2];
+            const double arg = (dx * dx + dy * dy) * inv2r2;
+            if (arg < 20.0) {
+                const double he = hi * exp(-arg);
+                z_g += he;
+                dz_dx += -2.0 * inv2r2 * dx * he;
+                dz_dy += -2.0 * inv2r2 * dy * he;
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void eval_strip_node_contact_cuda(
     const double pos[3],
     const double vel[3],
     const double gg[5],
+    const double* __restrict__ obs,
     const double pc[12],
     int ground_contact,
     int strip_node_contact,
@@ -1013,7 +1062,7 @@ __device__ __forceinline__ void eval_strip_node_contact_cuda(
     double k_c[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     double fn_g = 0.0;
 
-    // 1. Strip-to-ground contact protection using exact ground_geom surface
+    // 1. Strip-to-ground contact protection using exact ground_geom + obs_field surface
     const double wx = pos[0], wy = pos[1], wz = pos[2];
     double z_g = gg[0] * wx + gg[1] * wy;
     double dz_dx = gg[0], dz_dy = gg[1];
@@ -1024,6 +1073,7 @@ __device__ __forceinline__ void eval_strip_node_contact_cuda(
         dz_dx += gg[2] * gg[3] * cx * cy;
         dz_dy -= gg[2] * gg[4] * sx * sy;
     }
+    eval_obs_field_d(wx, wy, obs, z_g, dz_dx, dz_dy);
     double up_raw[3] = {-dz_dx, -dz_dy, 1.0};
     double up_g[3]; unit3(up_raw, up_g);
     const double clr_g = (wz - z_g) * up_g[2];
@@ -1108,7 +1158,12 @@ __global__ void external_kernel_v3(
     const double* __restrict__ env_dynamics,// (B, 8): [backlash, static_mu_r, patch_r, capstan_mt, slack, yaw_sf, sv_db, clutch_drag_nm]
     const double* __restrict__ ground_geom, // (B, 5): [slope_x, slope_y, wave_amp, wave_kx, wave_ky]
     const double* __restrict__ pipe_cfg,    // (B, 12): generalized analytical pipe/bend/S/L-duct
-    double wheel_mass_kg
+    double wheel_mass_kg,
+    const double* __restrict__ plate_terrain,   // (B, P, 9): [roll, hc_k, unload_r, rut_lat_k, mu_lat_r, mu, wave_amp, wave_kx, wave_ky]
+    const bool* __restrict__ use_plate_terrain, // (B,)
+    const double* __restrict__ obs_field,       // (B, 16): compound geometric obstacle field
+    double tendon_rest_base,
+    double wheel_radius
 ) {
     const int P = 2 * count;
     const int local_env = threadIdx.y;
@@ -1226,7 +1281,7 @@ __global__ void external_kernel_v3(
                 double cap_mt_t = dyn[3];
                 if (cap_mt_t < 0.0) cap_mt_t = 0.0;
                 if (cap_mt_t > 0.6) cap_mt_t = 0.6;
-                double rest = (0.101 + env_slack) - sh_takeup[local_env][2 * seg + (k >> 1)];
+                double rest = (tendon_rest_base + env_slack) - sh_takeup[local_env][2 * seg + (k >> 1)];
                 double ext = len - rest;
                 double spd = dot3(dv, dir);
                 double c_eff = c_ten + 12.0 * cap_mt_t;
@@ -1354,24 +1409,30 @@ __global__ void external_kernel_v3(
 
     // 3. Each plate thread computes its 2 passive wheels in parallel & writes plate_ext[b, p]
     if (active_thread) {
-        const double wrad = 0.018;
+        const double wrad = wheel_radius;
         const double winertia = 0.5 * wheel_mass_kg * wrad * wrad;
         const double wstiff = 2000.0, wdamp = 8.0, wvisc = 2e-6;
         const double wgain = wstiff * h + wdamp;
         const double coast_decay = fmax(0.0, 1.0 - h * wvisc / winertia);
-        const double mu = wheel_mu[b];
+        const bool use_pt = use_plate_terrain[b];
+        const double* pt = use_pt ? (plate_terrain + ((int64_t)b * P + p) * 9) : nullptr;
         const double* terr = env_terrain + (int64_t)b * 5;
-        const double env_roll = terr[0];
-        const double env_hc_k = terr[1];
-        const double env_unload_r = terr[2];
-        const double env_rut_lat_k = terr[3];
-        const double env_mu_lat_r = terr[4];
+        const double* gg = ground_geom + (int64_t)b * 5;
+        const double* obs_b = obs_field ? (obs_field + (int64_t)b * 16) : nullptr;
+        const double env_roll      = use_pt ? pt[0] : terr[0];
+        const double env_hc_k      = use_pt ? pt[1] : terr[1];
+        const double env_unload_r  = use_pt ? pt[2] : terr[2];
+        const double env_rut_lat_k = use_pt ? pt[3] : terr[3];
+        const double env_mu_lat_r  = use_pt ? pt[4] : terr[4];
+        const double mu            = use_pt ? pt[5] : wheel_mu[b];
         const double env_backlash = dyn[0];
         const double env_static_mu_r = dyn[1];
         const double env_patch_r = dyn[2];
         const double env_clutch_drag = fmax(dyn[7], 0.0);
-        const double* gg = ground_geom + (int64_t)b * 5;
-        const double g_sx = gg[0], g_sy = gg[1], g_amp = gg[2], g_kx = gg[3], g_ky = gg[4];
+        const double g_sx = gg[0], g_sy = gg[1];
+        const double g_amp = use_pt ? pt[6] : gg[2];
+        const double g_kx  = use_pt ? pt[7] : gg[3];
+        const double g_ky  = use_pt ? pt[8] : gg[4];
 
         const double* xp = xb + p * 7;
         const double* vp = vb + p * 6;
@@ -1407,6 +1468,7 @@ __global__ void external_kernel_v3(
                     dz_dx += g_amp * g_kx * c_x * c_y;
                     dz_dy -= g_amp * g_ky * s_x * s_y;
                 }
+                eval_obs_field_d(wx, wy, obs_b, z_g, dz_dx, dz_dy);
                 double up_raw[3] = {-dz_dx, -dz_dy, 1.0};
                 double up_g[3]; unit3(up_raw, up_g);
                 double fwd_raw[3]; cross3(up_g, axle, fwd_raw);
@@ -1543,6 +1605,7 @@ __global__ void external_kernel_v3(
                     dz_dx += g_amp * g_kx * c_x * c_y;
                     dz_dy -= g_amp * g_ky * s_x * s_y;
                 }
+                eval_obs_field_d(wx, wy, obs_b, z_g, dz_dx, dz_dy);
                 double up_raw[3] = {-dz_dx, -dz_dy, 1.0};
                 double up_g[3]; unit3(up_raw, up_g);
                 double fwd_raw[3]; cross3(up_g, axle, fwd_raw);
@@ -1848,7 +1911,8 @@ void segment_solve_kernel_v3(
     const double* __restrict__ pipe_cfg,         // (B, 12)
     double* __restrict__ last_strip_wall_force,  // (B, S)
     double* __restrict__ last_strip_min_z,       // (B, S)
-    double gravity_z
+    double gravity_z,
+    const double* __restrict__ obs_field         // (B, 16)
 ) {
     const int E = (E_FIXED > 0) ? E_FIXED : E_rt;
     const int N_int = E - 1;
@@ -1883,6 +1947,7 @@ void segment_solve_kernel_v3(
     const double m_c = 1.0 + rayleigh_alpha * h;
     const double k_c = rayleigh_beta[b] * h + h * h;
     const double* gg_b = ground_geom + (int64_t)b * 5;
+    const double* obs_b = obs_field ? (obs_field + (int64_t)b * 16) : nullptr;
     const double* pc_b = pipe_cfg + (int64_t)b * 12;
     double strip_wall_sum = 0.0;
     double strip_min_z = 1e6;
@@ -2016,7 +2081,7 @@ void segment_solve_kernel_v3(
         }
         add_A00_unsheared_tri(R, Ae, D_cur_tri);
         eval_strip_node_contact_cuda(
-            xb + n0 * 7, vb + n0 * 6, gg_b, pc_b, ground_contact, strip_node_contact, h,
+            xb + n0 * 7, vb + n0 * 6, gg_b, obs_b, pc_b, ground_contact, strip_node_contact, h,
             r_cur, D_cur_tri, strip_wall_sum, strip_min_z
         );
 
@@ -2137,7 +2202,7 @@ void segment_solve_kernel_v3(
         }
         add_A00_unsheared_tri(R, Al, D_cur_tri);
         eval_strip_node_contact_cuda(
-            xb + n0 * 7, vb + n0 * 6, gg_b, pc_b, ground_contact, strip_node_contact, h,
+            xb + n0 * 7, vb + n0 * 6, gg_b, obs_b, pc_b, ground_contact, strip_node_contact, h,
             r_cur, D_cur_tri, strip_wall_sum, strip_min_z
         );
         if (strip_node_contact || (pc_b[0] > 0.5 && pc_b[10] > 0.0)) {
@@ -2287,8 +2352,12 @@ void segment_solve_kernel_v3(
         const double s0 = m0 / 0.28;
         const double s1 = m1 / 0.28;
         const double ray = 1.0 + rayleigh_alpha * h;
-        const double diag_m0[6] = {m0, m0, m0, plate_inertia[0] * s0, plate_inertia[1] * s0, plate_inertia[2] * s0};
-        const double diag_m1[6] = {m1, m1, m1, plate_inertia[0] * s1, plate_inertia[1] * s1, plate_inertia[2] * s1};
+        double R0[9], R1[9];
+        qmat(xb + p0 * 7 + 3, R0);
+        qmat(xb + p1 * 7 + 3, R1);
+        double I0w[3][3], I1w[3][3];
+        rot_diag_3x3(R0, plate_inertia[0] * s0, plate_inertia[1] * s0, plate_inertia[2] * s0, I0w);
+        rot_diag_3x3(R1, plate_inertia[0] * s1, plate_inertia[1] * s1, plate_inertia[2] * s1, I1w);
 
         const double* vp0_old = vb + p0 * 6;
         const double* vp1_old = vb + p1 * 6;
@@ -2296,15 +2365,43 @@ void segment_solve_kernel_v3(
         const double* ep1 = plate_ext + ((int64_t)b * P + p1) * 6;
 
         #pragma unroll
-        for (int c = 0; c < 6; ++c) {
+        for (int c = 0; c < 3; ++c) {
             double gc = (c == 2) ? gravity_z * h : 0.0;
             int d0_idx = ((c * (c + 1)) >> 1) + c;
             int c1 = 6 + c;
             int d1_idx = ((c1 * (c1 + 1)) >> 1) + c1;
-            seg_sm[d0_idx] += ray * diag_m0[c];
-            seg_sm[d1_idx] += ray * diag_m1[c];
-            seg_sm[78 + c] += h * ep0[c] + diag_m0[c] * (vp0_old[c] + gc);
-            seg_sm[78 + 6 + c] += h * ep1[c] + diag_m1[c] * (vp1_old[c] + gc);
+            seg_sm[d0_idx] += ray * m0;
+            seg_sm[d1_idx] += ray * m1;
+            seg_sm[78 + c] += h * ep0[c] + m0 * (vp0_old[c] + gc);
+            seg_sm[78 + 6 + c] += h * ep1[c] + m1 * (vp1_old[c] + gc);
+        }
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            int row0 = 3 + r;
+            int row1 = 9 + r;
+            int row0_off = (row0 * (row0 + 1)) >> 1;
+            int row1_off = (row1 * (row1 + 1)) >> 1;
+            #pragma unroll
+            for (int c = 0; c <= r; ++c) {
+                seg_sm[row0_off + 3 + c] += ray * I0w[r][c];
+                seg_sm[row1_off + 9 + c] += ray * I1w[r][c];
+            }
+        }
+        double w0[3] = {vp0_old[3], vp0_old[4], vp0_old[5]};
+        double w1[3] = {vp1_old[3], vp1_old[4], vp1_old[5]};
+        double Iw0[3], Iw1[3];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            Iw0[r] = I0w[r][0] * w0[0] + I0w[r][1] * w0[1] + I0w[r][2] * w0[2];
+            Iw1[r] = I1w[r][0] * w1[0] + I1w[r][1] * w1[1] + I1w[r][2] * w1[2];
+        }
+        double g0[3], g1[3];
+        cross3(w0, Iw0, g0);
+        cross3(w1, Iw1, g1);
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            seg_sm[78 + 3 + r] += h * (ep0[3 + r] - g0[r]) + Iw0[r];
+            seg_sm[78 + 9 + r] += h * (ep1[3 + r] - g1[r]) + Iw1[r];
         }
 
         if (implicit_contact) {
@@ -2475,7 +2572,12 @@ void fused_advance_steps_cuda(
     torch::Tensor last_strip_wall_force,
     torch::Tensor last_strip_min_z,
     double wheel_mass_kg,
-    double gravity_z = -9.81
+    double gravity_z,
+    torch::Tensor plate_terrain,
+    torch::Tensor use_plate_terrain,
+    torch::Tensor obs_field,
+    double tendon_rest_base,
+    double wheel_radius
 ) {
     const int B = (int)x.size(0);
     const int D = (int)x.size(1);
@@ -2538,7 +2640,12 @@ void fused_advance_steps_cuda(
             env_dynamics.data_ptr<double>(),
             ground_geom.data_ptr<double>(),
             pipe_cfg.data_ptr<double>(),
-            wheel_mass_kg
+            wheel_mass_kg,
+            plate_terrain.data_ptr<double>(),
+            use_plate_terrain.data_ptr<bool>(),
+            obs_field.data_ptr<double>(),
+            tendon_rest_base,
+            wheel_radius
         );
 
         if (E == 16) {
@@ -2555,7 +2662,7 @@ void fused_advance_steps_cuda(
                 rayleigh_alpha, plate_masses.data_ptr<double>(), rayleigh_beta.data_ptr<double>(),
                 gc_i, snc_i, ground_geom.data_ptr<double>(), pipe_cfg.data_ptr<double>(),
                 last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>(),
-                gravity_z
+                gravity_z, obs_field.data_ptr<double>()
             );
         } else if (E == 8) {
             segment_solve_kernel_v3<8><<<seg_blocks, SEG_THREADS, 0, stream>>>(
@@ -2571,7 +2678,7 @@ void fused_advance_steps_cuda(
                 rayleigh_alpha, plate_masses.data_ptr<double>(), rayleigh_beta.data_ptr<double>(),
                 gc_i, snc_i, ground_geom.data_ptr<double>(), pipe_cfg.data_ptr<double>(),
                 last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>(),
-                gravity_z
+                gravity_z, obs_field.data_ptr<double>()
             );
         } else {
             segment_solve_kernel_v3<0><<<seg_blocks, SEG_THREADS, 0, stream>>>(
@@ -2587,7 +2694,7 @@ void fused_advance_steps_cuda(
                 rayleigh_alpha, plate_masses.data_ptr<double>(), rayleigh_beta.data_ptr<double>(),
                 gc_i, snc_i, ground_geom.data_ptr<double>(), pipe_cfg.data_ptr<double>(),
                 last_strip_wall_force.data_ptr<double>(), last_strip_min_z.data_ptr<double>(),
-                gravity_z
+                gravity_z, obs_field.data_ptr<double>()
             );
         }
     }

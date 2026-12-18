@@ -20,6 +20,8 @@
 
 mod rust_core_abi;
 pub use rust_core_abi::*;
+mod terrain_gpu_abi;
+pub use terrain_gpu_abi::*;
 
 use fg_contact::{ArpcSiteState, LcpSolverConfig, LcpSolverMethod};
 use fg_ir::schema::GraphRomSpec;

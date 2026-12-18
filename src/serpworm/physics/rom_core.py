@@ -39,9 +39,10 @@ class RomCore:
         hardware=None,
         rom: SteelStripROM | None = None,
         tangent_interval: int = 4,
+        _load_v1_ext: bool = True,
     ):
-        if count != 5:
-            raise ValueError('RomCore currently supports 5-segment (10-plate) robots (count=5)')
+        if int(count) not in (5, 6):
+            raise ValueError(f'RomCore supports 5- or 6-segment robots (count in (5, 6)), got {count}')
         if batch < 1 or not (0.0 < dt <= 0.002):
             raise ValueError('Invalid batch size or time step')
         if int(tangent_interval) < 1:
@@ -52,7 +53,7 @@ class RomCore:
         if dtype != torch.float32:
             raise ValueError('RomCore runs strictly in float32')
 
-        self.count = 5
+        self.count = int(count)
         self.batch = int(batch)
         self.dt = float(dt)
         self.device = dev
@@ -155,19 +156,20 @@ class RomCore:
             if getattr(hardware, 'wheel_track_scale', None) is not None:
                 self.parameters['wheel_track_scale'] = float(hardware.wheel_track_scale)
                 custom_topo = True
-        npz_path = data_dir / 'topology_5.npz'
-        if (not custom_topo) and npz_path.is_file():
+        npz_path = data_dir / f'topology_{self.count}.npz'
+        if self.count == 5 and (not custom_topo) and npz_path.is_file():
             raw = dict(np.load(npz_path))
         else:
-            raw = build_topology(count=5, elements_per_strip=16, parameters=self.parameters)
+            raw = build_topology(count=self.count, elements_per_strip=16, parameters=self.parameters)
 
         # Fit or load cached universal 1-strip ROM matching this hardware's spring steel
         self.rom = rom if rom is not None else fit_steel_strip_rom(hardware=hardware, device=dev, inputs_dir=data_dir)
-        self._rom_ext = get_extension()
+        self._rom_ext = get_extension() if (_load_v1_ext and self.count == 5) else None
 
-        self.P = 10
-        self.D = 10
-        self.S = 5
+        self.P = 2 * self.count
+        self.D = self.P
+        self.S = self.count
+        self.YAW = self.count - 1
         self.E = 1
 
         # Per-env dynamics / terrain / geometry parameters (all contiguous FP32 CUDA)
@@ -207,6 +209,12 @@ class RomCore:
 
         self.rayleigh_beta_env = torch.full((self.batch,), self.rayleigh_beta, device=dev, dtype=torch.float32)
         self.ground_geom = torch.zeros((self.batch, 5), device=dev, dtype=torch.float32)
+        self.plate_terrain = torch.empty((self.batch, self.P, 9), device=dev, dtype=torch.float32)
+        self.plate_terrain[:, :, 0:5] = self.env_terrain[:, None, 0:5]
+        self.plate_terrain[:, :, 5] = self.wheel_mu[:, 0, 0:1]
+        self.plate_terrain[:, :, 6:9] = self.ground_geom[:, None, 2:5]
+        self.use_plate_terrain = torch.zeros((self.batch,), device=dev, dtype=torch.bool)
+        self.obs_field = torch.zeros((self.batch, 16), device=dev, dtype=torch.float32)
         self.wall_cfg = torch.zeros((self.batch, 5), device=dev, dtype=torch.float32)
         self.wall_cfg[:, 1] = 1e6
         self.wall_cfg[:, 2] = 1e6
@@ -252,32 +260,33 @@ class RomCore:
         self.v = torch.zeros((self.batch, self.P, 6), device=dev, dtype=torch.float32)
         self.servo = torch.zeros((self.batch, self.P), device=dev, dtype=torch.float32)
         self.target = self.servo.clone()
-        self.yaw = torch.zeros((self.batch, 4), device=dev, dtype=torch.float32)
+        self.yaw = torch.zeros((self.batch, self.YAW), device=dev, dtype=torch.float32)
         self.spin = torch.zeros((self.batch, self.P, 2), device=dev, dtype=torch.float32)
         self.angle = self.spin.clone()
         self.memory = torch.zeros((self.batch, self.P, 2, 3), device=dev, dtype=torch.float32)
         self.ratchet_play = torch.zeros((self.batch, self.P, 2), device=dev, dtype=torch.float32)
         self.soil_sinkage = torch.zeros((self.batch, self.P, 2), device=dev, dtype=torch.float32)
-        self.tension = torch.zeros((self.batch, 5, 4), device=dev, dtype=torch.float32)
+        self.tension = torch.zeros((self.batch, self.count, 4), device=dev, dtype=torch.float32)
         self.support = self.spin.clone()
         self.last_slip = torch.zeros((self.batch, self.P, 2, 2), device=dev, dtype=torch.float32)
-        self.last_yaw_torque = torch.zeros((self.batch, 4), device=dev, dtype=torch.float32)
-        self.last_yaw_torque_cap = torch.full((self.batch, 4), ytlim, device=dev, dtype=torch.float32)
+        self.last_yaw_torque = torch.zeros((self.batch, self.YAW), device=dev, dtype=torch.float32)
+        self.last_yaw_torque_cap = torch.full((self.batch, self.YAW), ytlim, device=dev, dtype=torch.float32)
         self.last_wall_force = torch.zeros((self.batch, self.P), device=dev, dtype=torch.float32)
-        self.last_strip_wall_force = torch.zeros((self.batch, 5), device=dev, dtype=torch.float32)
-        self.last_strip_min_z = torch.full((self.batch, 5), 0.10, device=dev, dtype=torch.float32)
+        self.last_strip_wall_force = torch.zeros((self.batch, self.count), device=dev, dtype=torch.float32)
+        self.last_strip_min_z = torch.full((self.batch, self.count), 0.10, device=dev, dtype=torch.float32)
         self.failed = torch.zeros((), device=dev, dtype=torch.bool)
         self.graph = None
         self.graph_steps = 0
 
         # Reusable output buffers for zero-allocation fused policy_step & geom_clearance calls
-        self._out_packet = torch.empty((self.batch, 20), device=dev, dtype=torch.float32)
-        self._out_q = torch.empty((self.batch, 4), device=dev, dtype=torch.float32)
+        pkt_dim = self.P + self.YAW + 6
+        self._out_packet = torch.empty((self.batch, pkt_dim), device=dev, dtype=torch.float32)
+        self._out_q = torch.empty((self.batch, self.YAW), device=dev, dtype=torch.float32)
         self._out_telemetry = torch.empty((self.batch, 8), device=dev, dtype=torch.float32)
-        self._out_in_pipe = torch.empty((self.batch, 10), device=dev, dtype=torch.bool)
-        self._out_lat_off = torch.empty((self.batch, 10), device=dev, dtype=torch.float32)
+        self._out_in_pipe = torch.empty((self.batch, self.P), device=dev, dtype=torch.bool)
+        self._out_lat_off = torch.empty((self.batch, self.P), device=dev, dtype=torch.float32)
         self._out_arc_body = torch.empty((self.batch,), device=dev, dtype=torch.float32)
-        self._out_zg_plates = torch.empty((self.batch, 10), device=dev, dtype=torch.float32)
+        self._out_zg_plates = torch.empty((self.batch, self.P), device=dev, dtype=torch.float32)
         self._out_clearance = torch.empty((self.batch,), device=dev, dtype=torch.float32)
 
     def tensor(self, x, dtype=None) -> torch.Tensor:
@@ -287,19 +296,47 @@ class RomCore:
         """No-op: persistent warp-SMEM CUDA kernel already executes all substeps in 1 launch."""
         _ = steps
 
-    def ground_height_and_normal(self, xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def ground_height_and_normal(self, xy: torch.Tensor, *, use_plate_geom: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         shape_b = (self.batch,) + (1,) * (xy.ndim - 2)
         sx = self.ground_geom[:, 0].reshape(shape_b)
         sy = self.ground_geom[:, 1].reshape(shape_b)
         amp = self.ground_geom[:, 2].reshape(shape_b)
         kx = self.ground_geom[:, 3].reshape(shape_b)
         ky = self.ground_geom[:, 4].reshape(shape_b)
+        if use_plate_geom and xy.ndim == 4 and xy.shape[1] == self.P:
+            pt_mask = self.use_plate_terrain[:, None, None]
+            amp = torch.where(pt_mask, self.plate_terrain[:, :, 6:7], amp)
+            kx = torch.where(pt_mask, self.plate_terrain[:, :, 7:8], kx)
+            ky = torch.where(pt_mask, self.plate_terrain[:, :, 8:9], ky)
         wx, wy = xy[..., 0], xy[..., 1]
         s_x, c_x = torch.sin(kx * wx), torch.cos(kx * wx)
         s_y, c_y = torch.sin(ky * wy), torch.cos(ky * wy)
         z_g = sx * wx + sy * wy + amp * s_x * c_y
         dz_dx = sx + amp * kx * c_x * c_y
         dz_dy = sy - amp * ky * s_x * s_y
+        obs = self.obs_field
+        h0 = obs[:, 0].reshape(shape_b)
+        xs0 = obs[:, 1].reshape(shape_b)
+        xe0 = obs[:, 2].reshape(shape_b)
+        sk0 = obs[:, 3].reshape(shape_b)
+        act0 = (h0 != 0.0) & (sk0 > 0.0)
+        s1 = torch.sigmoid((sk0 * (xs0 - wx)).clamp(-30.0, 30.0))
+        s2 = torch.where(xe0 > -1e3, torch.sigmoid((sk0 * (xe0 - wx)).clamp(-30.0, 30.0)), torch.zeros_like(s1))
+        z_g = z_g + torch.where(act0, h0 * (s1 - s2), torch.zeros_like(z_g))
+        dz_dx = dz_dx + torch.where(act0, -sk0 * h0 * (s1 * (1.0 - s1) - s2 * (1.0 - s2)), torch.zeros_like(dz_dx))
+        for slot in (1, 2, 3):
+            hi = obs[:, slot * 4 + 0].reshape(shape_b)
+            cxi = obs[:, slot * 4 + 1].reshape(shape_b)
+            cyi = obs[:, slot * 4 + 2].reshape(shape_b)
+            inv2r2 = obs[:, slot * 4 + 3].reshape(shape_b)
+            dx = wx - cxi
+            dy = wy - cyi
+            arg = (dx * dx + dy * dy) * inv2r2
+            acti = (hi != 0.0) & (inv2r2 > 0.0) & (arg < 20.0)
+            he = torch.where(acti, hi * torch.exp(-arg.clamp(0.0, 20.0)), torch.zeros_like(z_g))
+            z_g = z_g + he
+            dz_dx = dz_dx - 2.0 * inv2r2 * dx * he
+            dz_dy = dz_dy - 2.0 * inv2r2 * dy * he
         up_raw = torch.stack((-dz_dx, -dz_dy, torch.ones_like(z_g)), dim=-1)
         return z_g, unit(up_raw)
 
@@ -325,6 +362,8 @@ class RomCore:
         n_steps = int(steps)
         if n_steps <= 0:
             return
+        if self._rom_ext is None:
+            raise RuntimeError('V1 RomCore extension is only available for count=5; use RomHyperCore for count=6')
         self._rom_ext.advance_steps(
             n_steps, self.tangent_interval, self.dt, self.ground_contact, self.stop_gap,
             self.tendon_crank_mode, self.horn_radius, self.guide_dist, self.tendon_stiffness, self.tendon_damping,
@@ -379,6 +418,8 @@ class RomCore:
         dq: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run all 50 Hz sensor ticks + substeps + actuation + telemetry in ONE CUDA kernel launch."""
+        if self._rom_ext is None:
+            raise RuntimeError('V1 policy_step is only available for count=5 RomCore')
         d_arg = None if delay_ticks is None else delay_ticks.to(dtype=torch.int32).contiguous()
         n_arg = None if sensor_noise is None else sensor_noise.contiguous()
         self._rom_ext.policy_step(
@@ -422,6 +463,8 @@ class RomCore:
         self, compute_clearance: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Fused CUDA evaluation of (in_pipe[B,10], lat_off[B,10], arc_body[B], zg_plates[B,10], clearance[B])."""
+        if self._rom_ext is None:
+            raise RuntimeError('V1 eval_geom_and_clearance is only available for count=5 RomCore')
         self._rom_ext.eval_geom_clearance(
             bool(compute_clearance),
             self.x, self.pipe_cfg, self.wall_cfg, self.ground_geom, self.mounts,

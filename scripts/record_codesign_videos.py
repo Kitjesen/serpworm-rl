@@ -50,6 +50,7 @@ from flexgraph.render.mesh_textures import (
     make_outdoor_daylight_hdri,
     make_studio_softbox_hdri,
 )
+from flexgraph.render import create_pbr_camera
 from flexgraph.render.pbr_camera_gpu import (
     DeformableMeshSpec,
     GpuPbrCamera,
@@ -789,8 +790,8 @@ def render_race_frames(
         ambient_scale=0.44, exposure=0.98, fog_density=0.0015,
     )
     world = ComposableSDFWorld(primitives=[HeightFieldSDF(z_offset_m=floor_z, mat_id=0)])
-    cam = GpuPbrCamera(
-        cfg, link_vis, mesh_visuals=mesh_vis + static_meshes,
+    cam = create_pbr_camera(
+        cfg, link_vis, backend='auto', mesh_visuals=mesh_vis + static_meshes,
         deformable_mesh=deform_spec, particle_visual=part_spec,
         texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
     )
@@ -1014,28 +1015,31 @@ def _run_self_test(out_png: Path) -> None:
 
     cfg = PbrCameraCfg(width=1280, height=720, fov_y_deg=38.0, supersample=2, shadow_samples=4, ao_samples=4,
                        sun_azimuth_deg=82.0, sun_elevation_deg=32.0, sun_intensity=3.2, ambient_scale=0.52)
-    cam = GpuPbrCamera(cfg, lv0 + lv1, mesh_visuals=mv0 + mv1 + static_m, deformable_mesh=deform_spec,
-                       texture_atlas=atlas, hdri=hdri, world=ComposableSDFWorld([HeightFieldSDF()]), batch=1, device=dev)
-    bx = np.concatenate([
-        build_robot_body_poses_30(x0[:10], mounts, alpha_W=1.0, y_offset=+0.26),
-        build_robot_body_poses_30(x_opt[:10], mounts, alpha_W=1.24, y_offset=-0.26),
-    ], axis=0)
-    dv = np.concatenate([
-        compute_solid_ribbons_verts(x0, sn, transforms, anchors, guides, mounts, alpha_t=1.0, alpha_W=1.0, y_offset=+0.26),
-        compute_solid_ribbons_verts(x_opt, sn, transforms, anchors, guides, mounts, alpha_t=1.28, alpha_W=1.24, y_offset=-0.26),
-    ], axis=0)
-    cp = look_at_pose((xc + 0.35, -1.18, 0.72), (xc - 0.08, 0.0, 0.10), device=dev).reshape(1, 7)
-    bx_gpu = torch.from_numpy(bx).to(dev).unsqueeze(0)
-    dv_gpu = torch.from_numpy(dv).to(dev).unsqueeze(0)
-    cam.render(bx_gpu, cp, deform_verts=dv_gpu)
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    cam.render(bx_gpu, cp, deform_verts=dv_gpu)
-    torch.cuda.synchronize()
-    ms = (time.perf_counter() - t0) * 1000.0
-    out_png.parent.mkdir(parents=True, exist_ok=True)
-    Image.fromarray(cam.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(out_png)
-    print(f'[CoDesign CAD Self-Test] saved={out_png} | 1280x720 2x2 SSAA dual-robot steady-state={ms:.1f} ms')
+    cam = create_pbr_camera(cfg, lv0 + lv1, backend='auto', mesh_visuals=mv0 + mv1 + static_m, deformable_mesh=deform_spec,
+                            texture_atlas=atlas, hdri=hdri, world=ComposableSDFWorld([HeightFieldSDF()]), batch=1, device=dev)
+    try:
+        bx = np.concatenate([
+            build_robot_body_poses_30(x0[:10], mounts, alpha_W=1.0, y_offset=+0.26),
+            build_robot_body_poses_30(x_opt[:10], mounts, alpha_W=1.24, y_offset=-0.26),
+        ], axis=0)
+        dv = np.concatenate([
+            compute_solid_ribbons_verts(x0, sn, transforms, anchors, guides, mounts, alpha_t=1.0, alpha_W=1.0, y_offset=+0.26),
+            compute_solid_ribbons_verts(x_opt, sn, transforms, anchors, guides, mounts, alpha_t=1.28, alpha_W=1.24, y_offset=-0.26),
+        ], axis=0)
+        cp = look_at_pose((xc + 0.35, -1.18, 0.72), (xc - 0.08, 0.0, 0.10), device=dev).reshape(1, 7)
+        bx_gpu = torch.from_numpy(bx).to(dev).unsqueeze(0)
+        dv_gpu = torch.from_numpy(dv).to(dev).unsqueeze(0)
+        cam.render(bx_gpu, cp, deform_verts=dv_gpu)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        cam.render(bx_gpu, cp, deform_verts=dv_gpu)
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - t0) * 1000.0
+        out_png.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(cam.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(out_png)
+        print(f'[CoDesign CAD Self-Test] saved={out_png} | 1280x720 2x2 SSAA dual-robot steady-state={ms:.1f} ms')
+    finally:
+        cam.close()
 
 
 def main(argv: list[str] | None = None) -> None:

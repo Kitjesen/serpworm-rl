@@ -194,7 +194,8 @@ def eval_nl_basis_grad_torch(ut: torch.Tensor, ur: torch.Tensor) -> torch.Tensor
 
 def _rom_cache_key(hardware: HardwareConfig, inputs_dir: Path) -> str:
     params_bytes = (inputs_dir / 'parameters.json').read_bytes()
-    topo_bytes = (inputs_dir / 'topology_5.npz').read_bytes()
+    topo_path = inputs_dir / 'topology_5.npz'
+    topo_sha = hashlib.sha256(topo_path.read_bytes()).hexdigest()[:12] if topo_path.is_file() else 'parametric'
     spec = {
         'v': 2,
         'strip_width_m': getattr(hardware, 'strip_width_m', None),
@@ -208,7 +209,7 @@ def _rom_cache_key(hardware: HardwareConfig, inputs_dir: Path) -> str:
         'tendon_guide_dist_m': float(getattr(hardware, 'tendon_guide_dist_m', 0.0350)),
         'tendon_y_m': float(getattr(hardware, 'tendon_y_m', 0.0285)),
         'params_sha': hashlib.sha256(params_bytes).hexdigest()[:12],
-        'topo_sha': hashlib.sha256(topo_bytes).hexdigest()[:12],
+        'topo_sha': topo_sha,
     }
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode('utf-8')).hexdigest()[:14]
 

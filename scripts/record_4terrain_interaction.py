@@ -21,9 +21,11 @@ import argparse
 import json
 import math
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -48,9 +50,9 @@ from flexgraph.render.mesh_textures import (
     make_matte_rubber_texture,
     make_outdoor_daylight_hdri,
 )
+from flexgraph.render import create_pbr_camera
 from flexgraph.render.pbr_camera_gpu import (
     DeformableMeshSpec,
-    GpuPbrCamera,
     LinkVisualSpec,
     MeshVisualSpec,
     ParticleCloudVisualSpec,
@@ -77,25 +79,248 @@ from record_terramechanics_videos import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 V2_MANIFEST_PATH = REPO_ROOT / 'assets' / 'cad' / 'meshes' / 'integrated_head_v2' / 'manifest.json'
-DEFAULT_TRAJ_DIR = REPO_ROOT / 'runs' / 'demos' / 'four_terrains'
+DEFAULT_TRAJ_DIR = REPO_ROOT / 'runs' / 'demos' / 'four_terrains_v2'
+_V2_STL_CACHE: dict[tuple[str, float], TriangleMeshAsset] = {}
 DEFAULT_ARTIFACT_DIR = Path(
     r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201'
 )
 
 
+_NVENC_OK: bool | None = None
+
+
+def _has_h264_nvenc() -> bool:
+    """Probe once whether ffmpeg h264_nvenc hardware encoding works on this GPU."""
+    global _NVENC_OK
+    if _NVENC_OK is not None:
+        return _NVENC_OK
+    try:
+        r = subprocess.run(
+            [_find_ffmpeg(), '-hide_banner', '-loglevel', 'error', '-f', 'lavfi',
+             '-i', 'color=c=black:s=128x128:d=0.04:r=25', '-frames:v', '1',
+             '-c:v', 'h264_nvenc', '-f', 'null', '-'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+        )
+        _NVENC_OK = (r.returncode == 0)
+    except Exception:
+        _NVENC_OK = False
+    return _NVENC_OK
+
+
 def _open_ffmpeg_writer(out_mp4: Path, width: int, height: int, fps: int) -> subprocess.Popen:
-    """Launch ffmpeg video encoder without a filled stderr pipe deadlock on Windows."""
+    """Launch ffmpeg video encoder preferring hardware h264_nvenc (libx264 fallback)."""
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    if _has_h264_nvenc():
+        vcodec_args = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '17', '-b:v', '0']
+    else:
+        vcodec_args = ['-c:v', 'libx264', '-crf', '15', '-preset', 'medium']
     cmd = [
         _find_ffmpeg(), '-y', '-nostats', '-loglevel', 'error',
         '-f', 'rawvideo', '-vcodec', 'rawvideo',
         '-s', f'{width}x{height}', '-pix_fmt', 'rgb24', '-r', str(fps),
         '-i', '-',
-        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '15',
-        '-preset', 'medium', '-movflags', '+faststart',
+        *vcodec_args, '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
         str(out_mp4),
     ]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class _AsyncVideoWriter:
+    """4-slot pinned-memory async ring writer supporting direct GPU BT.709 NV12 -> h264_nvenc."""
+
+    def __init__(
+        self,
+        out_mp4: Path,
+        width: int,
+        height: int,
+        fps: int,
+        *,
+        use_nv12: bool = True,
+        n_slots: int = 4,
+    ) -> None:
+        self.out_mp4 = Path(out_mp4)
+        self.out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        self.width = int(width)
+        self.height = int(height)
+        self.use_nv12 = bool(use_nv12 and torch.cuda.is_available() and (self.width & 3) == 0 and (self.height & 1) == 0)
+        self.n_slots = max(2, int(n_slots))
+
+        if _has_h264_nvenc():
+            vcodec_args = ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '17', '-b:v', '0']
+        else:
+            vcodec_args = ['-c:v', 'libx264', '-crf', '15', '-preset', 'medium']
+
+        if self.use_nv12:
+            pix_args = [
+                '-pix_fmt', 'nv12', '-s', f'{self.width}x{self.height}', '-r', str(fps),
+                '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv',
+            ]
+        else:
+            pix_args = ['-pix_fmt', 'rgb24', '-s', f'{self.width}x{self.height}', '-r', str(fps)]
+
+        cmd = [
+            _find_ffmpeg(), '-y', '-nostats', '-loglevel', 'error',
+            '-f', 'rawvideo', '-vcodec', 'rawvideo',
+            *pix_args, '-i', '-',
+            *vcodec_args, '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+            str(self.out_mp4),
+        ]
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            bufsize=8 * 1024 * 1024,
+        )
+        assert self._proc.stdin is not None
+        self._stdin = self._proc.stdin
+        self._slot_sem = threading.Semaphore(self.n_slots)
+        self._write_q: queue.Queue[int | None] = queue.Queue()
+        self._err: list[BaseException] = []
+        self._next_slot = 0
+
+        if self.use_nv12:
+            nv12_shape = (self.height * 3 // 2, self.width)
+            self._pinned = [torch.empty(nv12_shape, device='cpu', dtype=torch.uint8, pin_memory=True) for _ in range(self.n_slots)]
+            self._mvs = [memoryview(t.numpy()) for t in self._pinned]
+            self._ev_render = [torch.cuda.Event() for _ in range(self.n_slots)]
+            self._ev_copy = [torch.cuda.Event() for _ in range(self.n_slots)]
+            self._copy_stream = torch.cuda.Stream()
+        else:
+            self._pinned = [np.empty((self.height, self.width, 3), dtype=np.uint8) for _ in range(self.n_slots)]
+            self._mvs = [memoryview(a) for a in self._pinned]
+            self._ev_render = []
+            self._ev_copy = []
+            self._copy_stream = None
+
+        self._thr = threading.Thread(target=self._writer_loop, daemon=True)
+        self._thr.start()
+
+    def _writer_loop(self) -> None:
+        while True:
+            item = self._write_q.get()
+            if item is None:
+                return
+            try:
+                if self.use_nv12:
+                    self._ev_copy[item].synchronize()
+                self._stdin.write(self._mvs[item])
+            except BaseException as exc:
+                self._err.append(exc)
+            finally:
+                self._slot_sem.release()
+
+    def write_nv12_gpu(self, nv12_gpu: torch.Tensor) -> None:
+        self._slot_sem.acquire()
+        if self._err:
+            self._slot_sem.release()
+            raise self._err[0]
+        slot = self._next_slot
+        self._next_slot = (slot + 1) % self.n_slots
+        default_stream = torch.cuda.current_stream(nv12_gpu.device)
+        self._ev_render[slot].record(default_stream)
+        assert self._copy_stream is not None
+        with torch.cuda.stream(self._copy_stream):
+            self._copy_stream.wait_event(self._ev_render[slot])
+            self._pinned[slot].copy_(nv12_gpu, non_blocking=True)
+            nv12_gpu.record_stream(self._copy_stream)
+            self._ev_copy[slot].record(self._copy_stream)
+        self._write_q.put(slot)
+
+    def write_rgb(self, rgb_u8: np.ndarray) -> None:
+        self._slot_sem.acquire()
+        if self._err:
+            self._slot_sem.release()
+            raise self._err[0]
+        slot = self._next_slot
+        self._next_slot = (slot + 1) % self.n_slots
+        np.copyto(self._pinned[slot], rgb_u8)
+        self._write_q.put(slot)
+
+    def finish(self, keyframes: list[np.ndarray], kf_p: Path, label: str) -> None:
+        self._write_q.put(None)
+        self._thr.join()
+        if self._err:
+            self._stdin.close()
+            self._proc.wait()
+            raise self._err[0]
+        self._stdin.close()
+        rc = self._proc.wait()
+        if rc != 0:
+            raise RuntimeError(f'ffmpeg failed for {label}: rc={rc}')
+        _save_keyframe_strip(keyframes, kf_p, cols=3)
+
+    def abort(self) -> None:
+        self._write_q.put(None)
+        self._thr.join(timeout=5.0)
+        try:
+            self._stdin.close()
+        except Exception:
+            pass
+        try:
+            self._proc.wait(timeout=5.0)
+        except Exception:
+            pass
+
+
+def _make_pbr_camera(renderer: str, cfg: PbrCameraCfg, visuals: list[LinkVisualSpec], **kwargs: Any) -> Any:
+    return create_pbr_camera(cfg, visuals, backend=renderer, **kwargs)
+
+
+def _grab_rgb_u8(cam: Any) -> np.ndarray:
+    if hasattr(cam, 'rgb_uint8_numpy'):
+        return cam.rgb_uint8_numpy()
+    return cam.rgb_uint8()[0].cpu().numpy()
+
+
+def _close_camera(cam: Any) -> None:
+    if hasattr(cam, 'close'):
+        cam.close()
+
+
+def _smooth_hf_2d_gpu(hf: torch.Tensor, passes: int = 2) -> torch.Tensor:
+    """Fast GPU 3x3 binomial smoothing matching ``_smooth_hf_2d``."""
+    x = hf.unsqueeze(0).unsqueeze(0)
+    k = hf.new_tensor([[0.0625, 0.125, 0.0625], [0.125, 0.25, 0.125], [0.0625, 0.125, 0.0625]]).view(1, 1, 3, 3)
+    for _ in range(int(passes)):
+        x = torch.nn.functional.conv2d(torch.nn.functional.pad(x, (1, 1, 1, 1), mode='replicate'), k)
+    return x[0, 0]
+
+
+def _swept_footprint_mask_gpu(
+    grid_xy_flat: torch.Tensor,
+    x_hist_t: torch.Tensor,
+    fi: int,
+    n_plates: int,
+    *,
+    r_inner: float = 0.065,
+    r_outer: float = 0.145,
+) -> torch.Tensor:
+    idxs = torch.linspace(0, max(0, fi), min(16, max(1, fi + 1)), device=grid_xy_flat.device).round().long().unique()
+    pts = x_hist_t[idxs, :n_plates, :2].reshape(-1, 2)
+    head_ext = x_hist_t[idxs, n_plates - 1, :2] + grid_xy_flat.new_tensor([[-0.04, 0.0]])
+    tail_ext = x_hist_t[idxs, 0, :2] + grid_xy_flat.new_tensor([[0.04, 0.0]])
+    pts_all = torch.cat((pts, head_ext, tail_ext), dim=0)
+    d = torch.cdist(grid_xy_flat, pts_all).amin(dim=1)
+    t = 1.0 - ((d - float(r_inner)) / max(float(r_outer - r_inner), 1e-4)).clamp(0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _compute_unified_ground_uvs_gpu(gx: torch.Tensor, gy: torch.Tensor, compaction: torch.Tensor) -> torch.Tensor:
+    tw = 1.0 - ((gy * 2.0 + gx * 0.20).remainder(2.0) - 1.0).abs()
+    u0 = 0.285 + 0.360 * tw
+    v0 = gx * 2.2
+    c = compaction.clamp(0.0, 1.0)
+    blend = (c * 4.0).clamp(0.0, 1.0)
+    u = (1.0 - blend) * u0 + blend * (0.675 + 0.295 * c)
+    return torch.stack((u.clamp(0.275, 0.98), v0), dim=-1)
+
+
+def _compute_groove_intensity_gpu(hf: torch.Tensor, hf0: torch.Tensor, terrain_kind: str) -> torch.Tensor:
+    dh = hf - hf0
+    dh_rel = dh - torch.median(dh, dim=1, keepdim=True).values
+    if terrain_kind == 'mud':
+        return ((-dh_rel - 0.00014) / 0.0014).clamp(0.0, 1.0)
+    if terrain_kind == 'soil':
+        return ((-dh_rel - 0.00020) / 0.0016).clamp(0.0, 1.0)
+    return ((-dh_rel - 0.00018) / 0.0015).clamp(0.0, 1.0)
 
 
 def _finish_ffmpeg_writer(
@@ -184,50 +409,49 @@ def _compute_ribbons_and_tendons_verts_n(
     q_tendon_deg: np.ndarray | None = None,
     horn_radius_m: float = 0.0235,
 ) -> np.ndarray:
-    """Compute exact 3D vertices for ``S`` flexing spring-steel ribbons & tendon cable spans."""
-    n_plates = 2 * int(n_segments)
+    """Vectorized 3D vertex builder for flexing spring-steel ribbons & tendon cable spans."""
+    n_seg = int(n_segments)
+    n_plates = 2 * n_seg
     p_plates = x_row[:n_plates, :3].astype(np.float64)
     R_plates = _quat_xyzw_to_mat_batch(x_row[:n_plates, 3:7])
 
     n_strips, n_pts = strip_nodes.shape
-    n_tendon_spans = (8 if q_tendon_deg is not None else 4) * int(n_segments)
+    n_tendon_spans = (8 if q_tendon_deg is not None else 4) * n_seg
     out = np.empty((n_strips * n_pts * 2 + n_tendon_spans * 6, 3), dtype=np.float32)
 
-    v_off = 0
-    for sid in range(n_strips):
-        nodes = strip_nodes[sid]
-        pts = x_row[nodes, :3].astype(np.float64).copy()
-        p_front, p_back = int(nodes[0]), int(nodes[-1])
-        pts[0] = p_plates[p_front] + R_plates[p_front] @ transforms[sid, 0, 0, :3]
-        pts[-1] = p_plates[p_back] + R_plates[p_back] @ transforms[sid, -1, 1, :3]
-        seg_center = 0.5 * (p_plates[p_front] + p_plates[p_back])
+    # Vectorized spring-steel ribbons across all strips at once
+    pts = x_row[strip_nodes, :3].astype(np.float64).copy()  # [S, P, 3]
+    p_front = strip_nodes[:, 0]
+    p_back = strip_nodes[:, -1]
+    pts[:, 0] = p_plates[p_front] + np.einsum('sij,sj->si', R_plates[p_front], transforms[:, 0, 0, :3])
+    pts[:, -1] = p_plates[p_back] + np.einsum('sij,sj->si', R_plates[p_back], transforms[:, -1, 1, :3])
+    seg_center = 0.5 * (p_plates[p_front] + p_plates[p_back])[:, None, :]
 
-        tang = np.empty_like(pts)
-        tang[0] = pts[1] - pts[0]
-        tang[-1] = pts[-1] - pts[-2]
-        tang[1:-1] = pts[2:] - pts[:-2]
-        t_len = np.maximum(np.linalg.norm(tang, axis=-1, keepdims=True), 1e-9)
-        ex = tang / t_len
+    tang = np.empty_like(pts)
+    tang[:, 0] = pts[:, 1] - pts[:, 0]
+    tang[:, -1] = pts[:, -1] - pts[:, -2]
+    tang[:, 1:-1] = pts[:, 2:] - pts[:, :-2]
+    ex = tang / np.maximum(np.linalg.norm(tang, axis=-1, keepdims=True), 1e-9)
 
-        rad = pts - seg_center[None, :]
-        ez = rad - np.sum(rad * ex, axis=-1, keepdims=True) * ex
-        ez_len = np.linalg.norm(ez, axis=-1, keepdims=True)
-        ez = np.where(ez_len > 1e-6, ez / np.maximum(ez_len, 1e-9), np.array([[0.0, 0.0, 1.0]]))
+    rad = pts - seg_center
+    ez = rad - np.sum(rad * ex, axis=-1, keepdims=True) * ex
+    ez_len = np.linalg.norm(ez, axis=-1, keepdims=True)
+    ez = np.where(ez_len > 1e-6, ez / np.maximum(ez_len, 1e-9), np.array([[[0.0, 0.0, 1.0]]]))
 
-        ey = np.cross(ez, ex)
-        ey /= np.maximum(np.linalg.norm(ey, axis=-1, keepdims=True), 1e-9)
-        for e in range(1, n_pts):
-            if float(np.dot(ey[e], ey[e - 1])) < 0.0:
-                ey[e] = -ey[e]
+    ey = np.cross(ez, ex)
+    ey /= np.maximum(np.linalg.norm(ey, axis=-1, keepdims=True), 1e-9)
+    # Continuous sign flip along each strip
+    dots = np.sum(ey[:, 1:] * ey[:, :-1], axis=-1)
+    signs = np.cumprod(np.where(dots < 0.0, -1.0, 1.0), axis=1)
+    ey[:, 1:] *= signs[..., None]
 
-        left = pts - half_width_m * ey
-        right = pts + half_width_m * ey
-        out[v_off : v_off + 2 * n_pts : 2] = left.astype(np.float32)
-        out[v_off + 1 : v_off + 2 * n_pts : 2] = right.astype(np.float32)
-        v_off += 2 * n_pts
+    rib_v = out[:n_strips * n_pts * 2].reshape(n_strips, n_pts, 2, 3)
+    rib_v[:, :, 0, :] = (pts - half_width_m * ey).astype(np.float32)
+    rib_v[:, :, 1, :] = (pts + half_width_m * ey).astype(np.float32)
+    v_off = n_strips * n_pts * 2
 
     angles = (0.0, 2.0 * math.pi / 3.0, 4.0 * math.pi / 3.0)
-    for seg in range(int(n_segments)):
+    for seg in range(n_seg):
         pa, pb = 2 * seg, 2 * seg + 1
         for k in range(4):
             a = p_plates[pa] + R_plates[pa] @ anchors[k]
@@ -235,7 +459,7 @@ def _compute_ribbons_and_tendons_verts_n(
             v_off = _append_tendon_tube(out, v_off, a, b, tendon_radius_m, angles)
 
     if q_tendon_deg is not None:
-        for seg in range(int(n_segments)):
+        for seg in range(n_seg):
             pb = 2 * seg + 1
             for k in range(4):
                 side = 0 if k < 2 else 1
@@ -518,6 +742,49 @@ def _front34_camera_pose(
         look = tgt
         eye = (float(look[0] + 0.64 * fwd_sign), float(look[1] - 0.86), float(look[2] + 0.48))
     return eye, (float(look[0]), float(look[1]), float(look[2])), look
+
+
+def _compute_smooth_video_camera_rail(
+    x_610: np.ndarray,
+    z_surf: float,
+    travel_dx: float,
+    *,
+    n_plates: int = 10,
+    is_v2: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Zero-phase Gaussian-smoothed horizontal camera rail with locked height (zero bounce)."""
+    fwd_sign = -1.0 if travel_dx < 0.0 else +1.0
+    com_xy = x_610[:, :int(n_plates), :2].mean(axis=1).astype(np.float64)
+    T_len = int(com_xy.shape[0])
+    if T_len >= 3:
+        sigma = 8.0
+        radius = 24
+        offs = np.arange(-radius, radius + 1, dtype=np.float64)
+        kern = np.exp(-0.5 * (offs / sigma) ** 2)
+        kern /= kern.sum()
+        pad_xy = np.pad(com_xy, ((radius, radius), (0, 0)), mode='edge')
+        sm_x = np.convolve(pad_xy[:, 0], kern, mode='valid')
+        sm_y = np.convolve(pad_xy[:, 1], kern, mode='valid')
+    else:
+        sm_x, sm_y = com_xy[:, 0], com_xy[:, 1]
+    z_look = float(z_surf) + (0.055 if is_v2 else 0.060)
+    if is_v2:
+        tx = sm_x + 0.02 * fwd_sign
+        ty = sm_y
+        tz = np.full(T_len, z_look, dtype=np.float64)
+        ex = tx + 0.94 * fwd_sign
+        ey = ty - 1.26
+        ez = tz + 0.66
+    else:
+        tx = sm_x + 0.01 * fwd_sign
+        ty = sm_y
+        tz = np.full(T_len, z_look, dtype=np.float64)
+        ex = tx + 0.76 * fwd_sign
+        ey = ty - 1.02
+        ez = tz + 0.56
+    eyes = np.stack((ex, ey, ez), axis=-1)
+    tgts = np.stack((tx, ty, tz), axis=-1)
+    return eyes, tgts
 
 
 def _append_front_lidar_visuals(
@@ -876,11 +1143,17 @@ def build_integrated_head_v2_visuals(
 
     def _get_mesh(stl_name: str) -> TriangleMeshAsset:
         if stl_name not in mesh_cache:
-            mesh_cache[stl_name] = load_binary_stl(v2_dir / stl_name, weld_tol=1e-5, name=Path(stl_name).stem)
+            full_path = str((v2_dir / stl_name).resolve())
+            ck = (full_path, 1e-5)
+            if ck not in _V2_STL_CACHE:
+                _V2_STL_CACHE[ck] = load_binary_stl(v2_dir / stl_name, weld_tol=1e-5, name=Path(stl_name).stem)
+            mesh_cache[stl_name] = _V2_STL_CACHE[ck]
         return mesh_cache[stl_name]
 
     mesh_vis: list[MeshVisualSpec] = []
     link_vis: list[LinkVisualSpec] = []
+
+    wheel_body_base = 36 if animate_horns else 24
 
     def _emit_list(
         body_id: int,
@@ -888,9 +1161,15 @@ def build_integrated_head_v2_visuals(
         seg_id: int,
         *,
         skip_single_horns: bool = False,
+        skip_dual_horns: bool = False,
+        skip_wheels: bool = False,
     ) -> None:
         for item in items:
             if skip_single_horns and item['stl'] == 'horn_single.stl':
+                continue
+            if skip_dual_horns and item['stl'] == 'horn_dual_25t.stl':
+                continue
+            if skip_wheels and item['stl'] == 'wheel.stl':
                 continue
             mat = roles[item['role']]
             mesh_vis.append(
@@ -904,6 +1183,8 @@ def build_integrated_head_v2_visuals(
                 )
             )
 
+    inter_gap_m = float(manifest.get('inter_gap_m', 0.0745))
+    dual_horn_items = [it for it in manifest['plate_even_parts'] if it['stl'] == 'horn_dual_25t.stl']
     n_plates = int(manifest.get('num_plates', 12))
     n_segs = int(manifest.get('num_segments', 6))
     for p in range(n_plates):
@@ -912,16 +1193,49 @@ def build_integrated_head_v2_visuals(
             _emit_list(0, manifest['plate_even_tail_parts'], seg)
             _emit_list(0, manifest['tail_parts'], seg)
         elif p % 2 == 0:
-            _emit_list(p, manifest['plate_even_parts'], seg)
+            _emit_list(p, manifest['plate_even_parts'], seg, skip_dual_horns=True)
         elif p < n_plates - 1:
             _emit_list(p, manifest['plate_odd_parts'], seg, skip_single_horns=animate_horns)
+            for h_it in dual_horn_items:
+                hp = h_it['pos']
+                mesh_vis.append(
+                    MeshVisualSpec.for_body(
+                        p,
+                        _get_mesh(h_it['stl']),
+                        roles[h_it['role']],
+                        local_pos=(float(hp[0]) - inter_gap_m, float(hp[1]), float(hp[2])),
+                        local_quat=tuple(float(c) for c in h_it['quat']),
+                        seg_id=seg,
+                    )
+                )
         else:
             _emit_list(p, manifest['plate_odd_head_parts'], seg, skip_single_horns=animate_horns)
             _emit_list(p, manifest['head_parts'], seg)
 
+    wheel_mesh = _get_mesh('wheel.stl')
     for s in range(n_segs):
-        _emit_list(12 + 2 * s, manifest['wheel_hub_left'], 100 + 2 * s + 1)
-        _emit_list(12 + 2 * s + 1, manifest['wheel_hub_right'], 100 + 2 * s + 2)
+        _emit_list(12 + 2 * s, manifest['wheel_hub_left'], 100 + 2 * s + 1, skip_wheels=True)
+        _emit_list(12 + 2 * s + 1, manifest['wheel_hub_right'], 100 + 2 * s + 2, skip_wheels=True)
+        mesh_vis.append(
+            MeshVisualSpec.for_body(
+                wheel_body_base + 2 * s,
+                wheel_mesh,
+                roles['rubber'],
+                local_pos=(0.0, 0.0, 0.0),
+                local_quat=(0.0, 0.0, 0.0, 1.0),
+                seg_id=100 + 2 * s + 1,
+            )
+        )
+        mesh_vis.append(
+            MeshVisualSpec.for_body(
+                wheel_body_base + 2 * s + 1,
+                wheel_mesh,
+                roles['rubber'],
+                local_pos=(0.0, 0.0, 0.0),
+                local_quat=(0.0, 0.0, 0.0, 1.0),
+                seg_id=100 + 2 * s + 2,
+            )
+        )
 
     if animate_horns:
         horn_mesh = _get_mesh('horn_single.stl')
@@ -969,13 +1283,43 @@ def _make_robot_visuals_and_deform_setup(
     else:
         q_tendon_arr = None
 
+    wheel_spin_poses: np.ndarray | None = None
+    wheel_body_base = 36
     if is_v2:
         n_plates = int(np.asarray(data['num_plates']).item()) if 'num_plates' in data else 12
         n_segments = n_plates // 2
         animate_horns = q_tendon_arr is not None
-        n_bodies = 36 if animate_horns else 24
+        wheel_body_base = 36 if animate_horns else 24
+        n_bodies = 48 if animate_horns else 36
         wheel_poses = np.asarray(data['wheel_poses'], dtype=np.float32) if 'wheel_poses' in data else None
         assert wheel_poses is not None and wheel_poses.shape[1] == 12, 'v2 trajectory must contain wheel_poses [T, 12, 7]'
+        manifest_v2 = json.loads(V2_MANIFEST_PATH.read_text(encoding='utf-8'))
+        wheel_r_v2 = float(manifest_v2.get('wheel_radius_m', 0.0115))
+        w_loc_pos = []
+        w_loc_quat = []
+        for hub_key in ('wheel_hub_left', 'wheel_hub_right'):
+            w_item = next(it for it in manifest_v2[hub_key] if it['stl'] == 'wheel.stl')
+            w_loc_pos.append(np.asarray(w_item['pos'], dtype=np.float64))
+            q_it = np.asarray(w_item['quat'], dtype=np.float64)
+            w_loc_quat.append(q_it / max(float(np.linalg.norm(q_it)), 1e-9))
+        T_w = int(wheel_poses.shape[0])
+        wheel_spin_poses = np.empty((T_w, 12, 7), dtype=np.float32)
+        theta_w = np.zeros(12, dtype=np.float64)
+        for fi_w in range(T_w):
+            R_hubs = _quat_xyzw_to_mat_batch(wheel_poses[fi_w, :, 3:7])
+            for k in range(12):
+                R_h = R_hubs[k]
+                if fi_w > 0:
+                    dp = (wheel_poses[fi_w, k, :3] - wheel_poses[fi_w - 1, k, :3]).astype(np.float64)
+                    ds_fwd = float(np.dot(dp, -R_h[:, 0]))
+                    theta_w[k] -= max(ds_fwd, 0.0) / wheel_r_v2
+                side = k & 1
+                p_hub = wheel_poses[fi_w, k, :3].astype(np.float64)
+                q_hub = wheel_poses[fi_w, k, 3:7].astype(np.float64)
+                q_hub = q_hub / max(float(np.linalg.norm(q_hub)), 1e-9)
+                q_spin = np.array([0.0, 0.0, math.sin(0.5 * theta_w[k]), math.cos(0.5 * theta_w[k])], dtype=np.float64)
+                wheel_spin_poses[fi_w, k, :3] = (p_hub + R_h @ w_loc_pos[side]).astype(np.float32)
+                wheel_spin_poses[fi_w, k, 3:7] = _quat_mul_xyzw(_quat_mul_xyzw(q_hub, w_loc_quat[side]), q_spin)
         link_vis, mesh_vis = build_integrated_head_v2_visuals(
             V2_MANIFEST_PATH, atlas, animate_horns=animate_horns,
         )
@@ -1025,6 +1369,8 @@ def _make_robot_visuals_and_deform_setup(
                         horn_poses[idx, :3] = (p_pl[pb] + R_pl[pb] @ h_loc).astype(np.float32)
                         horn_poses[idx, 3:7] = _quat_mul_xyzw(q_pb, q_rel)
                 body_t[0, 24:36].copy_(torch.from_numpy(horn_poses))
+            if wheel_spin_poses is not None:
+                body_t[0, wheel_body_base:wheel_body_base + 12].copy_(torch.from_numpy(wheel_spin_poses[fi]))
         else:
             body_t[0].copy_(torch.from_numpy(xr[:n_plates]))
 
@@ -1212,8 +1558,8 @@ def make_serpworm_mud_multimat_texture(size: int = 1024) -> PbrTextureSet:
     b_mud = (0.042 * dark_wet * (0.96 + 0.14 * puddle) * tone).clip(0.010, 0.16)
     albedo[m2] = np.stack([r_mud, g_mud, b_mud], axis=-1)
 
-    r_field = 0.46 - 0.32 * puddle + 0.06 * (n_silt[m2] - 0.5)
-    rough[m2] = np.clip((1.0 - c_comp) * r_field + c_comp * (0.10 + 0.05 * n_silt[m2]), 0.08, 0.56)
+    r_field = 0.54 - 0.34 * puddle + 0.06 * (n_silt[m2] - 0.5)
+    rough[m2] = np.clip((1.0 - c_comp) * r_field + c_comp * (0.14 + 0.08 * n_silt[m2]), 0.14, 0.58)
     height[m2] = (1.0 - 0.78 * wet_film) * (0.45 * n_puddle[m2] + 0.30 * n_silt[m2]) + 0.08 * n_silt[m2]
     normal = _height_to_normal(height, strength=1.55)
     return PbrTextureSet(
@@ -1341,6 +1687,44 @@ def _voronoi_packed_gravel_tile(size: int, n_cells: int, rng: np.random.Generato
     tone_id = rng.integers(0, 5, size=(C, C), dtype=np.int32)
     shade_jit = rng.uniform(0.82, 1.18, size=(C, C)).astype(np.float32)
 
+    if S >= 256 and torch.cuda.is_available():
+        dev_g = torch.device('cuda')
+        px_t = torch.from_numpy(pts_x).to(dev_g)
+        py_t = torch.from_numpy(pts_y).to(dev_g)
+        tone_t = torch.from_numpy(tone_id).to(dev_g)
+        jit_t = torch.from_numpy(shade_jit).to(dev_g)
+        u_t = (torch.arange(S, device=dev_g, dtype=torch.float32) + 0.5) * (float(C) / float(S))
+        ci_t = torch.floor(u_t).to(torch.long)
+        gx_t = u_t[:, None]
+        gy_t = u_t[None, :]
+        ii_t = ci_t[:, None]
+        jj_t = ci_t[None, :]
+        half_c = 0.5 * float(C)
+        d1_t = torch.full((S, S), 1e9, device=dev_g, dtype=torch.float32)
+        d2_t = torch.full((S, S), 1e9, device=dev_g, dtype=torch.float32)
+        bt_t = torch.zeros((S, S), device=dev_g, dtype=torch.int32)
+        bj_t = torch.ones((S, S), device=dev_g, dtype=torch.float32)
+        for di in (-1, 0, 1):
+            ni = (ii_t + di) % C
+            for dj in (-1, 0, 1):
+                nj = (jj_t + dj) % C
+                cx = px_t[ni, nj]
+                cy = py_t[ni, nj]
+                dx = gx_t - cx
+                dx = torch.where(dx > half_c, dx - C, torch.where(dx < -half_c, dx + C, dx))
+                dy = gy_t - cy
+                dy = torch.where(dy > half_c, dy - C, torch.where(dy < -half_c, dy + C, dy))
+                d = torch.sqrt(dx * dx + dy * dy)
+                m1 = d < d1_t
+                m2 = (~m1) & (d < d2_t)
+                d2_t = torch.where(m1, d1_t, torch.where(m2, d, d2_t))
+                d1_t = torch.where(m1, d, d1_t)
+                bt_t = torch.where(m1, tone_t[ni, nj], bt_t)
+                bj_t = torch.where(m1, jit_t[ni, nj], bj_t)
+        edge_t = ((d2_t - d1_t) * 1.9).clamp(0.0, 1.0)
+        dome_t = (1.0 - 0.65 * d1_t).clamp(0.15, 1.0) * (0.20 + 0.80 * (edge_t / 0.25).clamp(0.0, 1.0))
+        return dome_t.cpu().numpy(), bt_t.cpu().numpy(), bj_t.cpu().numpy()
+
     u = (np.arange(S, dtype=np.float32) + 0.5) / float(S) * float(C)
     ci = np.floor(u).astype(np.int32)
     gx = u[:, None]
@@ -1425,7 +1809,7 @@ def make_wide_ground_texture(kind: str, size: int = 1024) -> PbrTextureSet:
             np.clip(0.064 * dark_wet * tone, 0.014, 0.21),
             np.clip(0.042 * dark_wet * (0.96 + 0.14 * puddle) * tone, 0.010, 0.16),
         ], axis=-1)
-        rough = np.clip(0.46 - 0.32 * puddle + 0.06 * (n_med - 0.5), 0.09, 0.56).astype(np.float32)
+        rough = np.clip(0.54 - 0.34 * puddle + 0.06 * (n_med - 0.5), 0.14, 0.58).astype(np.float32)
         height = (1.0 - 0.65 * puddle) * (0.45 * n_coarse + 0.30 * n_med) + 0.08 * n_fine
         norm_s = 1.55
     elif kind == 'gravel':
@@ -1494,15 +1878,15 @@ def _swept_footprint_mask(
     x_hist: np.ndarray,
     n_plates: int,
     *,
-    r_inner: float = 0.10,
-    r_outer: float = 0.21,
+    r_inner: float = 0.065,
+    r_outer: float = 0.145,
 ) -> np.ndarray:
     """Smooth C1 mask in [0, 1] gating surface delta strictly to robot's traversed corridor."""
     fi_last = int(x_hist.shape[0]) - 1
     idxs = np.unique(np.append(np.linspace(0, max(0, fi_last), min(16, max(1, fi_last + 1)), dtype=int), fi_last))
     pts = x_hist[idxs, :n_plates, :2].reshape(-1, 2)
-    head_ext = x_hist[idxs, n_plates - 1, :2] + np.array([[-0.12, 0.0]], dtype=np.float32)
-    tail_ext = x_hist[idxs, 0, :2] + np.array([[0.06, 0.0]], dtype=np.float32)
+    head_ext = x_hist[idxs, n_plates - 1, :2] + np.array([[-0.04, 0.0]], dtype=np.float32)
+    tail_ext = x_hist[idxs, 0, :2] + np.array([[0.04, 0.0]], dtype=np.float32)
     pts_all = np.concatenate([pts, head_ext, tail_ext], axis=0)
     dx = gx[..., None] - pts_all[None, None, :, 0]
     dy = gy[..., None] - pts_all[None, None, :, 1]
@@ -1558,42 +1942,79 @@ def _build_wide_open_ground_ring(
     z_seam: float,
     kind: str,
     *,
-    outer_half_x: float = 9.2,
-    outer_half_y: float = 9.2,
+    outer_half_x: float = 16.0,
+    outer_half_y: float = 16.0,
     edge_xs: np.ndarray | None = None,
     edge_ys: np.ndarray | None = None,
 ) -> TriangleMeshAsset:
-    """Build 21 m x 20 m seamless open terrain apron with continuous near-field relief."""
+    """Build 32 m x 32 m seamless open terrain apron with continuous near-field relief."""
     x_mid = 0.5 * (float(x0) + float(x1))
     xa, xb = x_mid - outer_half_x, x_mid + outer_half_x
     ya, yb = -outer_half_y, +outer_half_y
 
-    # Dense ~2.2-3.0 cm mesh resolution across visible camera frustum so wind ripples, soil clods,
-    # and UVs stay Nyquist-safe everywhere in view with zero outer-ring aliasing streaks.
-    xl = np.unique(np.concatenate([
-        np.linspace(xa, x0 - 4.2, 52, endpoint=False),
-        np.linspace(x0 - 4.2, x0 - 0.5, 124, endpoint=False),
-        np.linspace(x0 - 0.5, x0, 32, endpoint=True),
-    ]))
+    # Match exact boundary cell width across first 4 outer rings for C1 shading continuity.
+    if edge_xs is not None and len(edge_xs) >= 2:
+        dx_e = max(abs(float(edge_xs[1] - edge_xs[0])), 1e-4)
+        x_l1 = x0 - 4.0 * dx_e
+        x_l0 = min(x0 - 0.5, x_l1 - dx_e)
+        x_r1 = x1 + 4.0 * dx_e
+        x_r0 = max(x1 + 0.5, x_r1 + dx_e)
+        xl = np.unique(np.concatenate([
+            np.linspace(xa, x0 - 4.2, 56, endpoint=False),
+            np.linspace(x0 - 4.2, x_l0, 128, endpoint=False),
+            np.linspace(x_l0, x_l1, 64, endpoint=False),
+            np.array([x0 - k * dx_e for k in range(4, 0, -1)], dtype=np.float64),
+        ]))
+        xr = np.unique(np.concatenate([
+            np.array([x1 + k * dx_e for k in range(1, 5)], dtype=np.float64),
+            np.linspace(x_r1, x_r0, 64, endpoint=False),
+            np.linspace(x_r0, x1 + 2.2, 56, endpoint=False),
+            np.linspace(x1 + 2.2, xb, 72, endpoint=True),
+        ]))
+    else:
+        xl = np.unique(np.concatenate([
+            np.linspace(xa, x0 - 4.2, 56, endpoint=False),
+            np.linspace(x0 - 4.2, x0 - 0.5, 128, endpoint=False),
+            np.linspace(x0 - 0.5, x0, 64, endpoint=True),
+        ]))
+        xr = np.unique(np.concatenate([
+            np.linspace(x1, x1 + 0.5, 64, endpoint=False),
+            np.linspace(x1 + 0.5, x1 + 2.2, 56, endpoint=False),
+            np.linspace(x1 + 2.2, xb, 72, endpoint=True),
+        ]))
     xm = np.asarray(edge_xs, dtype=np.float64) if edge_xs is not None else np.linspace(x0, x1, 84, endpoint=True)
-    xr = np.unique(np.concatenate([
-        np.linspace(x1, x1 + 0.5, 32, endpoint=False),
-        np.linspace(x1 + 0.5, x1 + 2.2, 56, endpoint=False),
-        np.linspace(x1 + 2.2, xb, 68, endpoint=True),
-    ]))
     xs = np.unique(np.concatenate([xl, xm, xr])).astype(np.float64)
 
-    yl = np.unique(np.concatenate([
-        np.linspace(ya, y0 - 2.0, 74, endpoint=False),
-        np.linspace(y0 - 2.0, y0 - 0.5, 50, endpoint=False),
-        np.linspace(y0 - 0.5, y0, 32, endpoint=True),
-    ]))
+    if edge_ys is not None and len(edge_ys) >= 2:
+        dy_e = max(abs(float(edge_ys[1] - edge_ys[0])), 1e-4)
+        y_l1 = y0 - 4.0 * dy_e
+        y_l0 = min(y0 - 0.5, y_l1 - dy_e)
+        y_r1 = y1 + 4.0 * dy_e
+        y_r0 = max(y1 + 0.5, y_r1 + dy_e)
+        yl = np.unique(np.concatenate([
+            np.linspace(ya, y0 - 2.0, 78, endpoint=False),
+            np.linspace(y0 - 2.0, y_l0, 56, endpoint=False),
+            np.linspace(y_l0, y_l1, 64, endpoint=False),
+            np.array([y0 - k * dy_e for k in range(4, 0, -1)], dtype=np.float64),
+        ]))
+        yr = np.unique(np.concatenate([
+            np.array([y1 + k * dy_e for k in range(1, 5)], dtype=np.float64),
+            np.linspace(y_r1, y_r0, 64, endpoint=False),
+            np.linspace(y_r0, y1 + 4.2, 128, endpoint=False),
+            np.linspace(y1 + 4.2, yb, 56, endpoint=True),
+        ]))
+    else:
+        yl = np.unique(np.concatenate([
+            np.linspace(ya, y0 - 2.0, 78, endpoint=False),
+            np.linspace(y0 - 2.0, y0 - 0.5, 56, endpoint=False),
+            np.linspace(y0 - 0.5, y0, 64, endpoint=True),
+        ]))
+        yr = np.unique(np.concatenate([
+            np.linspace(y1, y1 + 0.5, 64, endpoint=False),
+            np.linspace(y1 + 0.5, y1 + 4.2, 128, endpoint=False),
+            np.linspace(y1 + 4.2, yb, 56, endpoint=True),
+        ]))
     ym = np.asarray(edge_ys, dtype=np.float64) if edge_ys is not None else np.linspace(y0, y1, 34, endpoint=True)
-    yr = np.unique(np.concatenate([
-        np.linspace(y1, y1 + 0.5, 32, endpoint=False),
-        np.linspace(y1 + 0.5, y1 + 4.2, 124, endpoint=False),
-        np.linspace(y1 + 4.2, yb, 52, endpoint=True),
-    ]))
     ys = np.unique(np.concatenate([yl, ym, yr])).astype(np.float64)
 
     gx, gy = np.meshgrid(xs, ys, indexing='ij')
@@ -1643,19 +2064,18 @@ def _build_wide_open_ground_ring(
     if kind == 'gravel':
         inside_cutout = np.zeros_like(inside_cutout, dtype=bool)
 
-    faces_list: list[tuple[int, int, int]] = []
-    for i in range(nx - 1):
-        for j in range(ny - 1):
-            if inside_cutout[i, j]:
-                continue
-            a = i * ny + j
-            b = (i + 1) * ny + j
-            c = (i + 1) * ny + (j + 1)
-            d = i * ny + (j + 1)
-            faces_list.append((a, b, c))
-            faces_list.append((a, c, d))
-
-    f_arr = np.ascontiguousarray(faces_list, dtype=np.int32)
+    ii = np.arange(nx - 1, dtype=np.int32)[:, None]
+    jj = np.arange(ny - 1, dtype=np.int32)[None, :]
+    keep = ~inside_cutout
+    ik = ii + np.zeros_like(jj)
+    jk = jj + np.zeros_like(ii)
+    i_s = ik[keep]
+    j_s = jk[keep]
+    a = i_s * ny + j_s
+    b = (i_s + 1) * ny + j_s
+    c = (i_s + 1) * ny + (j_s + 1)
+    d = i_s * ny + (j_s + 1)
+    f_arr = np.ascontiguousarray(np.concatenate([np.stack((a, b, c), axis=-1), np.stack((a, c, d), axis=-1)], axis=0), dtype=np.int32)
     t_arr = compute_face_tangents(verts, f_arr, uvs)
     return TriangleMeshAsset(
         name=f'{kind}_wide_ring',
@@ -2021,6 +2441,7 @@ def _render_heightfield_terrain(
     render_closeup: bool = True,
     robot: str = 'auto',
     device: str = 'cuda',
+    renderer: str = 'auto',
 ) -> dict[str, Any]:
     dev = torch.device(device)
     data = np.load(traj_npz)
@@ -2047,7 +2468,7 @@ def _render_heightfield_terrain(
     mat_rough, mat_norm, cam_exp = {
         'sand': (0.88, 0.85, 1.00),
         'soil': (0.90, 0.95, 1.08),
-        'mud': (0.28, 0.72, 1.12),
+        'mud': (0.34, 0.72, 1.04),
     }[terrain_kind]
     wide_tex = make_wide_ground_texture(terrain_kind, size=1024)
     live_tex = tex_fn(size=1024)
@@ -2083,7 +2504,7 @@ def _render_heightfield_terrain(
     x0_hf, x1_hf = float(hf_x_raw[0]), float(hf_x_raw[-1])
     y0_hf, y1_hf = float(hf_y_raw[0]), float(hf_y_raw[-1])
     floor_z = float(sb_lo[2]) - 0.004
-    nom_top = float(np.quantile(sand_hf_raw[0], 0.72))
+    nom_top = float(np.median(sand_hf_raw[0]))
 
     wide_ring = _build_wide_open_ground_ring(
         x0_hf, x1_hf, y0_hf, y1_hf, nom_top, terrain_kind,
@@ -2112,7 +2533,7 @@ def _render_heightfield_terrain(
         w_edge: np.ndarray,
         w_swept: np.ndarray,
     ) -> np.ndarray:
-        dh = _smooth_hf_2d(hf_np, passes=2) - hf_base_s
+        dh = np.clip(_smooth_hf_2d(hf_np, passes=2) - hf_base_s, -0.028, 0.010)
         if terrain_kind == 'mud':
             rel = _mud_micro_relief(gx, gy)
         elif terrain_kind == 'soil':
@@ -2150,46 +2571,71 @@ def _render_heightfield_terrain(
             fill_intensity=0.18, fill_color=(0.72, 0.80, 0.95),
             ambient_scale=0.46, exposure=cam_exp, fog_density=0.002,
         )
-        cam_v = GpuPbrCamera(
-            cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam_v = _make_pbr_camera(
+            renderer, cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_v, texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
-        proc = _open_ffmpeg_writer(mp4_p, vw, vh, fps)
-        v_buf = np.empty((V_rib + nx_r * ny_r, 3), dtype=np.float32)
+        writer = _AsyncVideoWriter(mp4_p, vw, vh, fps, use_nv12=bool(getattr(cam_v, '_nv12_capable', False) and hasattr(cam_v, 'rgb_nv12')))
         deform_t = torch.zeros((1, V_rib + nx_r * ny_r, 3), device=dev, dtype=torch.float32)
         body_t = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
 
+        # Preload heightfield sequence + static grids on GPU (eliminates ~53 ms/frame CPU stall!)
+        sand_hf_t = torch.from_numpy(sand_hf_raw).to(dev)
+        x_hist_t = torch.from_numpy(x_610).to(dev)
+        gx_t = torch.from_numpy(gx).to(dev)
+        gy_t = torch.from_numpy(gy).to(dev)
+        grid_xy_flat_t = torch.stack((gx_t, gy_t), dim=-1).reshape(-1, 2).contiguous()
+        deform_t[0, V_rib:, :2].copy_(grid_xy_flat_t)
+        hf_base_t = _smooth_hf_2d_gpu(sand_hf_t[0], passes=2)
+        w_edge_t = torch.from_numpy(w_edge_r).to(dev)
+        if terrain_kind == 'mud':
+            rel_t = torch.from_numpy(_mud_micro_relief(gx, gy)).to(dev)
+        elif terrain_kind == 'soil':
+            rel_t = torch.from_numpy(_soil_micro_relief(gx, gy)).to(dev)
+        else:
+            rel_t = torch.from_numpy(_sand_wind_ripples(gx, gy)).to(dev)
+
         key_indices = set(np.linspace(0, max(T - 1, 0), 6, dtype=int).tolist())
         keyframes: list[np.ndarray] = []
-        look_smooth = None
+        eyes_v, tgts_v = _compute_smooth_video_camera_rail(
+            x_610, nom_top, travel_dx, n_plates=n_plates, is_v2=is_v2,
+        )
+        hf_vis_t: torch.Tensor | None = None
 
-        for fi in range(T):
-            xr = x_610[fi]
-            rsetup['fill_body_t'](body_t, xr, fi)
-            v_buf[:V_rib] = rsetup['eval_ribs'](xr, fi)
-            hf_raw_f = sand_hf_raw[fi]
-            w_swept = _swept_footprint_mask(gx, gy, x_610[:fi + 1], n_plates)
-            hf_blend = _compose_hf(hf_raw_f, hf_base_r, gx, gy, w_edge_r, w_swept)
-            v_buf[V_rib:, :2] = hf_xy
-            v_buf[V_rib:, 2] = hf_blend.reshape(-1)
-            deform_t[0].copy_(torch.from_numpy(v_buf))
-            if cam_v._def_uvs is not None:
-                rut_only = (w_edge_r * w_swept) * _compute_groove_intensity(_smooth_hf_2d(hf_raw_f, passes=2), hf_base_r, terrain_kind)
-                uv_f = _compute_unified_ground_uvs(gx, gy, rut_only)
-                cam_v._def_uvs[V_rib:].copy_(torch.from_numpy(uv_f).to(dev))
+        try:
+            for fi in range(T):
+                xr = x_610[fi]
+                rsetup['fill_body_t'](body_t, xr, fi)
+                deform_t[0, :V_rib].copy_(torch.from_numpy(rsetup['eval_ribs'](xr, fi)))
+                hf_sm_t = _smooth_hf_2d_gpu(sand_hf_t[fi], passes=2)
+                hf_vis_t = hf_sm_t if hf_vis_t is None else (0.55 * hf_sm_t + 0.45 * hf_vis_t)
+                w_sw_t = _swept_footprint_mask_gpu(grid_xy_flat_t, x_hist_t, fi, n_plates).view(nx_r, ny_r)
+                w_m = w_edge_t * w_sw_t
+                dh_vis_t = (hf_vis_t - hf_base_t).clamp(-0.028, 0.010)
+                hf_b_t = nom_top + rel_t + w_m * dh_vis_t
+                deform_t[0, V_rib:, 2].copy_(hf_b_t.reshape(-1))
+                if cam_v._def_uvs is not None:
+                    rut_t = w_m * _compute_groove_intensity_gpu(hf_vis_t, hf_base_t, terrain_kind)
+                    cam_v._def_uvs[V_rib:].copy_(_compute_unified_ground_uvs_gpu(gx_t, gy_t, rut_t).reshape(-1, 2))
 
-            eye, tgt_t, look_smooth = _front34_camera_pose(
-                xr, nom_top, travel_dx, mode='video', look_prev=look_smooth, n_plates=n_plates, is_v2=is_v2,
-            )
-            cp = look_at_pose(eye, tgt_t, device=dev).reshape(1, 7)
-            cam_v.render(body_t, cp, deform_verts=deform_t)
-            rgb = cam_v.rgb_uint8()[0].cpu().numpy()
-            assert proc.stdin is not None
-            proc.stdin.write(rgb.tobytes())
-            if fi in key_indices:
-                keyframes.append(rgb.copy())
-
-        _finish_ffmpeg_writer(proc, keyframes, kf_p, terrain_kind)
+                eye = tuple(float(v) for v in eyes_v[fi])
+                tgt_t = tuple(float(v) for v in tgts_v[fi])
+                cp = look_at_pose(eye, tgt_t, device=dev).reshape(1, 7)
+                cam_v.render(body_t, cp, deform_verts=deform_t, readback=('nv12' if writer.use_nv12 else 'none'))
+                if writer.use_nv12:
+                    writer.write_nv12_gpu(cam_v.rgb_nv12()[0])
+                    if fi in key_indices:
+                        keyframes.append(_grab_rgb_u8(cam_v).copy())
+                else:
+                    rgb = _grab_rgb_u8(cam_v)
+                    writer.write_rgb(rgb)
+                    if fi in key_indices:
+                        keyframes.append(rgb.copy())
+            writer.finish(keyframes, kf_p, terrain_kind)
+        except BaseException:
+            writer.abort()
+            raise
+        _close_camera(cam_v)
         del cam_v
         torch.cuda.empty_cache()
 
@@ -2223,8 +2669,8 @@ def _render_heightfield_terrain(
             ambient_scale=0.52, exposure=cam_exp, fog_density=0.002,
             indirect_bounces=0, gi_samples=0,
         )
-        cam_cu = GpuPbrCamera(
-            cfg_cu, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam_cu = _make_pbr_camera(
+            renderer, cfg_cu, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_hi, texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
         xr_cu = x_610[fi_cu]
@@ -2242,7 +2688,8 @@ def _render_heightfield_terrain(
             body_cu, cp_cu,
             deform_verts=torch.from_numpy(v_cu).to(dev).unsqueeze(0),
         )
-        Image.fromarray(cam_cu.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(cu_p)
+        Image.fromarray(_grab_rgb_u8(cam_cu), mode='RGB').save(cu_p)
+        _close_camera(cam_cu)
         del cam_cu
         torch.cuda.empty_cache()
     return {'mp4': str(mp4_p), 'keyframes': str(kf_p), 'closeup': str(cu_p)}
@@ -2263,6 +2710,7 @@ def _render_gravel_terrain(
     render_closeup: bool = True,
     robot: str = 'auto',
     device: str = 'cuda',
+    renderer: str = 'auto',
 ) -> dict[str, Any]:
     dev = torch.device(device)
     data = np.load(traj_npz)
@@ -2473,38 +2921,47 @@ def _render_gravel_terrain(
             fill_intensity=0.18, fill_color=(0.72, 0.80, 0.95),
             ambient_scale=0.46, exposure=1.02, fog_density=0.002,
         )
-        cam_v = GpuPbrCamera(
-            cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam_v = _make_pbr_camera(
+            renderer, cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_spec, particle_visual=part_spec,
             texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
-        proc = _open_ffmpeg_writer(mp4_p, vw, vh, fps)
+        writer = _AsyncVideoWriter(mp4_p, vw, vh, fps, use_nv12=bool(getattr(cam_v, '_nv12_capable', False) and hasattr(cam_v, 'rgb_nv12')))
         body_t = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
         key_indices = set(np.linspace(0, max(T - 1, 0), 6, dtype=int).tolist())
         keyframes: list[np.ndarray] = []
 
-        look_smooth = None
+        eyes_v, tgts_v = _compute_smooth_video_camera_rail(
+            x_610, nom_top, travel_dx, n_plates=n_plates, is_v2=is_v2,
+        )
 
-        for fi in range(T):
-            xr = x_610[fi]
-            rsetup['fill_body_t'](body_t, xr, fi)
-            deform_t[0, :V_rib].copy_(torch.from_numpy(rsetup['eval_ribs'](xr, fi)))
-            deform_t[0, V_rib:].copy_(_xform_stones_gpu(stone_pos[fi], stone_quat[fi], x_610[:fi + 1]))
-            if part_t is not None:
-                part_t[0].copy_(torch.from_numpy(stone_pos[fi, deep_idx]))
+        try:
+            for fi in range(T):
+                xr = x_610[fi]
+                rsetup['fill_body_t'](body_t, xr, fi)
+                deform_t[0, :V_rib].copy_(torch.from_numpy(rsetup['eval_ribs'](xr, fi)))
+                deform_t[0, V_rib:].copy_(_xform_stones_gpu(stone_pos[fi], stone_quat[fi], x_610[:fi + 1]))
+                if part_t is not None:
+                    part_t[0].copy_(torch.from_numpy(stone_pos[fi, deep_idx]))
 
-            eye, tgt_t, look_smooth = _front34_camera_pose(
-                xr, nom_top, travel_dx, mode='video', look_prev=look_smooth, n_plates=n_plates, is_v2=is_v2,
-            )
-            cp = look_at_pose(eye, tgt_t, device=dev).reshape(1, 7)
-            cam_v.render(body_t, cp, deform_verts=deform_t, particle_pos=part_t)
-            rgb = cam_v.rgb_uint8()[0].cpu().numpy()
-            assert proc.stdin is not None
-            proc.stdin.write(rgb.tobytes())
-            if fi in key_indices:
-                keyframes.append(rgb.copy())
-
-        _finish_ffmpeg_writer(proc, keyframes, kf_p, 'gravel')
+                eye = tuple(float(v) for v in eyes_v[fi])
+                tgt_t = tuple(float(v) for v in tgts_v[fi])
+                cp = look_at_pose(eye, tgt_t, device=dev).reshape(1, 7)
+                cam_v.render(body_t, cp, deform_verts=deform_t, particle_pos=part_t, readback=('nv12' if writer.use_nv12 else 'none'))
+                if writer.use_nv12:
+                    writer.write_nv12_gpu(cam_v.rgb_nv12()[0])
+                    if fi in key_indices:
+                        keyframes.append(_grab_rgb_u8(cam_v).copy())
+                else:
+                    rgb = _grab_rgb_u8(cam_v)
+                    writer.write_rgb(rgb)
+                    if fi in key_indices:
+                        keyframes.append(rgb.copy())
+            writer.finish(keyframes, kf_p, 'gravel')
+        except BaseException:
+            writer.abort()
+            raise
+        _close_camera(cam_v)
         del cam_v
         torch.cuda.empty_cache()
 
@@ -2520,8 +2977,8 @@ def _render_gravel_terrain(
             ambient_scale=0.52, exposure=1.02, fog_density=0.002,
             indirect_bounces=0, gi_samples=0,
         )
-        cam_cu = GpuPbrCamera(
-            cfg_cu, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam_cu = _make_pbr_camera(
+            renderer, cfg_cu, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_spec, particle_visual=part_spec,
             texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
@@ -2537,7 +2994,8 @@ def _render_gravel_terrain(
         body_cu = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
         rsetup['fill_body_t'](body_cu, xr_cu, fi_cu)
         cam_cu.render(body_cu, cp_cu, deform_verts=deform_t, particle_pos=part_t)
-        Image.fromarray(cam_cu.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(cu_p)
+        Image.fromarray(_grab_rgb_u8(cam_cu), mode='RGB').save(cu_p)
+        _close_camera(cam_cu)
         del cam_cu
         torch.cuda.empty_cache()
     return {'mp4': str(mp4_p), 'keyframes': str(kf_p), 'closeup': str(cu_p)}
@@ -2558,6 +3016,7 @@ def _render_grass_terrain(
     render_closeup: bool = True,
     robot: str = 'auto',
     device: str = 'cuda',
+    renderer: str = 'auto',
 ) -> dict[str, Any]:
     from flexgraph.continuum.grass_gpu import GrassTurfGpuSolver
 
@@ -2752,45 +3211,66 @@ def _render_grass_terrain(
             fill_intensity=0.18, fill_color=(0.74, 0.82, 0.96),
             ambient_scale=0.46, exposure=1.04, fog_density=0.002,
         )
-        cam_v = GpuPbrCamera(
-            cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam_v = _make_pbr_camera(
+            renderer, cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_v, texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
-        proc = _open_ffmpeg_writer(mp4_p, vw, vh, fps)
+        writer = _AsyncVideoWriter(mp4_p, vw, vh, fps, use_nv12=bool(getattr(cam_v, '_nv12_capable', False) and hasattr(cam_v, 'rgb_nv12')))
         body_t = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
         deform_t = torch.zeros((1, V_tot_v, 3), device=dev, dtype=torch.float32)
+        deform_t[0, V_rib:V_rib + V_soil, :2].copy_(soil_xy_t)
         key_indices = set(np.linspace(0, max(T - 1, 0), 6, dtype=int).tolist())
         keyframes: list[np.ndarray] = []
 
-        look_smooth = None
+        # Preload soil grids onto GPU for fast bilinear resampling & swept footprint mask
+        soil_hf_t = torch.from_numpy(soil_hf).to(dev)
+        soil_pl_t = torch.from_numpy(soil_pl).to(dev)
+        x_hist_t = torch.from_numpy(x_610).to(dev)
+        w_edge_st = torch.from_numpy(w_edge_s).to(dev)
+        eyes_v, tgts_v = _compute_smooth_video_camera_rail(
+            x_610, z0, travel_dx, n_plates=n_plates, is_v2=is_v2,
+        )
 
-        for fi in range(T):
-            xr = x_610[fi]
-            rsetup['fill_body_t'](body_t, xr, fi)
-            deform_t[0, :V_rib].copy_(torch.from_numpy(rsetup['eval_ribs'](xr, fi)))
-            w_swept_g = _swept_footprint_mask(gxs, gys, x_610[:fi + 1], n_plates)
-            shf = z0 + (w_edge_s * w_swept_g) * (_resample_grid_bilinear(soil_hf[fi], nx_s_r, ny_s_r) - z0)
-            spl = (w_edge_s * w_swept_g) * _resample_grid_bilinear(soil_pl[fi], nx_s_r, ny_s_r)
-            deform_t[0, V_rib:V_rib + V_soil, :2].copy_(soil_xy_t)
-            deform_t[0, V_rib:V_rib + V_soil, 2].copy_(torch.from_numpy(shf.reshape(-1)).to(dev))
-            deform_t[0, V_rib + V_soil:].copy_(eval_b2(blade_dpsi[fi], soil_hf[fi]))
+        try:
+            for fi in range(T):
+                xr = x_610[fi]
+                rsetup['fill_body_t'](body_t, xr, fi)
+                deform_t[0, :V_rib].copy_(torch.from_numpy(rsetup['eval_ribs'](xr, fi)))
+                w_sw_g = _swept_footprint_mask_gpu(soil_xy_t, x_hist_t, fi, n_plates).view(nx_s_r, ny_s_r)
+                w_mg = w_edge_st * w_sw_g
+                shf_res = torch.nn.functional.interpolate(
+                    soil_hf_t[fi].unsqueeze(0).unsqueeze(0), size=(nx_s_r, ny_s_r), mode='bilinear', align_corners=True
+                )[0, 0]
+                spl_res = torch.nn.functional.interpolate(
+                    soil_pl_t[fi].unsqueeze(0).unsqueeze(0), size=(nx_s_r, ny_s_r), mode='bilinear', align_corners=True
+                )[0, 0]
+                shf_t = z0 + w_mg * (shf_res - z0)
+                spl_t = w_mg * spl_res
+                deform_t[0, V_rib:V_rib + V_soil, 2].copy_(shf_t.reshape(-1))
+                deform_t[0, V_rib + V_soil:].copy_(eval_b2(blade_dpsi[fi], soil_hf[fi]))
 
-            if cam_v._def_uvs is not None:
-                comp_s = np.clip((np.maximum(spl, z0 - shf)) / 0.004, 0.0, 1.0).reshape(-1)
-                cam_v._def_uvs[V_rib:V_rib + V_soil, 0].copy_(torch.from_numpy((0.28 + 0.19 * comp_s).astype(np.float32)).to(dev))
+                if cam_v._def_uvs is not None:
+                    comp_st = (torch.maximum(spl_t, z0 - shf_t) / 0.004).clamp(0.0, 1.0).reshape(-1)
+                    cam_v._def_uvs[V_rib:V_rib + V_soil, 0].copy_(0.28 + 0.19 * comp_st)
 
-            eye, tgt_t, look_smooth = _front34_camera_pose(
-                xr, z0, travel_dx, mode='video', look_prev=look_smooth, n_plates=n_plates, is_v2=is_v2,
-            )
-            cp = look_at_pose(eye, tgt_t, device=dev).reshape(1, 7)
-            cam_v.render(body_t, cp, deform_verts=deform_t)
-            rgb = cam_v.rgb_uint8()[0].cpu().numpy()
-            assert proc.stdin is not None
-            proc.stdin.write(rgb.tobytes())
-            if fi in key_indices:
-                keyframes.append(rgb.copy())
-
-        _finish_ffmpeg_writer(proc, keyframes, kf_p, 'grass')
+                eye = tuple(float(v) for v in eyes_v[fi])
+                tgt_t = tuple(float(v) for v in tgts_v[fi])
+                cp = look_at_pose(eye, tgt_t, device=dev).reshape(1, 7)
+                cam_v.render(body_t, cp, deform_verts=deform_t, readback=('nv12' if writer.use_nv12 else 'none'))
+                if writer.use_nv12:
+                    writer.write_nv12_gpu(cam_v.rgb_nv12()[0])
+                    if fi in key_indices:
+                        keyframes.append(_grab_rgb_u8(cam_v).copy())
+                else:
+                    rgb = _grab_rgb_u8(cam_v)
+                    writer.write_rgb(rgb)
+                    if fi in key_indices:
+                        keyframes.append(rgb.copy())
+            writer.finish(keyframes, kf_p, 'grass')
+        except BaseException:
+            writer.abort()
+            raise
+        _close_camera(cam_v)
         del cam_v, deform_t
         torch.cuda.empty_cache()
 
@@ -2812,8 +3292,8 @@ def _render_grass_terrain(
             ambient_scale=0.52, exposure=1.04, fog_density=0.002,
             indirect_bounces=0, gi_samples=0,
         )
-        cam_cu = GpuPbrCamera(
-            cfg_cu, link_vis, mesh_visuals=mesh_vis + static_meshes,
+        cam_cu = _make_pbr_camera(
+            renderer, cfg_cu, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_cu, texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
         xr_cu = x_610[fi_cu]
@@ -2836,7 +3316,8 @@ def _render_grass_terrain(
         body_cu = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
         rsetup['fill_body_t'](body_cu, xr_cu, fi_cu)
         cam_cu.render(body_cu, cp_cu, deform_verts=deform_t_cu)
-        Image.fromarray(cam_cu.rgb_uint8()[0].cpu().numpy(), mode='RGB').save(cu_p)
+        Image.fromarray(_grab_rgb_u8(cam_cu), mode='RGB').save(cu_p)
+        _close_camera(cam_cu)
         del cam_cu
         torch.cuda.empty_cache()
     return {'mp4': str(mp4_p), 'keyframes': str(kf_p), 'closeup': str(cu_p)}
@@ -3068,6 +3549,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument('--closeups-only', action='store_true', help='Render only hero closeups + showcase.')
     ap.add_argument('--videos-only', action='store_true', help='Render only tracking videos + keyframe strips.')
     ap.add_argument('--terrains', type=str, default='sand,soil,mud,gravel,grass', help='Comma-separated terrain subset.')
+    ap.add_argument('--renderer', choices=('auto', 'gl', 'cuda'), default='auto', help='Rendering backend.')
     args = ap.parse_args(argv)
 
     if args.closeups_only and args.videos_only:
@@ -3090,6 +3572,7 @@ def main(argv: list[str] | None = None) -> None:
             args.traj_dir / 'serpworm_dry_sand_traj.npz', terrain_kind='sand',
             out_dir=args.out_dir, width=args.width, height=args.height,
             supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
+            renderer=args.renderer,
         )
     if 'soil' in selected:
         print('[Render] Wide Cohesive Wet Loam Soil PBR...', flush=True)
@@ -3097,6 +3580,7 @@ def main(argv: list[str] | None = None) -> None:
             args.traj_dir / 'serpworm_cohesive_soil_traj.npz', terrain_kind='soil',
             out_dir=args.out_dir, width=args.width, height=args.height,
             supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
+            renderer=args.renderer,
         )
     if 'mud' in selected:
         print('[Render] Wide Viscoplastic Saturated Mud PBR...', flush=True)
@@ -3104,6 +3588,7 @@ def main(argv: list[str] | None = None) -> None:
             args.traj_dir / 'serpworm_mud_traj.npz', terrain_kind='mud',
             out_dir=args.out_dir, width=args.width, height=args.height,
             supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
+            renderer=args.renderer,
         )
     if 'gravel' in selected:
         print('[Render] Wide All-Over 3D Gravel DEM PBR...', flush=True)
@@ -3111,6 +3596,7 @@ def main(argv: list[str] | None = None) -> None:
             args.traj_dir / 'serpworm_gravel_dem_traj.npz',
             out_dir=args.out_dir, width=args.width, height=args.height,
             supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
+            renderer=args.renderer,
         )
     if 'grass' in selected:
         print('[Render] Wide All-Over Living Grass Turf PBR...', flush=True)
@@ -3118,6 +3604,7 @@ def main(argv: list[str] | None = None) -> None:
             args.traj_dir / 'serpworm_grass_turf_traj.npz',
             out_dir=args.out_dir, width=args.width, height=args.height,
             supersample=args.supersample, render_videos=rv, render_closeup=rc, robot=args.robot,
+            renderer=args.renderer,
         )
 
     is_v2_showcase = (args.robot == 'integrated_head_v2') or any(

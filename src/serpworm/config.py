@@ -72,6 +72,7 @@ class HardwareConfig:
     tendon_stiffness_n_m: float = 2000.0
     tendon_damping_ns_m: float = 0.5
     tendon_y_m: float = 0.0285
+    tendon_rest_base_m: float = 0.101
     # Optional UTM-identified spring-steel strip & morphology geometry overrides
     # (None -> assets/inputs/parameters.json / nominal CAD defaults)
     strip_width_m: float | None = None
@@ -120,6 +121,7 @@ class HardwareConfig:
     wheel_rolling: float = 0.06         # rolling resistance coefficient
     wheel_clutch_drag_nm: float = 0.0   # load-independent one-way needle-clutch drag torque T_0 (N*m)
     wheel_mass_kg: float = 0.009        # single passive ratchet wheel mass for spin inertia (kg; real measured=0.0179)
+    wheel_radius_m: float = 0.018       # single passive ratchet wheel outer radius (m)
     wheel_patch_radius_m: float = 0.0   # rubber contact-patch radius for vertical pivoting torque (m)
     wheel_pivot_mu: float = 0.65        # vertical pivoting friction coefficient
     ratchet_backlash_rad: float = 0.0   # one-way ratchet pawl backlash deadzone (rad)

@@ -43,7 +43,6 @@ from flexgraph.render.mesh_textures import (
 )
 from flexgraph.render.pbr_camera_gpu import (
     DeformableMeshSpec,
-    GpuPbrCamera,
     MeshVisualSpec,
     PbrCameraCfg,
     PbrMaterial,
@@ -54,11 +53,14 @@ from record_4terrain_interaction import (
     DEFAULT_ARTIFACT_DIR,
     V2_MANIFEST_PATH,
     _build_natural_cobble_template,
+    _close_camera,
     _compute_ribbons_and_tendons_verts_n,
     _fill_tendon_and_steel_bands,
     _finish_ffmpeg_writer,
     _front34_camera_pose,
+    _grab_rgb_u8,
     _load_font,
+    _make_pbr_camera,
     _make_robot_visuals_and_deform_setup,
     _open_ffmpeg_writer,
     _sand_wind_ripples,
@@ -152,7 +154,7 @@ def make_unified_4terrain_multimat_texture(size: int = 2048) -> PbrTextureSet:
         [0.52, 0.48, 0.42],
     ], dtype=np.float32)
     crev = (0.28 + 0.72 * np.clip(dome / 0.55, 0.0, 1.0)) * jit * (0.85 + 0.28 * n_fine)
-    gf_col = np.clip(pal[tone_idx] * crev[..., None], 0.02, 0.88)
+    gf_col = np.clip(0.52 * pal[tone_idx] * crev[..., None], 0.015, 0.45)
     albedo[m_gf] = gf_col[m_gf]
     rough[m_gf] = np.clip(0.84 + 0.10 * (n_fine[m_gf] - 0.5), 0.65, 0.95)
     height[m_gf] = dome[m_gf] + 0.18 * n_fine[m_gf]
@@ -240,17 +242,20 @@ def _compute_continuous_surface_uvs(
     u_soil = (1.0 - comp) * (0.382 + 0.040 * wave) + comp * (0.428 + 0.030 * comp)
     # Gravel sub-base [0.472..0.510]
     u_grav = 0.472 + 0.038 * wave
-    # Grass woodland humus [0.785..0.845]
-    u_hum = 0.785 + 0.060 * wave
+    # Dark moist woodland humus adjacent to moist soil band [0.435..0.457]
+    u_hum = 0.435 + 0.022 * wave
 
     t_1 = np.clip((xb1_w - gx + 0.035) / 0.070, 0.0, 1.0)
     t_1 = t_1 * t_1 * (3.0 - 2.0 * t_1)
-    u_s12 = (1.0 - t_1) * u_sand + t_1 * u_soil
+    t_2 = np.clip((xb2_w - gx + 0.035) / 0.070, 0.0, 1.0)
+    t_2 = t_2 * t_2 * (3.0 - 2.0 * t_2)
+    t_3 = np.clip((xb3_w - gx + 0.035) / 0.070, 0.0, 1.0)
+    t_3 = t_3 * t_3 * (3.0 - 2.0 * t_3)
 
-    in_grav = (gx < xb2_w) & (gx >= xb3_w)
-    in_grass = gx < xb3_w
-    u = np.where(in_grass, u_hum, np.where(in_grav, u_grav, u_s12))
-    v = np.where(in_grav | in_grass, gy * 1.6, gx * 2.2)
+    u_s12 = (1.0 - t_1) * u_sand + t_1 * u_soil
+    u_123 = (1.0 - t_2) * u_s12 + t_2 * u_grav
+    u = (1.0 - t_3) * u_123 + t_3 * u_hum
+    v = gx * 1.5 + gy * 1.5
     return np.stack([u, v], axis=-1).reshape(-1, 2).astype(np.float32)
 
 
@@ -330,7 +335,9 @@ def render_multiterrain_rl_video(
     *,
     out_dir: Path,
     hero_only: bool = False,
+    show_hud: bool = False,
     device: str = 'cuda',
+    renderer: str = 'auto',
 ) -> dict[str, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = torch.device(device)
@@ -404,11 +411,11 @@ def render_multiterrain_rl_video(
     # --- A. Static Wide Ground Mesh Welded Edge-to-Edge Around Sand/Soil Live HF ---
     x0_hf, x1_hf = float(ss_hx[0]), float(ss_hx[-1])
     y0_hf, y1_hf = float(ss_hy[0]), float(ss_hy[-1])
-    xa, xb_w = min(float(gr_bb[0]) - 6.0, -9.5), x1_hf + 6.5
-    ya_w, yb_w = -7.5, +7.5
+    xa, xb_w = min(float(gr_bb[0]) - 14.0, -20.0), x1_hf + 14.0
+    ya_w, yb_w = min(-20.0, y0_hf - 14.0), max(+20.0, y1_hf + 14.0)
     xs_w = np.unique(np.concatenate([
-        np.linspace(xa, xb3 - 2.0, 48, endpoint=False),
-        np.linspace(xb3 - 2.0, x0_hf, 110, endpoint=False),
+        np.linspace(xa, xb3 - 2.0, 56, endpoint=False),
+        np.linspace(xb3 - 2.0, x0_hf, 128, endpoint=False),
         ss_hx.astype(np.float64),
         np.linspace(x1_hf, x1_hf + 1.8, 48, endpoint=False),
         np.linspace(x1_hf + 1.8, xb_w, 36, endpoint=True),
@@ -485,11 +492,14 @@ def render_multiterrain_rl_video(
     stone_uvs[:, :, 1] = 0.5 + 0.42 * tmpl_v[None, :, 2]
 
     sp_ref = g_pos[0]
-    side_mask = (np.abs(sp_ref[:, 1]) <= 0.36)
+    cy_g = 0.5 * (gy0 + gy1)
+    span_y = gy1 - gy0
+    side_mask = (sp_ref[:, 1] >= gy0 + 0.015) & (sp_ref[:, 1] <= gy1 - 0.015)
     sel_side = np.flatnonzero(side_mask)
     v_side = (np.einsum('kij,kvj->kvi', R_flat0_np[sel_side], loc_v_s[sel_side]) + sp_ref[sel_side, None, :]).astype(np.float32)
     cx_g = 0.5 * (gx0 + gx1)
     v_side[:, :, 0] -= cx_g
+    v_side[:, :, 1] -= cy_g
     f_side = (tmpl_f[None, :, :] + (np.arange(sel_side.size, dtype=np.int32) * 12)[:, None, None]).reshape(-1, 3)
     cobble_strip_tile = TriangleMeshAsset(
         name='cobble_side_tile',
@@ -497,13 +507,13 @@ def render_multiterrain_rl_video(
         faces=np.ascontiguousarray(f_side, dtype=np.int32),
         uvs=np.ascontiguousarray(stone_uvs[sel_side].reshape(-1, 2), dtype=np.float32),
     )
-    tile_dy = 0.725
-    for k_y in range(1, 11):
+    tile_dy = max(0.40, span_y - 0.032)
+    for k_y in range(1, 10):
         for sgn_y in (-1.0, 1.0):
             static_meshes.append(
                 MeshVisualSpec.static(
                     cobble_strip_tile, unified_mat,
-                    world_pos=(cx_g, sgn_y * k_y * tile_dy, 0.0),
+                    world_pos=(cx_g, cy_g + sgn_y * k_y * tile_dy, 0.0),
                     world_quat=(0.0, 0.0, 0.0, 1.0) if (k_y % 2 == 0) else (0.0, 0.0, 1.0, 0.0),
                     seg_id=0,
                 )
@@ -550,14 +560,18 @@ def render_multiterrain_rl_video(
     grass_sq.uvs[:, 0] = np.clip(0.858 + t_gu * (0.992 - 0.858), 0.856, 0.996).astype(np.float32)
 
     q_rots = ((0.0, 0.0, 0.0, 1.0), (0.0, 0.0, math.sqrt(0.5), math.sqrt(0.5)), (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, -math.sqrt(0.5), math.sqrt(0.5)))
-    x_cols_g = [gr_x1 - (i + 0.5) * 0.90 for i in range(9)]
-    y_rows_g = [gr_y0 - (k + 0.5) * 0.90 for k in range(7)] + [gr_y1 + (k + 0.5) * 0.90 for k in range(8)]
+    n_x_g = max(13, int(math.ceil((gr_x1 - (gr_x0 - 11.0)) / 0.90)))
+    x_cols_g = [gr_x1 - (i + 0.5) * 0.90 for i in range(n_x_g)]
+    y_rows_g = [gr_y0 - (k + 0.5) * 0.90 for k in range(12)] + [gr_y1 + (k + 0.5) * 0.90 for k in range(12)]
     for ci, xcg in enumerate(x_cols_g):
         for ri, ycg in enumerate(y_rows_g):
             static_meshes.append(MeshVisualSpec.static(grass_sq, unified_mat, world_pos=(float(xcg), float(ycg), 0.0), world_quat=q_rots[(ci * 3 + ri) % 4], seg_id=0))
-    for k_x in range(8):
+    n_yc_g = max(2, int(math.ceil((gr_y1 - gr_y0) / 0.86)))
+    y_center_g = np.linspace(gr_y0 + 0.43, gr_y1 - 0.43, n_yc_g)
+    for k_x in range(12):
         xcg = gr_x0 - (k_x + 0.5) * 0.90
-        static_meshes.append(MeshVisualSpec.static(grass_sq, unified_mat, world_pos=(float(xcg), 0.0, 0.0), world_quat=q_rots[k_x % 4], seg_id=0))
+        for ri, ycg in enumerate(y_center_g):
+            static_meshes.append(MeshVisualSpec.static(grass_sq, unified_mat, world_pos=(float(xcg), float(ycg), 0.0), world_quat=q_rots[(k_x + ri) % 4], seg_id=0))
 
     # --- Combine ALL dynamic vertices: Ribbons + Sand/Soil HF + 3D Stones + Grass Blades ---
     V_tot = V_rib + V_hf + V_stones + V_grass
@@ -582,8 +596,11 @@ def render_multiterrain_rl_video(
     R_flat0_t = torch.from_numpy(R_flat0_np).to(dev)
     q0_g_t = torch.from_numpy(g_quat[0]).to(dev)
     sp_ref_t = torch.from_numpy(sp_ref).to(dev)
-    ref_xy_t = sp_ref_t[:, :2].contiguous()
     q0_g_conj = torch.stack((-q0_g_t[:, 0], -q0_g_t[:, 1], -q0_g_t[:, 2], q0_g_t[:, 3]), dim=-1)
+    d_wall = torch.minimum(sp_ref_t[:, 1] - gy0, gy1 - sp_ref_t[:, 1])
+    t_wall = torch.clamp((d_wall - 0.010) / 0.025, 0.0, 1.0)
+    w_wall = (t_wall * t_wall * (3.0 - 2.0 * t_wall)).unsqueeze(-1)
+    q_id_s = torch.tensor((0.0, 0.0, 0.0, 1.0), device=dev, dtype=torch.float32).expand_as(q0_g_t)
 
     def _quat_mul_g(qa: torch.Tensor, qb: torch.Tensor) -> torch.Tensor:
         return torch.stack((
@@ -594,22 +611,13 @@ def render_multiterrain_rl_video(
         ), dim=-1)
 
     def _eval_stones(fi: int) -> torch.Tensor:
-        idxs = np.unique(np.append(np.linspace(0, max(0, fi), min(16, max(1, fi + 1)), dtype=int), fi))
-        pts = x_610[idxs, :n_plates, :2].reshape(-1, 2)
-        head_ext = x_610[idxs, n_plates - 1, :2] + np.array([[-0.10, 0.0]], dtype=np.float32)
-        tail_ext = x_610[idxs, 0, :2] + np.array([[0.05, 0.0]], dtype=np.float32)
-        pts_all = torch.from_numpy(np.ascontiguousarray(np.concatenate([pts, head_ext, tail_ext], axis=0))).to(dev)
-        d2 = torch.cdist(ref_xy_t, pts_all, p=2.0).min(dim=1).values
-        t_sw = 1.0 - torch.clamp((d2 - 0.14) / 0.12, 0.0, 1.0)
-        w_sw = (t_sw * t_sw * (3.0 - 2.0 * t_sw)).unsqueeze(-1)
-
+        # Render physical DEM stone motion directly; lock only the 2.5 cm perimeter flush to static side tiles
         p_live = torch.from_numpy(g_pos[fi]).to(dev)
-        p_t = w_sw * p_live + (1.0 - w_sw) * sp_ref_t
+        p_t = w_wall * p_live + (1.0 - w_wall) * sp_ref_t
         q_t = torch.from_numpy(g_quat[fi]).to(dev)
         q_rel = _quat_mul_g(q_t, q0_g_conj)
         q_rel = torch.where(q_rel[:, 3:4] < 0.0, -q_rel, q_rel)
-        q_id = torch.tensor((0.0, 0.0, 0.0, 1.0), device=dev, dtype=torch.float32).expand_as(q_rel)
-        qb = w_sw * q_rel + (1.0 - w_sw) * q_id
+        qb = w_wall * q_rel + (1.0 - w_wall) * q_id_s
         qb = qb / qb.norm(dim=-1, keepdim=True).clamp_min(1e-8)
         qx, qy, qz, qw = qb[:, 0], qb[:, 1], qb[:, 2], qb[:, 3]
         xx, yy, zz = qx * qx, qy * qy, qz * qz
@@ -659,25 +667,31 @@ def render_multiterrain_rl_video(
         cols.append(nodes[:, M_gr, :])
         return torch.stack(cols, dim=1).reshape(-1, 3)
 
-    # Instantaneous smooth Hann-windowed gait frequency/amp/snake-yaw per frame for HUD
-    from plot_rl_terrain_adaptation import _sliding_gait_curves
-    hud_freq, hud_amp = _sliding_gait_curves(qten_arr, t_arr, win_s=3.2)
-    hud_yaw_rms = np.zeros(T, dtype=np.float32)
-    hw_win = max(12, int(round(1.5 * fps)))
-    for fi in range(T):
-        i_a, i_b = max(0, fi - hw_win), min(T, fi + hw_win)
-        hud_yaw_rms[fi] = float(np.sqrt(np.mean(np.square(qyaw_arr[i_a:i_b]))))
+    if show_hud:
+        # Instantaneous smooth Hann-windowed gait frequency/amp/snake-yaw per frame for HUD
+        from plot_rl_terrain_adaptation import _sliding_gait_curves
+        hud_freq, hud_amp = _sliding_gait_curves(qten_arr, t_arr, win_s=3.2)
+        hud_yaw_rms = np.zeros(T, dtype=np.float32)
+        hw_win = max(12, int(round(1.5 * fps)))
+        for fi in range(T):
+            i_a, i_b = max(0, fi - hw_win), min(T, fi + hw_win)
+            hud_yaw_rms[fi] = float(np.sqrt(np.mean(np.square(qyaw_arr[i_a:i_b]))))
 
-    font_title = _load_font([REPO_ROOT / 'assets' / 'fonts' / 'msyhbd.ttc', Path(r'C:\Windows\Fonts\msyhbd.ttc')], 17)
-    font_sub = _load_font([REPO_ROOT / 'assets' / 'fonts' / 'msyh.ttc', Path(r'C:\Windows\Fonts\msyh.ttc')], 13)
+        font_title = _load_font([REPO_ROOT / 'assets' / 'fonts' / 'msyhbd.ttc', Path(r'C:\Windows\Fonts\msyhbd.ttc')], 17)
+        font_sub = _load_font([REPO_ROOT / 'assets' / 'fonts' / 'msyh.ttc', Path(r'C:\Windows\Fonts\msyh.ttc')], 13)
+    else:
+        hud_freq = hud_amp = hud_yaw_rms = font_title = font_sub = None
 
     hf_xy_t = torch.from_numpy(hf_xy).to(dev)
     deform_t = torch.zeros((1, V_tot, 3), device=dev, dtype=torch.float32)
     body_t = torch.zeros((1, n_bodies, 7), device=dev, dtype=torch.float32)
 
-    # 1. Hero 1280x720 Closeup near the wide Soil -> Gravel boundary at peak snake-yaw bend
+    # 1. Hero 1280x720 Closeup near the wide Soil -> Gravel boundary inside live corridor
     hero_p = out_dir / 'multiterrain_rl_hero.png'
-    cands = np.flatnonzero(np.abs(xcom_arr - xb2) <= 0.25)
+    in_corr = (x_610[:, :n_plates, 1].min(axis=1) >= gy0 + 0.12) & (x_610[:, :n_plates, 1].max(axis=1) <= gy1 - 0.12)
+    cands = np.flatnonzero((np.abs(xcom_arr - xb2) <= 0.30) & in_corr)
+    if len(cands) == 0:
+        cands = np.flatnonzero(np.abs(xcom_arr - xb2) <= 0.25)
     if len(cands) > 0:
         fi_h = int(cands[int(np.argmax(np.abs(qyaw_arr[cands]).mean(axis=1)))])
     else:
@@ -691,7 +705,8 @@ def render_multiterrain_rl_video(
         fill_intensity=0.18, fill_color=(0.72, 0.80, 0.95),
         ambient_scale=0.50, exposure=1.02, fog_density=0.002,
     )
-    cam_h = GpuPbrCamera(
+    cam_h = _make_pbr_camera(
+        renderer,
         cfg_h, link_vis, mesh_visuals=mesh_vis + static_meshes,
         deformable_mesh=deform_spec, texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
     )
@@ -707,13 +722,17 @@ def render_multiterrain_rl_video(
         cam_h._def_uvs[V_rib:V_rib + V_hf].copy_(torch.from_numpy(uv_h).to(dev))
     eye_h, tgt_h, _ = _front34_camera_pose(xr_h, 0.0, -1.0, mode='closeup', n_plates=n_plates, is_v2=True)
     cam_h.render(body_t, look_at_pose(eye_h, tgt_h, device=dev).reshape(1, 7), deform_verts=deform_t)
-    rgb_h = _overlay_chinese_hud(
-        cam_h.rgb_uint8()[0].cpu().numpy(),
-        float(t_arr[fi_h]), float(xcom_arr[0] - xcom_arr[fi_h]) * 100.0,
-        float(vx_arr[fi_h]) * 100.0, float(hud_freq[fi_h]), float(hud_amp[fi_h]),
-        float(hud_yaw_rms[fi_h]), int(tid_arr[fi_h]), font_title, font_sub,
-    )
+    rgb_h = _grab_rgb_u8(cam_h).copy()
+    if show_hud:
+        assert hud_freq is not None and hud_amp is not None and hud_yaw_rms is not None
+        rgb_h = _overlay_chinese_hud(
+            rgb_h,
+            float(t_arr[fi_h]), float(xcom_arr[0] - xcom_arr[fi_h]) * 100.0,
+            float(vx_arr[fi_h]) * 100.0, float(hud_freq[fi_h]), float(hud_amp[fi_h]),
+            float(hud_yaw_rms[fi_h]), int(tid_arr[fi_h]), font_title, font_sub,
+        )
     Image.fromarray(rgb_h, mode='RGB').save(hero_p)
+    _close_camera(cam_h)
     del cam_h
     torch.cuda.empty_cache()
 
@@ -731,7 +750,8 @@ def render_multiterrain_rl_video(
             fill_intensity=0.18, fill_color=(0.72, 0.80, 0.95),
             ambient_scale=0.50, exposure=1.02, fog_density=0.002,
         )
-        cam_v = GpuPbrCamera(
+        cam_v = _make_pbr_camera(
+            renderer,
             cfg_v, link_vis, mesh_visuals=mesh_vis + static_meshes,
             deformable_mesh=deform_spec, texture_atlas=atlas, hdri=hdri, world=world, batch=1, device=dev,
         )
@@ -753,12 +773,15 @@ def render_multiterrain_rl_video(
                 cam_v._def_uvs[V_rib:V_rib + V_hf].copy_(torch.from_numpy(uv_f).to(dev))
             eye, tgt_t, look_smooth = _front34_camera_pose(xr, 0.0, -1.0, mode='video', look_prev=look_smooth, n_plates=n_plates, is_v2=True)
             cam_v.render(body_t, look_at_pose(eye, tgt_t, device=dev).reshape(1, 7), deform_verts=deform_t)
-            rgb = _overlay_chinese_hud(
-                cam_v.rgb_uint8()[0].cpu().numpy(),
-                float(t_arr[fi]), float(xcom_arr[0] - xcom_arr[fi]) * 100.0,
-                float(vx_arr[fi]) * 100.0, float(hud_freq[fi]), float(hud_amp[fi]),
-                float(hud_yaw_rms[fi]), int(tid_arr[fi]), font_title, font_sub,
-            )
+            rgb = _grab_rgb_u8(cam_v).copy()
+            if show_hud:
+                assert hud_freq is not None and hud_amp is not None and hud_yaw_rms is not None
+                rgb = _overlay_chinese_hud(
+                    rgb,
+                    float(t_arr[fi]), float(xcom_arr[0] - xcom_arr[fi]) * 100.0,
+                    float(vx_arr[fi]) * 100.0, float(hud_freq[fi]), float(hud_amp[fi]),
+                    float(hud_yaw_rms[fi]), int(tid_arr[fi]), font_title, font_sub,
+                )
             assert proc.stdin is not None
             proc.stdin.write(rgb.tobytes())
             if fi in key_indices:
@@ -770,6 +793,7 @@ def render_multiterrain_rl_video(
         if rc != 0:
             raise RuntimeError(f'ffmpeg failed for multiterrain_rl: rc={rc}')
         _save_keyframe_strip(keyframes, kf_p, cols=4)
+        _close_camera(cam_v)
         del cam_v
         torch.cuda.empty_cache()
 
@@ -786,13 +810,17 @@ def main() -> None:
     ap.add_argument('--traj-npz', type=str, default='runs/demos/rl_multiterrain/v2_rl_traversal_traj.npz')
     ap.add_argument('--out-dir', type=str, default='runs/demos/rl_multiterrain')
     ap.add_argument('--hero-only', action='store_true')
+    ap.add_argument('--hud', action='store_true')
     ap.add_argument('--device', type=str, default='cuda')
+    ap.add_argument('--renderer', choices=('auto', 'gl', 'cuda'), default='auto')
     args = ap.parse_args()
     render_multiterrain_rl_video(
         Path(args.traj_npz),
         out_dir=Path(args.out_dir),
         hero_only=args.hero_only,
+        show_hud=args.hud,
         device=args.device,
+        renderer=args.renderer,
     )
 
 
