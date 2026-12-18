@@ -188,7 +188,7 @@ def _compute_clean_sand_hf(
     if fill_empty:
         # 1. Exclude ballistic upward grains and reject jump-apex splash grains (vz ~ 0)
         #    using a coarse ~1*dx surface grid before fine 3x3 dome splatting.
-        in_hf = in_b & (mpm.v[..., 2] <= 0.15)
+        in_hf = in_b & (mpm.v[..., 2] <= 0.35)
         nx_c = max(4, min(nx, int(round((x1 - x0) / max(float(mpm.dx), 1e-4)))))
         ny_c = max(4, min(ny, int(round((y1 - y0) / max(float(mpm.dx), 1e-4)))))
         fxc = (px - x0) / max(x1 - x0, 1e-9) * nx_c
