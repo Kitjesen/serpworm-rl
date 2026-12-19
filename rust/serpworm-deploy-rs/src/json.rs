@@ -306,6 +306,9 @@ impl<'a> Parser<'a> {
         let val: f64 = slice
             .parse()
             .map_err(|_| format!("invalid JSON number '{slice}' at offset {start}"))?;
+        if !val.is_finite() {
+            return Err(format!("non-finite JSON number '{slice}' at offset {start}"));
+        }
         Ok(JsonValue::Number(val))
     }
 }

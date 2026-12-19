@@ -112,6 +112,14 @@ impl SerpWormRuntime {
         apply_frame_flip: bool,
         simulate_bus_delay: bool,
     ) -> Result<Self, String> {
+        if archive.meta.action_size == 17
+            || archive.meta.tendon_pairing == TendonPairing::Independent12d
+        {
+            return Err(
+                "17-DOF PA12 v2 SWB archives must use V2PolicyController rather than 14-DOF SerpWormRuntime"
+                    .to_string(),
+            );
+        }
         let total_params = archive.total_params();
         let file_bytes = archive.file_bytes;
         let crc32 = archive.crc32;
@@ -372,6 +380,7 @@ impl SerpWormRuntime {
             let t_sz = match self.meta.tendon_pairing {
                 TendonPairing::Paired5d => 5,
                 TendonPairing::Independent10d => 10,
+                TendonPairing::Independent12d => 12,
             };
             for i in 0..t_sz {
                 let tv = if mid == 0 { 0.0 } else { u[i] };

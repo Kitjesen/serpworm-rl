@@ -26,7 +26,7 @@ __all__ = [
 ]
 
 ContactModel = Literal['kelvin', 'arpc_hard', 'arpc_carpet', 'arpc_soft_soil']
-TendonPairing = Literal['paired_5d', 'independent_10d']
+TendonPairing = Literal['paired_5d', 'independent_10d', 'independent_12d']
 TendonModel = Literal['legacy_wrap', 'crank_calibrated']
 
 
@@ -212,11 +212,19 @@ class HardwareConfig:
 
     @property
     def action_size(self) -> int:
-        return 9 if self.tendon_pairing == 'paired_5d' else 14
+        if self.tendon_pairing == 'paired_5d':
+            return 9
+        if self.tendon_pairing == 'independent_12d':
+            return 17
+        return 14
 
     @property
     def tendon_action_size(self) -> int:
-        return 5 if self.tendon_pairing == 'paired_5d' else 10
+        if self.tendon_pairing == 'paired_5d':
+            return 5
+        if self.tendon_pairing == 'independent_12d':
+            return 12
+        return 10
 
     @property
     def yaw_action_limit_rad(self) -> float:

@@ -244,7 +244,9 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
     float rayleigh_alpha,
     int strip_node_contact,
     float wheel_mass_kg,
-    float L_rest
+    float L_rest,
+    float wrad,
+    float tendon_rest_base
 ) {
     auto LD = [&](int off) -> float { return st[(int64_t)off * S + b]; };
     auto ST = [&](int off, float val) { st[(int64_t)off * S + b] = val; };
@@ -357,7 +359,6 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
     }
 
     // Shared wheel physical constants (compile-time / hoisted out of loop)
-    const float wrad = 0.018f;
     const float winertia = 0.5f * wheel_mass_kg * wrad * wrad;
     const float wstiff = 2000.0f, wdamp = 8.0f, wvisc = 2e-6f;
     const float wgain = wstiff * h + wdamp;
@@ -456,7 +457,7 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
             cross3f(v0 + 3, ar, cra);
             cross3f(v1 + 3, br, crb);
             float dv[3] = {(v1[0] + crb[0]) - (v0[0] + cra[0]), (v1[1] + crb[1]) - (v0[1] + cra[1]), (v1[2] + crb[2]) - (v0[2] + cra[2])};
-            float rest = (0.101f + env_slack) - takeup[k >> 1];
+            float rest = (tendon_rest_base + env_slack) - takeup[k >> 1];
             float ext = len - rest;
             float ten = 0.0f;
             if (ext >= 0.0f) {
@@ -1480,7 +1481,7 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 8) rom_hyper_advance
     int contact_model_id, int implicit_contact,
     float ground_kn, float ground_cn, float ground_hc_alpha, float ground_soil_exp,
     float ground_rut_relax_m, float wheel_pivot_mu, float rayleigh_alpha,
-    int strip_node_contact, float wheel_mass_kg, float L_rest,
+    int strip_node_contact, float wheel_mass_kg, float L_rest, float wrad, float tendon_rest_base,
     float* __restrict__ st,
     const float* __restrict__ pr,
     float* __restrict__ chol_ws,
@@ -1507,7 +1508,7 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 8) rom_hyper_advance
             h, ground_contact, stop_gap, crank_mode, horn_r, guide_d, k_ten, c_ten,
             contact_model_id, implicit_contact, ground_kn, ground_cn, ground_hc_alpha,
             ground_soil_exp, ground_rut_relax_m, wheel_pivot_mu, rayleigh_alpha,
-            strip_node_contact, wheel_mass_kg, L_rest
+            strip_node_contact, wheel_mass_kg, L_rest, wrad, tendon_rest_base
         );
     }
     if (env_failed) *failed = true;
@@ -1520,7 +1521,7 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 6) rom_hyper_advance
     int contact_model_id, int implicit_contact,
     float ground_kn, float ground_cn, float ground_hc_alpha, float ground_soil_exp,
     float ground_rut_relax_m, float wheel_pivot_mu, float rayleigh_alpha,
-    int strip_node_contact, float wheel_mass_kg, float L_rest,
+    int strip_node_contact, float wheel_mass_kg, float L_rest, float wrad, float tendon_rest_base,
     float* __restrict__ st,
     const float* __restrict__ pr,
     float* __restrict__ chol_ws,
@@ -1547,7 +1548,7 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 6) rom_hyper_advance
             h, ground_contact, stop_gap, crank_mode, horn_r, guide_d, k_ten, c_ten,
             contact_model_id, implicit_contact, ground_kn, ground_cn, ground_hc_alpha,
             ground_soil_exp, ground_rut_relax_m, wheel_pivot_mu, rayleigh_alpha,
-            strip_node_contact, wheel_mass_kg, L_rest
+            strip_node_contact, wheel_mass_kg, L_rest, wrad, tendon_rest_base
         );
     }
     if (env_failed) *failed = true;
@@ -1567,7 +1568,7 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 6) rom_hyper_policy_
     int contact_model_id, int implicit_contact,
     float ground_kn, float ground_cn, float ground_hc_alpha, float ground_soil_exp,
     float ground_rut_relax_m, float wheel_pivot_mu, float rayleigh_alpha,
-    int strip_node_contact, float wheel_mass_kg, float L_rest,
+    int strip_node_contact, float wheel_mass_kg, float L_rest, float wrad, float tendon_rest_base,
     float* __restrict__ st,
     const float* __restrict__ pr,
     float* __restrict__ chol_ws,
@@ -1745,7 +1746,7 @@ extern "C" __global__ void __launch_bounds__(HYPER_THREADS, 6) rom_hyper_policy_
                 h, ground_contact, stop_gap, crank_mode, horn_r, guide_d, k_ten, c_ten,
                 contact_model_id, implicit_contact, ground_kn, ground_cn, ground_hc_alpha,
                 ground_soil_exp, ground_rut_relax_m, wheel_pivot_mu, rayleigh_alpha,
-                strip_node_contact, wheel_mass_kg, L_rest
+                strip_node_contact, wheel_mass_kg, L_rest, wrad, tendon_rest_base
             );
         }
 

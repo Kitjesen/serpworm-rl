@@ -168,8 +168,14 @@ class SensorReading:
     servo_current_ma: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        self.servo_rad = np.array(self.servo_rad, dtype=np.float64, copy=True).reshape(10)
-        self.yaw_rad = np.array(self.yaw_rad, dtype=np.float64, copy=True).reshape(4)
+        s_arr = np.array(self.servo_rad, dtype=np.float64, copy=True).reshape(-1)
+        y_arr = np.array(self.yaw_rad, dtype=np.float64, copy=True).reshape(-1)
+        if (s_arr.size, y_arr.size) not in ((10, 4), (12, 5)):
+            raise ValueError(
+                f'SensorReading expects (10, 4) or (12, 5) servo/yaw angles, got ({s_arr.size}, {y_arr.size})'
+            )
+        self.servo_rad = s_arr
+        self.yaw_rad = y_arr
         self.gyro_rad_s = np.array(self.gyro_rad_s, dtype=np.float64, copy=True).reshape(3)
         self.proj_g = np.array(self.proj_g, dtype=np.float64, copy=True).reshape(3)
         self.timestamp_s = float(self.timestamp_s)
@@ -465,16 +471,16 @@ def parse_imu_binary_frame(frame: bytes) -> tuple[np.ndarray, np.ndarray]:
 
 @dataclass
 class FashionStarConfig:
-    """Serial bus + calibration configuration for 14 FashionStar 26KG servos & IMU."""
+    """Serial bus + calibration configuration for 14 (v1) or 17 (PA12 v2) FashionStar servos & IMU."""
 
     servo_port: str | None = None
     servo_baudrate: int = 115200
     imu_port: str | None = None
     imu_baudrate: int = 115200
     timeout_s: float = 0.008
-    servo_ids: tuple[int, ...] = tuple(range(14))  # 0..9 tendon, 10..13 yaw
-    zero_offsets_rad: tuple[float, ...] = (0.0,) * 14
-    directions: tuple[float, ...] = (1.0,) * 14
+    servo_ids: tuple[int, ...] = tuple(range(14))  # 14 (10+4) or 17 (12+5)
+    zero_offsets_rad: tuple[float, ...] = ()
+    directions: tuple[float, ...] = ()
     move_interval_ms: int = 20
     power_limit_mw: int = 0  # 0 = servo default full rated power
     damping_estop_mw: int = 600
@@ -482,13 +488,19 @@ class FashionStarConfig:
     dry_run: bool = False
     allow_dry_run_fallback: bool = True
     strict_hardware: bool = False
+    require_imu: bool = False
     control_hz: float | None = None
 
     def __post_init__(self) -> None:
-        if len(self.servo_ids) != 14:
-            raise ValueError('FashionStarConfig requires exactly 14 servo_ids (10 tendon + 4 yaw)')
-        if len(self.zero_offsets_rad) != 14 or len(self.directions) != 14:
-            raise ValueError('zero_offsets_rad and directions must each have length 14')
+        n_s = len(self.servo_ids)
+        if n_s not in (14, 17):
+            raise ValueError(f'FashionStarConfig requires 14 (10+4) or 17 (12+5) servo_ids, got {n_s}')
+        if len(self.zero_offsets_rad) == 0:
+            self.zero_offsets_rad = (0.0,) * n_s
+        if len(self.directions) == 0:
+            self.directions = (1.0,) * n_s
+        if len(self.zero_offsets_rad) != n_s or len(self.directions) != n_s:
+            raise ValueError(f'zero_offsets_rad and directions must each have length {n_s}')
         if int(self.servo_baudrate) <= 0:
             raise ValueError(f'servo_baudrate must be positive, got {self.servo_baudrate}')
         if self.strict_hardware:
@@ -497,6 +509,28 @@ class FashionStarConfig:
             self.allow_dry_run_fallback = False
         if self.control_hz is not None and (not math.isfinite(float(self.control_hz)) or float(self.control_hz) <= 0.0):
             raise ValueError(f'control_hz must be a positive finite number, got {self.control_hz!r}')
+
+    @classmethod
+    def pa12_v2_default(
+        cls,
+        *,
+        servo_port: str | None = None,
+        imu_port: str | None = None,
+        **overrides: Any,
+    ) -> FashionStarConfig:
+        params: dict[str, Any] = dict(
+            servo_port=servo_port,
+            servo_baudrate=1_000_000,
+            imu_port=imu_port,
+            imu_baudrate=115200,
+            servo_ids=tuple(range(17)),
+            zero_offsets_rad=(0.0,) * 17,
+            directions=(1.0,) * 17,
+            require_imu=True,
+            strict_hardware=True,
+        )
+        params.update(overrides)
+        return cls(**params)
 
 
 class FashionStarSerialBridge(HardwareBridge):
@@ -537,10 +571,15 @@ class FashionStarSerialBridge(HardwareBridge):
 
         self._zero_offsets = np.asarray(self.cfg.zero_offsets_rad, dtype=np.float64)
         self._directions = np.asarray(self.cfg.directions, dtype=np.float64)
+        self._n_servos: int = len(self.cfg.servo_ids)
+        self._n_ten: int = 12 if self._n_servos == 17 else 10
+        self._n_yaw: int = 5 if self._n_servos == 17 else 4
+        self._servo_rx_buf = bytearray()
+        self._imu_rx_buf = bytearray()
 
         # Last known/echoed state & wire-frame inspection buffer
-        self._echo_servo = np.full(10, self.cfg.servo_neutral_rad, dtype=np.float64)
-        self._echo_yaw = np.zeros(4, dtype=np.float64)
+        self._echo_servo = np.full(self._n_ten, self.cfg.servo_neutral_rad, dtype=np.float64)
+        self._echo_yaw = np.zeros(self._n_yaw, dtype=np.float64)
         self._last_gyro = np.zeros(3, dtype=np.float64)
         self._last_proj_g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self.last_tx_frames: list[bytes] = []
@@ -623,6 +662,10 @@ class FashionStarSerialBridge(HardwareBridge):
                     baudrate=self.cfg.imu_baudrate,
                     timeout=self.cfg.timeout_s,
                 )
+            elif self.cfg.require_imu:
+                raise RuntimeError('imu_port is required when FashionStarConfig.require_imu=True')
+            self._servo_rx_buf.clear()
+            self._imu_rx_buf.clear()
             self.is_dry_run = False
             self._connected = True
         except Exception as exc:
@@ -671,6 +714,10 @@ class FashionStarSerialBridge(HardwareBridge):
         pwr = max(0, min(65535, int(self.cfg.damping_estop_mw if power_mw is None else power_mw)))
         return encode_fs_packet(FS_CMD_SET_DAMPING, struct.pack('<BH', sid, pwr))
 
+    def build_query_monitor_packet(self, joint_index: int) -> bytes:
+        sid = int(self.cfg.servo_ids[joint_index])
+        return encode_fs_packet(FS_CMD_QUERY_MONITOR, struct.pack('<B', sid))
+
     @property
     def estop_active(self) -> bool:
         return self._estop_active
@@ -686,11 +733,10 @@ class FashionStarSerialBridge(HardwareBridge):
             # Never override hardware damping E-stop with full-power angle commands
             self.last_tx_frames = []
             return
-        targets = np.concatenate((
-            np.asarray(servo_rad, dtype=np.float64).reshape(10),
-            np.asarray(yaw_rad, dtype=np.float64).reshape(4),
-        ))
-        frames = [self.build_set_angle_packet(i, float(targets[i])) for i in range(14)]
+        s_in = np.asarray(servo_rad, dtype=np.float64).reshape(self._n_ten)
+        y_in = np.asarray(yaw_rad, dtype=np.float64).reshape(self._n_yaw)
+        targets = np.concatenate((s_in, y_in))
+        frames = [self.build_set_angle_packet(i, float(targets[i])) for i in range(self._n_servos)]
         self.last_tx_frames = frames
         if not self._has_open_serial():
             if self.strict_hardware or not self._allow_dry_run_fallback:
@@ -699,27 +745,148 @@ class FashionStarSerialBridge(HardwareBridge):
                     '(strict_hardware=True / allow_dry_run_fallback=False).'
                 )
             # First-order echo tracking in dry-run so closed-loop HIL behaves smoothly
-            self._echo_servo = self._echo_servo + 0.35 * (targets[:10] - self._echo_servo)
-            self._echo_yaw = self._echo_yaw + 0.35 * (targets[10:14] - self._echo_yaw)
+            self._echo_servo = self._echo_servo + 0.35 * (s_in - self._echo_servo)
+            self._echo_yaw = self._echo_yaw + 0.35 * (y_in - self._echo_yaw)
             return
         self._servo_ser.write(b''.join(frames))
 
+    def _read_servo_response_packet(self) -> tuple[int, bytes] | None:
+        """Read and resynchronize one response frame (`0x05 0x1C`), skipping half-duplex TX echoes."""
+        buf = self._servo_rx_buf
+        # Read expected 8B response directly on clean links/mocks first
+        if len(buf) < 8:
+            chunk = self._servo_ser.read(8 - len(buf))
+            if chunk:
+                buf.extend(chunk)
+        for _ in range(6):
+            idx = buf.find(FS_RESP_HEADER)
+            if idx < 0:
+                # Preserve potential trailing 0x05 byte in case header straddles reads
+                if len(buf) > 1 and buf[-1] == FS_RESP_HEADER[0]:
+                    del buf[:-1]
+                else:
+                    buf.clear()
+                more = self._servo_ser.read(8)
+                if not more:
+                    return None
+                buf.extend(more)
+                continue
+            if idx > 0:
+                del buf[:idx]
+            if len(buf) < 5:
+                more = self._servo_ser.read(5 - len(buf))
+                if not more:
+                    return None
+                buf.extend(more)
+            data_len = buf[3]
+            need_len = 5 + data_len
+            if len(buf) < need_len:
+                more = self._servo_ser.read(need_len - len(buf))
+                if not more:
+                    return None
+                buf.extend(more)
+            frame = bytes(buf[:need_len])
+            try:
+                cmd_id, payload = decode_fs_packet(frame)
+                del buf[:need_len]
+                return cmd_id, payload
+            except ValueError:
+                # Advance past false sync bytes and keep scanning
+                del buf[:2]
+        return None
+
     def _read_imu_hw(self) -> tuple[np.ndarray, np.ndarray, bool]:
         if self._imu_ser is None:
+            if self.cfg.require_imu or self.cfg.imu_port is not None:
+                return self._last_gyro.copy(), self._last_proj_g.copy(), False
             return self._last_gyro.copy(), self._last_proj_g.copy(), True
-        raw = self._imu_ser.readline()
+        n_wait = int(getattr(self._imu_ser, 'in_waiting', 0) or 0)
+        if n_wait > 0:
+            raw = self._imu_ser.read(min(n_wait, 512))
+        else:
+            raw = self._imu_ser.read(28) if hasattr(self._imu_ser, 'read') else b''
+            if not raw and hasattr(self._imu_ser, 'readline'):
+                raw = self._imu_ser.readline()
         if not raw:
             return self._last_gyro.copy(), self._last_proj_g.copy(), False
+        self._imu_rx_buf.extend(raw)
+        if len(self._imu_rx_buf) > 1024:
+            del self._imu_rx_buf[:-256]
+
+        # Binary frame scan (`0xAA 0x55` + 24B + 2B sum = 28B)
+        sync_pos = self._imu_rx_buf.find(b'\xAA\x55')
+        if sync_pos >= 0:
+            last_good: tuple[np.ndarray, np.ndarray] | None = None
+            pos = sync_pos
+            consumed_to = 0
+            while pos >= 0 and pos + 28 <= len(self._imu_rx_buf):
+                cand = bytes(self._imu_rx_buf[pos : pos + 28])
+                try:
+                    last_good = parse_imu_binary_frame(cand)
+                    consumed_to = pos + 28
+                    pos = self._imu_rx_buf.find(b'\xAA\x55', consumed_to)
+                except ValueError:
+                    pos = self._imu_rx_buf.find(b'\xAA\x55', pos + 2)
+            if consumed_to > 0:
+                del self._imu_rx_buf[:consumed_to]
+            if last_good is not None:
+                self._last_gyro, self._last_proj_g = last_good
+                return self._last_gyro.copy(), self._last_proj_g.copy(), True
+            return self._last_gyro.copy(), self._last_proj_g.copy(), False
+
+        # ASCII fallback line parse
         try:
-            if len(raw) >= 28 and raw[0] == 0xAA and raw[1] == 0x55:
-                gyro, proj_g = parse_imu_binary_frame(raw)
+            if b'\n' in self._imu_rx_buf:
+                lines = bytes(self._imu_rx_buf).splitlines(keepends=True)
+                complete = [ln for ln in lines if ln.endswith(b'\n')]
+                rem = b'' if lines[-1].endswith(b'\n') else lines[-1]
+                self._imu_rx_buf[:] = rem
+                raw_line = complete[-1] if complete else bytes(raw)
             else:
-                gyro, proj_g = parse_imu_line(raw)
+                raw_line = bytes(self._imu_rx_buf)
+                self._imu_rx_buf.clear()
+            gyro, proj_g = parse_imu_line(raw_line)
             self._last_gyro = gyro
             self._last_proj_g = proj_g
             return gyro, proj_g, True
         except ValueError:
+            self._imu_rx_buf.clear()
             return self._last_gyro.copy(), self._last_proj_g.copy(), False
+
+    def query_servo_monitor(self, joint_index: int) -> dict[str, float] | None:
+        """Query servo telemetry (voltage/temp/current) if connected to hardware."""
+        if not self._has_open_serial():
+            return None
+        pkt = self.build_query_monitor_packet(joint_index)
+        self._servo_ser.write(pkt)
+        parsed = self._read_servo_response_packet()
+        if parsed is None:
+            return None
+        cmd_id, payload = parsed
+        if cmd_id != FS_CMD_QUERY_MONITOR or len(payload) < 5:
+            return None
+        sid = payload[0]
+        if sid != int(self.cfg.servo_ids[joint_index]):
+            return None
+        mv = int.from_bytes(payload[1:3], 'little', signed=False)
+        cur_ma = int.from_bytes(payload[3:5], 'little', signed=True)
+        temp_c = float(payload[5]) if len(payload) > 5 else 0.0
+        return {'servo_id': float(sid), 'voltage_v': mv * 1e-3, 'current_ma': float(cur_ma), 'temp_c': temp_c}
+
+    def calibrate_zero_offsets(self, n_samples: int = 10) -> np.ndarray:
+        """Average ``n_samples`` live readings relative to neutral/zero and store as ``zero_offsets_rad``."""
+        samples: list[np.ndarray] = []
+        target_zero = np.concatenate((
+            np.full(self._n_ten, self.cfg.servo_neutral_rad, dtype=np.float64),
+            np.zeros(self._n_yaw, dtype=np.float64),
+        ))
+        self._zero_offsets.fill(0.0)
+        for _ in range(max(1, int(n_samples))):
+            r = self.read_sensors()
+            samples.append(r.angles_rad)
+        mean_raw = np.mean(samples, axis=0)
+        self._zero_offsets = target_zero - mean_raw
+        return self._zero_offsets.copy()
 
     def read_sensors(self) -> SensorReading:
         if not self._connected:
@@ -742,25 +909,29 @@ class FashionStarSerialBridge(HardwareBridge):
 
         angles = np.concatenate((self._echo_servo, self._echo_yaw))
         bus_ok = True
-        for i in range(14):
+        for i in range(self._n_servos):
+            in_wait = int(getattr(self._servo_ser, 'in_waiting', 0) or 0)
+            if in_wait > 0:
+                _ = self._servo_ser.read(in_wait)
+                self._servo_rx_buf.clear()
             pkt = self.build_query_angle_packet(i)
             self._servo_ser.write(pkt)
-            resp = self._servo_ser.read(8)  # 2B hdr + 1B cmd + 1B len(=3) + 3B payload + 1B chk
-            try:
-                cmd_id, payload = decode_fs_packet(resp)
-                if cmd_id != FS_CMD_QUERY_ANGLE or len(payload) < 3:
-                    bus_ok = False
-                    continue
-                sid, raw_ang = struct.unpack('<Bh', payload[:3])
-                if sid != int(self.cfg.servo_ids[i]):
-                    bus_ok = False
-                    continue
-                angles[i] = self.raw_0p1deg_to_rad(i, raw_ang)
-            except ValueError:
+            parsed = self._read_servo_response_packet()
+            if parsed is None:
                 bus_ok = False
+                continue
+            cmd_id, payload = parsed
+            if cmd_id != FS_CMD_QUERY_ANGLE or len(payload) < 3:
+                bus_ok = False
+                continue
+            sid, raw_ang = struct.unpack('<Bh', payload[:3])
+            if sid != int(self.cfg.servo_ids[i]):
+                bus_ok = False
+                continue
+            angles[i] = self.raw_0p1deg_to_rad(i, raw_ang)
 
-        self._echo_servo = angles[:10].copy()
-        self._echo_yaw = angles[10:14].copy()
+        self._echo_servo = angles[: self._n_ten].copy()
+        self._echo_yaw = angles[self._n_ten : self._n_servos].copy()
         gyro, proj_g, imu_ok = self._read_imu_hw()
         return SensorReading(
             servo_rad=self._echo_servo.copy(),
@@ -775,7 +946,7 @@ class FashionStarSerialBridge(HardwareBridge):
         if not self._connected:
             self.connect()
         self._estop_active = True
-        frames = [self.build_damping_packet(i) for i in range(14)]
+        frames = [self.build_damping_packet(i) for i in range(self._n_servos)]
         self.last_tx_frames = frames
         if (not self.is_dry_run) and self._servo_ser is not None:
             self._servo_ser.write(b''.join(frames))
@@ -790,6 +961,9 @@ class TelemetryRecorder:
 
     def __init__(self, metadata: dict[str, Any] | None = None):
         self.metadata: dict[str, Any] = dict(metadata or {})
+        self._n_servo: int | None = None
+        self._n_yaw: int | None = None
+        self._est_dim: int | None = None
         self._timestamps: list[float] = []
         self._servo_meas: list[np.ndarray] = []
         self._yaw_meas: list[np.ndarray] = []
@@ -823,19 +997,27 @@ class TelemetryRecorder:
         safety_flags: int = 0,
         estop: bool = False,
     ) -> None:
+        s_meas = np.asarray(sensor.servo_rad, dtype=np.float32).reshape(-1).copy()
+        y_meas = np.asarray(sensor.yaw_rad, dtype=np.float32).reshape(-1).copy()
+        if self._n_servo is None:
+            self._n_servo = int(s_meas.size)
+            self._n_yaw = int(y_meas.size)
         self._timestamps.append(float(timestamp_s))
-        self._servo_meas.append(np.asarray(sensor.servo_rad, dtype=np.float32).reshape(10).copy())
-        self._yaw_meas.append(np.asarray(sensor.yaw_rad, dtype=np.float32).reshape(4).copy())
-        self._servo_cmd.append(np.asarray(servo_cmd_rad, dtype=np.float32).reshape(10).copy())
-        self._yaw_cmd.append(np.asarray(yaw_cmd_rad, dtype=np.float32).reshape(4).copy())
+        self._servo_meas.append(s_meas)
+        self._yaw_meas.append(y_meas)
+        self._servo_cmd.append(np.asarray(servo_cmd_rad, dtype=np.float32).reshape(self._n_servo).copy())
+        self._yaw_cmd.append(np.asarray(yaw_cmd_rad, dtype=np.float32).reshape(self._n_yaw or 4).copy())
         self._gyro.append(np.asarray(sensor.gyro_rad_s, dtype=np.float32).reshape(3).copy())
         self._proj_g.append(np.asarray(sensor.proj_g, dtype=np.float32).reshape(3).copy())
         self._cmd.append(np.asarray(cmd, dtype=np.float32).reshape(3).copy())
         self._action.append(np.asarray(action, dtype=np.float32).reshape(-1).copy())
         if est_pred is None:
-            self._est_pred.append(np.full(7, np.nan, dtype=np.float32))
+            self._est_pred.append(np.full(self._est_dim or 7, np.nan, dtype=np.float32))
         else:
-            self._est_pred.append(np.asarray(est_pred, dtype=np.float32).reshape(7).copy())
+            est_arr = np.asarray(est_pred, dtype=np.float32).reshape(-1).copy()
+            if self._est_dim is None:
+                self._est_dim = int(est_arr.size)
+            self._est_pred.append(est_arr)
         self._policy_lat_ms.append(float(policy_latency_ms))
         self._tick_lat_ms.append(float(tick_latency_ms))
         self._safety_flags.append(int(safety_flags))
@@ -844,17 +1026,20 @@ class TelemetryRecorder:
     def to_arrays(self) -> dict[str, np.ndarray]:
         n = len(self._timestamps)
         if n == 0:
+            ns = self._n_servo or 10
+            ny = self._n_yaw or 4
+            ne = self._est_dim or 7
             return {
                 'timestamps_s': np.zeros((0,), dtype=np.float64),
-                'servo_meas_rad': np.zeros((0, 10), dtype=np.float32),
-                'yaw_meas_rad': np.zeros((0, 4), dtype=np.float32),
-                'servo_cmd_rad': np.zeros((0, 10), dtype=np.float32),
-                'yaw_cmd_rad': np.zeros((0, 4), dtype=np.float32),
+                'servo_meas_rad': np.zeros((0, ns), dtype=np.float32),
+                'yaw_meas_rad': np.zeros((0, ny), dtype=np.float32),
+                'servo_cmd_rad': np.zeros((0, ns), dtype=np.float32),
+                'yaw_cmd_rad': np.zeros((0, ny), dtype=np.float32),
                 'gyro_rad_s': np.zeros((0, 3), dtype=np.float32),
                 'proj_g': np.zeros((0, 3), dtype=np.float32),
                 'cmd': np.zeros((0, 3), dtype=np.float32),
-                'action': np.zeros((0, 14), dtype=np.float32),
-                'est_pred': np.zeros((0, 7), dtype=np.float32),
+                'action': np.zeros((0, ns + ny), dtype=np.float32),
+                'est_pred': np.zeros((0, ne), dtype=np.float32),
                 'policy_latency_ms': np.zeros((0,), dtype=np.float32),
                 'tick_latency_ms': np.zeros((0,), dtype=np.float32),
                 'safety_flags': np.zeros((0,), dtype=np.int32),

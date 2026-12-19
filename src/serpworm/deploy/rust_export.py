@@ -59,6 +59,7 @@ __all__ = [
     'SWB_TENSOR_ALIGNMENT',
     'export_model_to_swb',
     'export_checkpoint_to_swb',
+    'export_v2_checkpoint_to_swb',
     'read_swb_header',
     'find_rust_cdylib',
     'find_rust_cli_binary',
@@ -451,9 +452,20 @@ def export_model_to_swb(
     weights_blob = b''.join(blob_parts)
     weights_len = len(weights_blob)
 
-    angle_scale = [max(float(hw.servo_max_rad), 1e-3)] * 10 + [max(float(hw.yaw_action_limit_rad), 1e-3)] * 4
-    include_path_obs = bool(resolved_meta.include_path_obs or int(model.frame_size) in (55, 69))
-    cmd_dim = 7 if include_path_obs else 3
+    if int(model.action_size) == 17:
+        ten_span = min(
+            float(hw.servo_max_rad) - float(hw.servo_neutral_rad),
+            float(hw.servo_neutral_rad) - float(hw.servo_min_rad),
+        )
+        if ten_span <= 1e-3 or ten_span > math.radians(64.0) + 1e-6:
+            ten_span = math.radians(64.0)
+        angle_scale = [max(ten_span, 1e-3)] * 12 + [max(float(hw.yaw_action_limit_rad), 1e-3)] * 5
+        include_path_obs = False
+        cmd_dim = 2 if int(model.frame_size) == 71 else (7 if include_path_obs else 3)
+    else:
+        angle_scale = [max(float(hw.servo_max_rad), 1e-3)] * 10 + [max(float(hw.yaw_action_limit_rad), 1e-3)] * 4
+        include_path_obs = bool(resolved_meta.include_path_obs or int(model.frame_size) in (55, 69))
+        cmd_dim = 7 if include_path_obs else 3
 
     header_obj: dict[str, Any] = {
         'format': 'serpworm_swb_v1',
@@ -537,6 +549,98 @@ def export_checkpoint_to_swb(
     """Load any SerpWorm ``.pt`` checkpoint (EstNet / FlexWM / Temporal) and export to ``.swb``."""
     model, meta = load_checkpoint_model_and_meta(ckpt_path, device=device)
     report = export_model_to_swb(model, meta, out_path, safety_config=safety_config)
+    report['checkpoint'] = str(ckpt_path)
+    return report
+
+
+def export_v2_checkpoint_to_swb(
+    ckpt_path: str | Path,
+    out_path: str | Path,
+    *,
+    device: str = 'cpu',
+) -> dict[str, Any]:
+    """Export a 6-segment 71D/17D PA12 v2 ``ProprioceptiveEstimatorActorCritic`` checkpoint to ``.swb``."""
+    from dataclasses import replace as dc_replace
+
+    ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=False)
+    state_dict = ckpt['model_state_dict'] if 'model_state_dict' in ckpt else ckpt['model']
+    frame_size = int(ckpt['frame_size'])
+    history_len = int(ckpt['history_len'])
+    privileged_size = int(ckpt['privileged_size'])
+    est_size = int(ckpt['est_size'])
+    action_size = int(ckpt['action_size'])
+    mean_bound = float(ckpt.get('mean_bound', 2.5))
+
+    model = ProprioceptiveEstimatorActorCritic(
+        frame_size=frame_size,
+        history_len=history_len,
+        privileged_size=privileged_size,
+        est_size=est_size,
+        action_size=action_size,
+        mean_bound=mean_bound,
+    ).to(device)
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    yaw_lim_deg = float(ckpt.get('yaw_action_limit_deg', 29.0))
+    hw = dc_replace(
+        HardwareConfig.v9_needle_clutch(tendon_pairing='independent_12d', terrain='soft_soil'),
+        name='integrated_head_v2',
+        tendon_pairing='independent_12d',
+        servo_min_deg=26.0,
+        servo_max_deg=154.0,
+        servo_neutral_deg=90.0,
+        servo_filter_tau_s=float(ckpt.get('servo_filter_tau_s', 0.045)),
+        servo_slew_rad_s=float(ckpt.get('servo_slew_rad_s', 6.0)),
+        servo_speed_limit_rad_s=6.5,
+        servo_torque_limit_nm=1.77,
+        yaw_action_limit_deg=yaw_lim_deg,
+        yaw_hard_limit_deg=35.0,
+        yaw_filter_tau_s=float(ckpt.get('yaw_filter_tau_s', 0.050)),
+        yaw_slew_rad_s=float(ckpt.get('yaw_slew_rad_s', 5.0)),
+        yaw_speed_limit_rad_s=6.5,
+        yaw_torque_limit_nm=1.77,
+        min_upright_cos=0.35,
+    )
+    safety = SafetyConfig.from_hardware(
+        hw,
+        servo_min_deg=26.0,
+        servo_max_deg=154.0,
+        servo_neutral_deg=90.0,
+        yaw_hard_limit_deg=35.0,
+        min_upright_cos=0.35,
+        bus_timeout_s=0.08,
+        hard_timeout_s=0.25,
+        timeout_mode='hold_last_safe',
+        neutral_ramp_rate_rad_s=1.2,
+        estop_on_joint_limit=True,
+        estop_on_tilt=True,
+    )
+    meta = DeployMetadata(
+        model_type='autonomous_est',
+        source_schema='serpworm_v2_pa12_6seg_track' if frame_size == 72 else 'serpworm_v2_pa12_6seg',
+        frame_size=frame_size,
+        history_len=history_len,
+        action_size=action_size,
+        est_size=est_size,
+        risk_size=0,
+        include_q_err=True,
+        include_path_obs=False,
+        tendon_pairing='independent_12d',
+        action_mode=str(ckpt.get('action_mode', 'delta')),  # type: ignore[arg-type]
+        delta_step_scale=float(ckpt.get('delta_step_scale', 0.45)),
+        mean_bound=mean_bound,
+        policy_dt_s=float(ckpt.get('policy_dt_s', 0.06)),
+        sensor_dt_s=0.02,
+        vx_max_mm_s=float(ckpt.get('vx_max_m_s', 0.25)) * 1000.0,
+        wz_max_rad_s=float(ckpt.get('wz_max_rad_s', 0.32)),
+        vx_scale_floor=0.05,
+        dq_ema_alpha=0.35,
+        frame_flip=(1.0, 1.0, 1.0),
+        hardware=hw.to_dict(),
+        source_checkpoint=str(ckpt_path),
+    )
+    report = export_model_to_swb(model, meta, out_path, safety_config=safety)
     report['checkpoint'] = str(ckpt_path)
     return report
 

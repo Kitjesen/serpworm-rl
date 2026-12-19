@@ -208,10 +208,10 @@ def make_v2_thesis_hardware(
         base_hw,
         contact_model='arpc_soft_soil',
         implicit_contact=True,
-        servo_slew_rad_s=10.5,
-        servo_filter_tau_s=0.025,
-        yaw_slew_rad_s=7.5,
-        yaw_filter_tau_s=0.035,
+        servo_slew_rad_s=6.0,
+        servo_filter_tau_s=0.045,
+        yaw_slew_rad_s=5.0,
+        yaw_filter_tau_s=0.050,
         yaw_action_limit_deg=float(yaw_action_limit_deg),
     )
 
