@@ -1148,8 +1148,13 @@ pub unsafe extern "C" fn sw_v2_set_command(
             set_last_error("null handle in sw_v2_set_command");
             return -1;
         }
-        (*handle).set_command(vx_cmd, wz_cmd, stop_flag);
-        0
+        match (*handle).try_set_command(vx_cmd, wz_cmd, stop_flag) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_last_error(e);
+                -2
+            }
+        }
     })
 }
 
@@ -1168,12 +1173,26 @@ pub unsafe extern "C" fn sw_v2_step_hardware(
             return -1;
         }
         let ctrl = &mut *handle;
+        if has_now == 0 || !now_s.is_finite() {
+            let (sc, yc, st) = ctrl.step_hardware_missing_clock(dt_s);
+            *out_step = SwV2StepOutC {
+                servo_cmd_rad: sc,
+                yaw_cmd_rad: yc,
+                ok: 0,
+                estop_active: if st.estop_active { 1 } else { 0 },
+                mode: st.mode as u8,
+                _pad: [0; 5],
+                faults: st.faults,
+                upright_cos: st.upright_cos,
+                max_abs_yaw_deg: st.max_abs_yaw_deg,
+                sensor_age_s: st.sensor_age_s,
+                soft_start_scale: st.soft_start_scale,
+            };
+            set_last_error("sw_v2_step_hardware requires a valid finite monotonic clock (has_now != 0)");
+            return -2;
+        }
         let s = (*sensor).to_rust();
-        let (sc, yc, st) = ctrl.step_hardware_tick(
-            &s,
-            dt_s,
-            if has_now != 0 { Some(now_s) } else { None },
-        );
+        let (sc, yc, st) = ctrl.step_hardware_tick(&s, dt_s, Some(now_s));
         *out_step = SwV2StepOutC {
             servo_cmd_rad: sc,
             yaw_cmd_rad: yc,
@@ -1252,4 +1271,58 @@ pub unsafe extern "C" fn sw_v2_infer_raw(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod v2_ffi_tests {
+    use super::*;
+    use crate::safety::safety_fault;
+    use crate::swb::SwbArchive;
+
+    #[test]
+    fn test_sw_v2_ffi_rejects_missing_clock_and_71d_steering() {
+        let raw = crate::hil_udp::tests::make_synthetic_v2_swb_bytes(71, 16);
+        let archive = SwbArchive::from_bytes(&raw).expect("synthetic 71D swb");
+        let ctrl = V2PolicyController::from_archive(archive).expect("ctrl");
+        let handle = Box::into_raw(Box::new(ctrl));
+        let sensor = SwV2SensorC {
+            servo_rad: [std::f64::consts::FRAC_PI_2; 12],
+            yaw_rad: [0.0; 5],
+            gyro_rad_s: [0.0; 3],
+            proj_g: [0.0, 0.0, -1.0],
+            timestamp_s: 1.0,
+            bus_ok: 1,
+        };
+        let mut out = SwV2StepOutC {
+            servo_cmd_rad: [0.0; 12],
+            yaw_cmd_rad: [0.0; 5],
+            ok: 1,
+            estop_active: 0,
+            mode: 0,
+            _pad: [0; 5],
+            faults: 0,
+            upright_cos: 0.0,
+            max_abs_yaw_deg: 0.0,
+            sensor_age_s: 0.0,
+            soft_start_scale: 0.0,
+        };
+        unsafe {
+            assert_eq!(sw_v2_reset_hardware(handle, &sensor, 0.0), 0);
+            let rc_no_clk = sw_v2_step_hardware(handle, &sensor, 0.02, 0, 0.0, &mut out);
+            assert_eq!(rc_no_clk, -2);
+            assert_eq!(out.ok, 0);
+            assert_ne!(out.faults & safety_fault::BUS_TIMEOUT, 0);
+
+            assert_eq!(sw_v2_set_command(handle, 0.15, 0.25, 0.0), -2);
+            assert_eq!(sw_v2_set_command(handle, 0.0, 0.0, 1.0), 0);
+            assert_eq!((*handle).v_cmd, 0.0);
+            assert!((*handle).stop_override);
+
+            let rc_ok = sw_v2_step_hardware(handle, &sensor, 0.02, 1, 1.02, &mut out);
+            assert_eq!(rc_ok, 0);
+            assert_eq!(out.ok, 1);
+
+            sw_v2_destroy(handle);
+        }
+    }
 }

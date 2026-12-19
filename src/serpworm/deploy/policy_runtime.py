@@ -143,6 +143,9 @@ class SafetyGuard:
         self.estop_latched: bool = False
         self.latched_faults: SafetyFault = SafetyFault.NONE
         self._last_valid_ts: float | None = None
+        self._last_advance_now_s: float | None = None
+        self._last_advance_mono: float | None = None
+        self._stalled_dt_s: float = 0.0
         self._last_safe_servo = np.full(self.n_servo, self.cfg.servo_neutral_rad, dtype=np.float64)
         self._last_safe_yaw = np.zeros(self.n_yaw, dtype=np.float64)
         self._soft_start_s: float = 0.0
@@ -157,11 +160,13 @@ class SafetyGuard:
         timestamp_s: float | None = None,
         soft_start_s: float = 0.0,
     ) -> None:
-        self.estop_latched = False
-        self.latched_faults = SafetyFault.NONE
+        # Preserve estop_latched and latched_faults across reset; require explicit clear_estop().
         self._last_valid_ts = (
             float(timestamp_s) if (timestamp_s is not None and math.isfinite(float(timestamp_s))) else None
         )
+        self._last_advance_now_s = None
+        self._last_advance_mono = time.monotonic() if self._last_valid_ts is not None else None
+        self._stalled_dt_s = 0.0
         self._soft_start_s = max(0.0, float(soft_start_s))
         self._soft_start_origin_ts = self._last_valid_ts if self._soft_start_s > 0.0 else None
         if servo_rad is not None:
@@ -194,6 +199,9 @@ class SafetyGuard:
     def clear_estop(self) -> None:
         self.estop_latched = False
         self.latched_faults = SafetyFault.NONE
+        self._last_advance_now_s = None
+        self._last_advance_mono = None
+        self._stalled_dt_s = 0.0
 
     def _step_toward_neutral(self, dt_s: float) -> tuple[np.ndarray, np.ndarray]:
         max_step = max(self.cfg.neutral_ramp_rate_rad_s, 0.05) * max(dt_s, 1e-4)
@@ -240,34 +248,89 @@ class SafetyGuard:
             self.estop_latched = True
             reasons.append('nonfinite_values')
 
-        # 2. Bus timeout check (supports explicit now_s, inter-frame gaps, and backward timestamps)
+        # 2. Bus timeout check (independent monotonic receive clock; refresh only on strictly advancing timestamps)
+        rx_now = time.monotonic()
+        pos_dt = float(dt_s) if (math.isfinite(float(dt_s)) and float(dt_s) > 0.0) else 0.0
+        mono_age = (rx_now - self._last_advance_mono) if self._last_advance_mono is not None else 0.0
+        sensor_ts = float(sensor.timestamp_s) if math.isfinite(float(sensor.timestamp_s)) else 0.0
         if now_s is not None and math.isfinite(float(now_s)):
             cur_t = float(now_s)
             if sensor.bus_ok and finite_sensor:
-                if cur_t + 1e-9 < float(sensor.timestamp_s):
+                if cur_t + 1e-9 < sensor_ts:
+                    self._stalled_dt_s += pos_dt
                     ref_t = self._last_valid_ts if self._last_valid_ts is not None else cur_t
-                    sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, abs(cur_t - ref_t))
+                    sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, abs(cur_t - ref_t), mono_age, self._stalled_dt_s)
+                elif self._last_valid_ts is not None and sensor_ts + 1e-9 < self._last_valid_ts:
+                    self._stalled_dt_s += pos_dt
+                    sensor_age_s = max(
+                        self.cfg.bus_timeout_s + 1e-6,
+                        abs(self._last_valid_ts - sensor_ts),
+                        mono_age,
+                        self._stalled_dt_s,
+                    )
                 else:
-                    sensor_age_s = max(0.0, cur_t - float(sensor.timestamp_s))
-                    if sensor_age_s <= self.cfg.bus_timeout_s:
-                        self._last_valid_ts = float(sensor.timestamp_s)
+                    ts_age = max(0.0, cur_t - sensor_ts)
+                    strictly_adv = (self._last_valid_ts is None) or (sensor_ts > self._last_valid_ts + 1e-9)
+                    init_same_ts = (
+                        (not strictly_adv)
+                        and (self._last_advance_now_s is None)
+                        and (self._last_valid_ts is not None)
+                        and (abs(sensor_ts - self._last_valid_ts) <= 1e-9)
+                    )
+                    if (strictly_adv or init_same_ts) and ts_age <= self.cfg.bus_timeout_s:
+                        self._last_valid_ts = sensor_ts
+                        self._last_advance_now_s = cur_t
+                        self._last_advance_mono = rx_now
+                        self._stalled_dt_s = 0.0
+                        sensor_age_s = ts_age
+                    else:
+                        self._stalled_dt_s += pos_dt
+                        adv_now_age = (
+                            max(0.0, cur_t - self._last_advance_now_s)
+                            if self._last_advance_now_s is not None
+                            else 0.0
+                        )
+                        sensor_age_s = max(ts_age, adv_now_age, mono_age, self._stalled_dt_s)
             else:
+                self._stalled_dt_s += pos_dt
                 ref_t = self._last_valid_ts if self._last_valid_ts is not None else cur_t
-                sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, cur_t - ref_t)
+                adv_now_age = (
+                    max(0.0, cur_t - self._last_advance_now_s)
+                    if self._last_advance_now_s is not None
+                    else 0.0
+                )
+                sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, cur_t - ref_t, adv_now_age, mono_age, self._stalled_dt_s)
         elif sensor.bus_ok and finite_sensor:
-            cur_t = float(sensor.timestamp_s)
+            cur_t = sensor_ts
             if self._last_valid_ts is None:
                 self._last_valid_ts = cur_t
+                self._last_advance_now_s = None
+                self._last_advance_mono = rx_now
+                self._stalled_dt_s = 0.0
                 sensor_age_s = 0.0
             elif cur_t + 1e-9 < self._last_valid_ts:
-                sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, abs(self._last_valid_ts - cur_t))
-            else:
+                self._stalled_dt_s += pos_dt
+                sensor_age_s = max(
+                    self.cfg.bus_timeout_s + 1e-6,
+                    abs(self._last_valid_ts - cur_t),
+                    mono_age,
+                    self._stalled_dt_s,
+                )
+            elif cur_t > self._last_valid_ts + 1e-9:
                 sensor_age_s = max(0.0, cur_t - self._last_valid_ts)
                 self._last_valid_ts = cur_t
+                self._last_advance_now_s = None
+                self._last_advance_mono = rx_now
+                self._stalled_dt_s = 0.0
+            else:
+                # Frozen sensor timestamp without explicit clock: never refresh deadline.
+                self._stalled_dt_s += pos_dt
+                sensor_age_s = max(mono_age, self._stalled_dt_s)
         else:
-            cur_t = float(sensor.timestamp_s) if math.isfinite(float(sensor.timestamp_s)) else 0.0
+            self._stalled_dt_s += pos_dt
+            cur_t = sensor_ts
             ref_t = self._last_valid_ts if self._last_valid_ts is not None else cur_t
-            sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, cur_t - ref_t)
+            sensor_age_s = max(self.cfg.bus_timeout_s + 1e-6, cur_t - ref_t, mono_age, self._stalled_dt_s)
 
         bus_timeout = (not sensor.bus_ok) or (sensor_age_s > self.cfg.bus_timeout_s)
         if bus_timeout:
@@ -1134,21 +1197,36 @@ class SerpWormPolicyRuntime:
         self.action_size = int(self.meta.action_size)
         self.n_servo = 12 if (self.action_size == 17 or self.meta.tendon_pairing == 'independent_12d') else 10
         self.n_yaw = 5 if self.n_servo == 12 else 4
+        self.n_joints = self.n_servo + self.n_yaw
+        self.packet_size = self.n_joints + 6
+        self.is_v2 = bool(self.action_size == 17 or self.n_servo == 12 or self.frame_size in (71, 72))
+        self.tracking_mode = bool(self.is_v2 and self.frame_size == 72)
         self.include_q_err = bool(self.meta.include_q_err)
         self.include_path_obs = bool(getattr(self.meta, 'include_path_obs', False) or self.frame_size in (55, 69))
-        self.cmd_dim = 7 if self.include_path_obs else 3
+        self.cmd_dim = 7 if self.include_path_obs else (2 if (self.is_v2 and not self.tracking_mode) else 3)
         self.has_flexwm = (self.meta.model_type == 'autonomous_flexwm')
         self.has_estnet = (self.meta.model_type in ('autonomous_est', 'autonomous_flexwm')) and (self.meta.est_size > 0)
         self.last_risk: FlexWMRiskPrediction | None = None
 
-        # Exact filter gains & slew limits per sensor tick (matching AutonomousPhaseEnv / UnifiedSerpWormEnv)
+        # Exact filter gains & slew limits per sensor tick (matching AutonomousPhaseEnv / UnifiedSerpWormEnv / V2)
         self.servo_gain = 1.0 - math.exp(-self.sensor_dt / max(self.hw.servo_filter_tau_s, 1e-4))
         self.servo_slew = self.hw.servo_slew_rad_s * self.sensor_dt
         self.yaw_gain = 1.0 - math.exp(-self.sensor_dt / max(self.hw.yaw_filter_tau_s, 1e-4))
         self.yaw_slew = self.hw.yaw_slew_rad_s * self.sensor_dt
 
+        v2_span_raw = min(
+            float(self.hw.servo_max_rad) - float(self.hw.servo_neutral_rad),
+            float(self.hw.servo_neutral_rad) - float(self.hw.servo_min_rad),
+        )
+        self.ten_span = (
+            v2_span_raw
+            if (1e-3 < v2_span_raw <= math.radians(64.0) + 1e-6)
+            else math.radians(64.0)
+        )
+        self.yaw_span = max(float(self.hw.yaw_action_limit_rad), 1e-3)
         self.angle_scale = np.array(
-            [max(self.hw.servo_max_rad, 1e-3)] * self.n_servo + [max(self.hw.yaw_action_limit_rad, 1e-3)] * self.n_yaw,
+            [max(self.ten_span if self.is_v2 else self.hw.servo_max_rad, 1e-3)] * self.n_servo
+            + [self.yaw_span] * self.n_yaw,
             dtype=np.float64,
         )
         self.frame_flip = np.asarray(self.meta.frame_flip, dtype=np.float64).reshape(3)
@@ -1174,18 +1252,21 @@ class SerpWormPolicyRuntime:
         self._pending_phys_action = np.zeros(self.action_size, dtype=np.float64)
         self._last_raw_action = np.zeros(self.action_size, dtype=np.float64)
 
-        self.prev_angles = np.zeros(self.n_servo + self.n_yaw, dtype=np.float64)
-        self.dq = np.zeros(self.n_servo + self.n_yaw, dtype=np.float64)
-        self.delayed_raw = np.zeros(self.n_servo + self.n_yaw + 6, dtype=np.float64)
-        self._last_packet = np.zeros(self.n_servo + self.n_yaw + 6, dtype=np.float64)
+        self.prev_angles = np.zeros(self.n_joints, dtype=np.float64)
+        self.dq = np.zeros(self.n_joints, dtype=np.float64)
+        self.delayed_raw = np.zeros(self.packet_size, dtype=np.float64)
+        self._last_packet = np.zeros(self.packet_size, dtype=np.float64)
         self.history = np.zeros((self.history_len, self.frame_size), dtype=np.float32)
         self._obs_tensor = torch.zeros((1, self.history_len, self.frame_size), device=self.device, dtype=torch.float32)
 
         self.cmd = np.zeros(3, dtype=np.float64)
+        self.v_cmd: float = 0.22
+        self.stop_override: bool = False
         self.path_obs = np.zeros(4, dtype=np.float64)
         self.mode_id: int = 2  # mixed default for v5
         self.last_est: EstNetPrediction | None = None
         self.last_safety: SafetyStatus | None = None
+        self._hw_mono_origin: tuple[float, float] | None = None
         self._initialized = False
 
     def _pack_raw_sensor(self, sensor: SensorReading) -> np.ndarray:
@@ -1201,11 +1282,12 @@ class SerpWormPolicyRuntime:
     def ingest_sensor(self, sensor: SensorReading, *, is_reset: bool = False) -> np.ndarray:
         """Ingest one 50 Hz sensor reading, updating optional 1-tick bus delay & EMA ``dq``."""
         raw = self._pack_raw_sensor(sensor)
+        nj = self.n_joints
         if is_reset:
             packet = raw.copy()
             self.delayed_raw = raw.copy()
-            self.prev_angles = packet[:14].copy()
-            self.dq = np.zeros(14, dtype=np.float64)
+            self.prev_angles = packet[:nj].copy()
+            self.dq = np.zeros(nj, dtype=np.float64)
         else:
             if self.simulate_bus_delay:
                 packet = self.delayed_raw.copy()
@@ -1213,11 +1295,44 @@ class SerpWormPolicyRuntime:
             else:
                 packet = raw.copy()
                 self.delayed_raw = raw.copy()
-            dq_inst = (packet[:14] - self.prev_angles) / self.sensor_dt
+            dq_inst = (packet[:nj] - self.prev_angles) / self.sensor_dt
             self.dq = self.dq + self.dq_ema_alpha * (dq_inst - self.dq)
-            self.prev_angles = packet[:14].copy()
+            self.prev_angles = packet[:nj].copy()
         self._last_packet = packet
         return packet
+
+    def _apply_command_update(self, cmd: Sequence[float] | np.ndarray) -> None:
+        c = np.asarray(cmd, dtype=np.float64).reshape(3)
+        if not np.all(np.isfinite(c)):
+            raise ValueError(f'Non-finite command: {c!r}')
+        if self.is_v2 and not self.tracking_mode:
+            stop_req = float(c[2]) > 0.5
+            if stop_req:
+                self.stop_override = True
+                self.v_cmd = 0.0
+                self.cmd = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if abs(float(c[1])) > 1e-6:
+                raise ValueError(f'71D V2 policy does not support steering command wz={float(c[1])}')
+            if float(c[0]) < -1e-6:
+                raise ValueError(f'71D V2 policy does not support negative velocity vx={float(c[0])}')
+            if not stop_req:
+                if float(c[0]) <= 1e-6:
+                    self.stop_override = True
+                    self.v_cmd = 0.0
+                    self.cmd = np.zeros(3, dtype=np.float64)
+                else:
+                    self.stop_override = False
+                    self.v_cmd = float(np.clip(c[0], 0.0, self.vx_scale))
+                    self.cmd = np.array([self.v_cmd, 0.0, 0.0], dtype=np.float64)
+        elif self.is_v2:
+            if float(c[2]) > 0.5:
+                self.stop_override = True
+                self.cmd = np.array([0.0, 0.0, min(1.0, float(c[2]))], dtype=np.float64)
+            else:
+                self.stop_override = False
+                self.cmd = c.copy()
+        else:
+            self.cmd = c.copy()
 
     def build_frame(
         self,
@@ -1225,11 +1340,34 @@ class SerpWormPolicyRuntime:
         cmd: Sequence[float] | np.ndarray | None = None,
         mode_id: int | None = None,
         path_obs: Sequence[float] | np.ndarray | None = None,
+        *,
+        com_y: float = 0.0,
     ) -> np.ndarray:
-        """Construct single observation frame matching ``AutonomousPhaseEnv`` / ``UnifiedSerpWormEnv``."""
-        pkt = self._last_packet if packet is None else np.asarray(packet, dtype=np.float64).reshape(20)
+        """Construct single observation frame matching training (v1 51/55/65/69D or V2 71/72D)."""
+        pkt = self._last_packet if packet is None else np.asarray(packet, dtype=np.float64).reshape(self.packet_size)
         c = self.cmd if cmd is None else np.asarray(cmd, dtype=np.float64).reshape(3)
         mid = self.mode_id if mode_id is None else int(mode_id)
+
+        if self.is_v2:
+            q_ten = pkt[:12]
+            q_yaw = pkt[12:17]
+            gyro_n = pkt[17:20]
+            proj_gn = pkt[20:23]
+            q_ten_norm = (q_ten - self.servo_neutral) / max(self.ten_span, 1e-6)
+            dq_ten_norm = np.clip(self.dq[:12] / 3.5, -3.0, 3.0)
+            q_err = np.clip((self.servo_des - q_ten) / max(self.ten_span, 1e-6), -2.0, 2.0)
+            q_yaw_norm = np.clip(q_yaw / self.yaw_span, -2.0, 2.0)
+            dq_yaw_norm = np.clip(self.dq[12:17] / 2.5, -3.0, 3.0)
+            if self.tracking_mode:
+                cmd_vec = np.array([c[0] / self.vx_scale, c[1] / self.wz_scale, c[2]], dtype=np.float64)
+            else:
+                v_eff = 0.0 if (self.stop_override or float(c[2]) > 0.5) else float(self.v_cmd)
+                y_err = float(np.clip(-float(com_y) / 0.15, -2.0, 2.0))
+                cmd_vec = np.array([v_eff / 0.25, y_err], dtype=np.float64)
+            frame = np.concatenate(
+                (q_ten_norm, dq_ten_norm, q_err, q_yaw_norm, dq_yaw_norm, gyro_n, proj_gn, self.prev_action, cmd_vec)
+            ).astype(np.float32)
+            return np.nan_to_num(frame, nan=0.0, posinf=0.0, neginf=0.0)
 
         ang_norm = pkt[:14] / self.angle_scale
         dq_norm = np.clip(self.dq / 3.0, -3.0, 3.0)
@@ -1284,7 +1422,8 @@ class SerpWormPolicyRuntime:
         self.prev_action = np.zeros(self.action_size, dtype=np.float64)
         self._pending_phys_action = np.zeros(self.action_size, dtype=np.float64)
         self._last_raw_action = np.zeros(self.action_size, dtype=np.float64)
-        self.cmd = np.asarray(cmd, dtype=np.float64).reshape(3).copy()
+        self._apply_command_update(cmd)
+        self._hw_mono_origin = None
         self.path_obs = (
             np.zeros(4, dtype=np.float64)
             if path_obs is None
@@ -1342,6 +1481,17 @@ class SerpWormPolicyRuntime:
         pos_span = self.hw.servo_max_rad - self.hw.servo_neutral_rad
         neg_span = self.hw.servo_neutral_rad - self.hw.servo_min_rad
 
+        if self.is_v2:
+            c = u[:12]
+            y_eff = u[12:17]
+            servo_des = np.clip(
+                self.servo_neutral + c * self.ten_span,
+                self.hw.servo_min_rad,
+                self.hw.servo_max_rad,
+            )
+            yaw_des = np.clip(y_eff * self.yaw_span, -self.yaw_span, self.yaw_span)
+            return servo_des, yaw_des, u
+
         if self.meta.model_type == 'unified_temporal':
             mid = self.mode_id if mode_id is None else int(mode_id)
             t_sz = 5 if self.meta.tendon_pairing == 'paired_5d' else 10
@@ -1391,6 +1541,10 @@ class SerpWormPolicyRuntime:
 
     def _sync_latest_frame_command(self) -> None:
         """Reflect live cmd/path_obs/mode_id updates into ``history[-1]`` before inference (zero switch lag)."""
+        if self.is_v2 and not self.tracking_mode:
+            v_eff = 0.0 if self.stop_override else float(self.v_cmd)
+            self.history[-1, -2] = float(v_eff / 0.25) if math.isfinite(v_eff) else 0.0
+            return
         cmd_norm = np.array(
             [self.cmd[0] / self.vx_scale, self.cmd[1] / self.wz_scale, self.cmd[2]],
             dtype=np.float32,
@@ -1416,7 +1570,7 @@ class SerpWormPolicyRuntime:
             raise RuntimeError('SerpWormPolicyRuntime.reset() must be called before stepping')
         updated_ctrl = False
         if cmd is not None:
-            self.cmd = np.asarray(cmd, dtype=np.float64).reshape(3).copy()
+            self._apply_command_update(cmd)
             updated_ctrl = True
         if path_obs is not None:
             self.path_obs = np.asarray(path_obs, dtype=np.float64).reshape(4).copy()
@@ -1427,7 +1581,36 @@ class SerpWormPolicyRuntime:
         if updated_ctrl:
             self._sync_latest_frame_command()
 
+        if self.is_v2 and self.stop_override:
+            zero_a = np.zeros(self.action_size, dtype=np.float64)
+            self.servo_des = self.servo_neutral.copy()
+            self.yaw_des = np.zeros(self.n_yaw, dtype=np.float64)
+            self._pending_phys_action = zero_a.copy()
+            self._last_raw_action = zero_a.copy()
+            return PolicyStepResult(
+                raw_action=zero_a,
+                physical_action=zero_a.copy(),
+                servo_des_rad=self.servo_des.copy(),
+                yaw_des_rad=self.yaw_des.copy(),
+                est_pred=None,
+                latency_ms=0.0,
+                risk_pred=None,
+            )
+
         raw_act, est_pred, lat_ms = self.infer_action()
+        est_nonfinite = (est_pred is not None) and (not all(math.isfinite(x) for x in est_pred.raw))
+        if (not np.all(np.isfinite(raw_act))) or est_nonfinite:
+            self.safety.latched_faults |= SafetyFault.NONFINITE
+            self.safety.estop_latched = True
+            return PolicyStepResult(
+                raw_action=raw_act,
+                physical_action=self._pending_phys_action.copy(),
+                servo_des_rad=self.servo_des.copy(),
+                yaw_des_rad=self.yaw_des.copy(),
+                est_pred=est_pred,
+                latency_ms=lat_ms,
+                risk_pred=self.last_risk,
+            )
         risk_pred = self.last_risk
         risk_scale = self.safety.compute_risk_scale(risk_pred)
         eff_raw_act = raw_act * risk_scale if risk_scale < 1.0 else raw_act
@@ -1532,23 +1715,34 @@ class SerpWormPolicyRuntime:
         last_tick: ServoTickResult | None = None
         next_deadline = time.perf_counter()
         bridge_t0 = getattr(bridge, '_t0', None)
+        cycle_healthy = True
         for sub in range(self.steps_per_action):
-            now_arg = (
-                None
-                if is_mock
-                else (time.monotonic() - float(bridge_t0) if bridge_t0 is not None else None)
-            )
+            if is_mock:
+                now_arg: float | None = None
+            elif bridge_t0 is not None and math.isfinite(float(bridge_t0)):
+                now_arg = time.monotonic() - float(bridge_t0)
+            else:
+                if self._hw_mono_origin is None:
+                    ts0 = float(sensor_cur.timestamp_s) if math.isfinite(float(sensor_cur.timestamp_s)) else 0.0
+                    self._hw_mono_origin = (time.monotonic(), ts0)
+                mono0, ts0 = self._hw_mono_origin
+                now_arg = ts0 + (time.monotonic() - mono0)
             last_tick = self.compute_servo_command(sensor_cur, now_s=now_arg)
             if last_tick.safety.estop_active or (
                 not is_mock
                 and last_tick.safety.mode == 'soft_neutral_ramp'
                 and SafetyFault.BUS_TIMEOUT in last_tick.safety.faults
             ):
+                cycle_healthy = False
                 bridge.emergency_stop()
+            elif not last_tick.safety.ok:
+                cycle_healthy = False
+                bridge.write_targets(last_tick.servo_cmd_rad, last_tick.yaw_cmd_rad)
             else:
                 bridge.write_targets(last_tick.servo_cmd_rad, last_tick.yaw_cmd_rad)
             sensor_cur = bridge.read_sensors()
-            self.ingest_sensor(sensor_cur, is_reset=False)
+            if cycle_healthy and sensor_cur.bus_ok:
+                self.ingest_sensor(sensor_cur, is_reset=False)
 
             if recorder is not None:
                 recorder.record(
@@ -1570,6 +1764,7 @@ class SerpWormPolicyRuntime:
                 if remain > 0.0:
                     time.sleep(remain)
 
-        self.end_policy_step(cmd=self.cmd, mode_id=self.mode_id)
+        if cycle_healthy:
+            self.end_policy_step(cmd=self.cmd, mode_id=self.mode_id)
         assert last_tick is not None
         return policy_res, last_tick, sensor_cur

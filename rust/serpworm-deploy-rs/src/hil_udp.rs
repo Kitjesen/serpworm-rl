@@ -63,6 +63,22 @@ impl HilBackend {
             HilBackend::V2(v2) => v2.trigger_manual_estop(),
         }
     }
+
+    #[inline]
+    fn estop_latched(&self) -> bool {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.estop_latched,
+            HilBackend::V2(v2) => v2.safety.estop_latched,
+        }
+    }
+
+    #[inline]
+    fn latched_faults(&self) -> u32 {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.latched_faults,
+            HilBackend::V2(v2) => v2.safety.latched_faults,
+        }
+    }
 }
 
 pub const HIL_MAGIC: [u8; 4] = *b"FGH1";
@@ -858,10 +874,12 @@ impl HilUdpServer {
                 }
                 last_seq = Some(hdr.seq_id);
 
-                if (hdr.flags & hil_req_flags::CLEAR_ESTOP) != 0 {
+                let req_clear = (hdr.flags & hil_req_flags::CLEAR_ESTOP) != 0;
+                let req_estop = (hdr.flags & hil_req_flags::MANUAL_ESTOP) != 0;
+                if req_clear && !req_estop {
                     backend.clear_estop();
                 }
-                if (hdr.flags & hil_req_flags::MANUAL_ESTOP) != 0 {
+                if req_estop && hdr.kind != HilPacketKind::Reset {
                     backend.trigger_manual_estop();
                 }
 
@@ -875,6 +893,14 @@ impl HilUdpServer {
                 match hdr.kind {
                     HilPacketKind::Ping => {
                         out_act_len = 0;
+                        let estop = backend.estop_latched();
+                        safety_faults = backend.latched_faults();
+                        safety_flags = if estop { 2 } else { 1 };
+                        safety_mode = if estop {
+                            SafetyMode::SoftNeutralRamp as u8
+                        } else {
+                            SafetyMode::Normal as u8
+                        };
                     }
                     HilPacketKind::Reset => {
                         let act_dim = backend.act_dim();
@@ -915,6 +941,18 @@ impl HilUdpServer {
                                 }
                             }
                         }
+                        // Process manual E-stop AFTER reset handling so Reset never clears it.
+                        if req_estop {
+                            backend.trigger_manual_estop();
+                        }
+                        let estop = backend.estop_latched();
+                        safety_faults = backend.latched_faults();
+                        safety_flags = if estop { 2 } else { 1 };
+                        safety_mode = if estop {
+                            SafetyMode::SoftNeutralRamp as u8
+                        } else {
+                            SafetyMode::Normal as u8
+                        };
                         last_seq = Some(hdr.seq_id);
                         stream_clock = None;
                         last_step_snap = None;
@@ -958,6 +996,13 @@ impl HilUdpServer {
                                         out_act_len = act_dim;
                                     } else {
                                         status_code = hil_status::RUNTIME_ERR;
+                                        safety_faults = rt.safety.latched_faults;
+                                        safety_flags = if rt.safety.estop_latched { 2 } else { 0 };
+                                        safety_mode = if rt.safety.estop_latched {
+                                            SafetyMode::SoftNeutralRamp as u8
+                                        } else {
+                                            SafetyMode::HoldLastSafe as u8
+                                        };
                                     }
                                 }
                                 HilBackend::V2(v2) => {
@@ -978,6 +1023,13 @@ impl HilUdpServer {
                                         out_act_len = 17;
                                     } else {
                                         status_code = hil_status::RUNTIME_ERR;
+                                        safety_faults = v2.safety.latched_faults;
+                                        safety_flags = if v2.safety.estop_latched { 2 } else { 0 };
+                                        safety_mode = if v2.safety.estop_latched {
+                                            SafetyMode::SoftNeutralRamp as u8
+                                        } else {
+                                            SafetyMode::HoldLastSafe as u8
+                                        };
                                     }
                                 }
                             }
@@ -1098,6 +1150,7 @@ impl HilUdpServer {
                                     s.yaw_rad.copy_from_slice(&q_scratch[12..17]);
                                     s.timestamp_s = sim_ts;
                                     s.bus_ok = bus_ok;
+                                    let mut cmd_err = false;
                                     if n_obs == 9 {
                                         s.gyro_rad_s = [
                                             obs_scratch[0] as f64,
@@ -1109,11 +1162,15 @@ impl HilUdpServer {
                                             obs_scratch[4] as f64,
                                             obs_scratch[5] as f64,
                                         ];
-                                        v2.set_command(
+                                        if v2.try_set_command(
                                             obs_scratch[6] as f64,
                                             obs_scratch[7] as f64,
                                             obs_scratch[8] as f64,
-                                        );
+                                        )
+                                        .is_err()
+                                        {
+                                            cmd_err = true;
+                                        }
                                     } else if n_obs == 6 {
                                         s.gyro_rad_s = [
                                             obs_scratch[0] as f64,
@@ -1126,32 +1183,47 @@ impl HilUdpServer {
                                             obs_scratch[5] as f64,
                                         ];
                                     } else if n_obs == 3 {
-                                        v2.set_command(
+                                        if v2.try_set_command(
                                             obs_scratch[0] as f64,
                                             obs_scratch[1] as f64,
                                             obs_scratch[2] as f64,
-                                        );
+                                        )
+                                        .is_err()
+                                        {
+                                            cmd_err = true;
+                                        }
                                         let lat = (1.0 - hdr.proj_g_z * hdr.proj_g_z).max(0.0).sqrt();
                                         s.proj_g = [0.0, lat, hdr.proj_g_z];
                                     } else {
                                         let lat = (1.0 - hdr.proj_g_z * hdr.proj_g_z).max(0.0).sqrt();
                                         s.proj_g = [0.0, lat, hdr.proj_g_z];
                                     }
-                                    let dt_v2 = dt_opt.unwrap_or(v2.sensor_dt_s);
-                                    let (sc, yc, st) = v2.step_hardware_tick(&s, dt_v2, now_opt);
-                                    for i in 0..17 {
-                                        act_f32_scratch[i] = v2.prev_action[i] as f32;
-                                        tau_scratch[i] = 0.0;
+                                    if cmd_err {
+                                        status_code = hil_status::RUNTIME_ERR;
+                                        safety_faults = v2.safety.latched_faults;
+                                        safety_flags = if v2.safety.estop_latched { 2 } else { 0 };
+                                        safety_mode = if v2.safety.estop_latched {
+                                            SafetyMode::SoftNeutralRamp as u8
+                                        } else {
+                                            SafetyMode::HoldLastSafe as u8
+                                        };
+                                    } else {
+                                        let dt_v2 = dt_opt.unwrap_or(v2.sensor_dt_s);
+                                        let (sc, yc, st) = v2.step_hardware_tick(&s, dt_v2, now_opt);
+                                        for i in 0..17 {
+                                            act_f32_scratch[i] = v2.prev_action[i] as f32;
+                                            tau_scratch[i] = 0.0;
+                                        }
+                                        q_tgt_scratch[..12].copy_from_slice(&sc);
+                                        q_tgt_scratch[12..17].copy_from_slice(&yc);
+                                        out_act_len = 17;
+                                        safety_mode = st.mode as u8;
+                                        safety_flags = (if st.ok { 1 } else { 0 })
+                                            | (if st.estop_active { 2 } else { 0 });
+                                        safety_faults = st.faults;
+                                        step_faults = st.faults;
+                                        step_ok = true;
                                     }
-                                    q_tgt_scratch[..12].copy_from_slice(&sc);
-                                    q_tgt_scratch[12..17].copy_from_slice(&yc);
-                                    out_act_len = 17;
-                                    safety_mode = st.mode as u8;
-                                    safety_flags = (if st.ok { 1 } else { 0 })
-                                        | (if st.estop_active { 2 } else { 0 });
-                                    safety_faults = st.faults;
-                                    step_faults = st.faults;
-                                    step_ok = true;
                                 }
                             }
                             if step_ok {
@@ -1949,6 +2021,85 @@ pub(crate) mod tests {
         assert_eq!(rep_tilt.status_code, hil_status::OK);
         assert_ne!(rep_tilt.safety_faults & safety_fault::TILT, 0);
         assert_ne!(rep_tilt.safety_flags & 2, 0);
+        srv.stop();
+    }
+
+    #[test]
+    fn test_hil_udp_reset_preserves_manual_estop() {
+        let raw = make_synthetic_v2_swb_bytes(72, 16);
+        let archive = SwbArchive::from_bytes(&raw).expect("synthetic v2 SWB parse");
+        let ctrl = V2PolicyController::from_archive(archive).expect("V2PolicyController");
+        let mut srv = HilUdpServer::start_with_v2_controller(ctrl, "127.0.0.1:0", None)
+            .expect("v2 UDP server start");
+        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(1000))
+            .expect("UDP client connect");
+
+        let mut q17 = vec![std::f64::consts::FRAC_PI_2; 12];
+        q17.extend_from_slice(&[0.0; 5]);
+        let qd17 = vec![0.0f64; 17];
+
+        // Reset carrying MANUAL_ESTOP (and even CLEAR_ESTOP simultaneously) must stay latched
+        let (rep_rst, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::Reset,
+                flags: hil_req_flags::BUS_OK
+                    | hil_req_flags::CLEAR_ESTOP
+                    | hil_req_flags::MANUAL_ESTOP,
+                seq_id: 1,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.0,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: vec![],
+                q_meas: q17.clone(),
+                qd_meas: vec![],
+            })
+            .expect("reset with manual estop");
+        assert_eq!(rep_rst.status_code, hil_status::OK);
+        assert_ne!(rep_rst.safety_flags & 2, 0);
+        assert_ne!(rep_rst.safety_faults & safety_fault::MANUAL_ESTOP, 0);
+
+        // Healthy upright StepGuarded tick must remain E-stopped until explicit CLEAR_ESTOP
+        let upright_obs6 = vec![0.0f32, 0.0, 0.0, 0.0, 0.0, -1.0];
+        let (rep_step, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::StepGuarded,
+                flags: hil_req_flags::BUS_OK,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.02,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: upright_obs6.clone(),
+                q_meas: q17.clone(),
+                qd_meas: qd17.clone(),
+            })
+            .expect("step while estopped");
+        assert_eq!(rep_step.safety_flags & 1, 0);
+        assert_ne!(rep_step.safety_flags & 2, 0);
+        assert_eq!(rep_step.safety_faults, safety_fault::MANUAL_ESTOP);
+
+        // Advance host clock past 20 ms so sim_timestamp_s=0.04 is not in the future relative to server receive clock
+        thread::sleep(Duration::from_millis(25));
+
+        // Explicit CLEAR_ESTOP permits normal actuation
+        let (rep_clr, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::StepGuarded,
+                flags: hil_req_flags::BUS_OK | hil_req_flags::CLEAR_ESTOP,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.04,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: upright_obs6,
+                q_meas: q17,
+                qd_meas: qd17,
+            })
+            .expect("step after clear estop");
+        assert_eq!(rep_clr.safety_flags & 1, 1);
+        assert_eq!(rep_clr.safety_flags & 2, 0);
+        assert_eq!(rep_clr.safety_faults, safety_fault::NONE);
         srv.stop();
     }
 }

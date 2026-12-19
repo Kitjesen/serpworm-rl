@@ -469,6 +469,23 @@ def parse_imu_binary_frame(frame: bytes) -> tuple[np.ndarray, np.ndarray]:
     return gyro, proj_g
 
 
+# Derated actuator defaults matching assets/cad/meshes/integrated_head_v2/parameters.json
+# (0.5 N*m * 2.0 rad/s = 1.0 W mechanical; 2000 mW conservative electrical cap).
+V2_DERATED_TENDON_TORQUE_NM = 0.5
+V2_DERATED_TENDON_SPEED_RAD_S = 2.0
+V2_DERATED_YAW_TORQUE_NM = 0.5
+V2_DERATED_POWER_LIMIT_MW = 2000
+
+
+def _is_validated_hw_profile(profile: dict[str, Any] | None) -> bool:
+    return (
+        isinstance(profile, dict)
+        and profile.get('validated') is True
+        and bool(str(profile.get('profile_name', '')).strip())
+        and bool(str(profile.get('validation_ref', '')).strip())
+    )
+
+
 @dataclass
 class FashionStarConfig:
     """Serial bus + calibration configuration for 14 (v1) or 17 (PA12 v2) FashionStar servos & IMU."""
@@ -482,8 +499,12 @@ class FashionStarConfig:
     zero_offsets_rad: tuple[float, ...] = ()
     directions: tuple[float, ...] = ()
     move_interval_ms: int = 20
-    power_limit_mw: int = 0  # 0 = servo default full rated power
+    power_limit_mw: int = V2_DERATED_POWER_LIMIT_MW  # 0 (full rated power) requires validated_hw_profile
     damping_estop_mw: int = 600
+    max_torque_nm: float = V2_DERATED_TENDON_TORQUE_NM
+    max_speed_rad_s: float = V2_DERATED_TENDON_SPEED_RAD_S
+    yaw_max_torque_nm: float = V2_DERATED_YAW_TORQUE_NM
+    validated_hw_profile: dict[str, Any] | None = None
     servo_neutral_rad: float = 0.5 * math.pi
     dry_run: bool = False
     allow_dry_run_fallback: bool = True
@@ -503,6 +524,30 @@ class FashionStarConfig:
             raise ValueError(f'zero_offsets_rad and directions must each have length {n_s}')
         if int(self.servo_baudrate) <= 0:
             raise ValueError(f'servo_baudrate must be positive, got {self.servo_baudrate}')
+        has_validated_profile = _is_validated_hw_profile(self.validated_hw_profile)
+        if self.validated_hw_profile is not None and not has_validated_profile:
+            raise ValueError(
+                'validated_hw_profile must set validated=True with non-empty profile_name and validation_ref'
+            )
+        pwr = int(self.power_limit_mw)
+        if (pwr <= 0 or pwr > V2_DERATED_POWER_LIMIT_MW) and not has_validated_profile:
+            raise ValueError(
+                f'power_limit_mw={pwr} exceeds derated limit ({V2_DERATED_POWER_LIMIT_MW} mW) '
+                'or requests full rated power (0); supply validated_hw_profile to override.'
+            )
+        if pwr < 0 or pwr > 65535:
+            raise ValueError(f'power_limit_mw out of uint16 range: {pwr}')
+        for name, val, cap in (
+            ('max_torque_nm', float(self.max_torque_nm), V2_DERATED_TENDON_TORQUE_NM),
+            ('max_speed_rad_s', float(self.max_speed_rad_s), V2_DERATED_TENDON_SPEED_RAD_S),
+            ('yaw_max_torque_nm', float(self.yaw_max_torque_nm), V2_DERATED_YAW_TORQUE_NM),
+        ):
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f'{name} must be positive and finite, got {val!r}')
+            if val > cap + 1e-12 and not has_validated_profile:
+                raise ValueError(
+                    f'{name}={val} exceeds derated asset limit ({cap}); supply validated_hw_profile to override.'
+                )
         if self.strict_hardware:
             if self.dry_run:
                 raise ValueError('strict_hardware=True forbids dry_run=True')
@@ -580,6 +625,8 @@ class FashionStarSerialBridge(HardwareBridge):
         # Last known/echoed state & wire-frame inspection buffer
         self._echo_servo = np.full(self._n_ten, self.cfg.servo_neutral_rad, dtype=np.float64)
         self._echo_yaw = np.zeros(self._n_yaw, dtype=np.float64)
+        self._last_cmd_servo = self._echo_servo.copy()
+        self._last_cmd_yaw = self._echo_yaw.copy()
         self._last_gyro = np.zeros(3, dtype=np.float64)
         self._last_proj_g = np.array([0.0, 0.0, -1.0], dtype=np.float64)
         self.last_tx_frames: list[bytes] = []
@@ -701,7 +748,14 @@ class FashionStarSerialBridge(HardwareBridge):
         sid = int(self.cfg.servo_ids[joint_index])
         raw_ang = self.rad_to_raw_0p1deg(joint_index, angle_rad)
         dt_ms = max(0, min(65535, int(self.cfg.move_interval_ms if interval_ms is None else interval_ms)))
-        pwr = max(0, min(65535, int(self.cfg.power_limit_mw)))
+        pwr = int(self.cfg.power_limit_mw)
+        if not _is_validated_hw_profile(self.cfg.validated_hw_profile):
+            if pwr <= 0 or pwr > V2_DERATED_POWER_LIMIT_MW:
+                raise ValueError(
+                    f'Refusing power_limit_mw={pwr} without validated_hw_profile '
+                    f'(derated cap {V2_DERATED_POWER_LIMIT_MW} mW).'
+                )
+        pwr = max(0, min(65535, pwr))
         payload = struct.pack('<BhHH', sid, raw_ang, dt_ms, pwr)
         return encode_fs_packet(FS_CMD_SET_ANGLE, payload)
 
@@ -725,6 +779,8 @@ class FashionStarSerialBridge(HardwareBridge):
     def clear_estop(self) -> None:
         """Explicitly release latched hardware E-stop before resuming angle commands."""
         self._estop_active = False
+        self._last_cmd_servo = self._echo_servo.copy()
+        self._last_cmd_yaw = self._echo_yaw.copy()
 
     def write_targets(self, servo_rad: np.ndarray, yaw_rad: np.ndarray) -> None:
         if not self._connected:
@@ -735,7 +791,18 @@ class FashionStarSerialBridge(HardwareBridge):
             return
         s_in = np.asarray(servo_rad, dtype=np.float64).reshape(self._n_ten)
         y_in = np.asarray(yaw_rad, dtype=np.float64).reshape(self._n_yaw)
-        targets = np.concatenate((s_in, y_in))
+        if not (np.all(np.isfinite(s_in)) and np.all(np.isfinite(y_in))):
+            self.last_tx_frames = []
+            raise ValueError('Refusing to transmit non-finite servo/yaw target(s)')
+        eff_speed = (
+            float(self.cfg.max_speed_rad_s)
+            if _is_validated_hw_profile(self.cfg.validated_hw_profile)
+            else min(float(self.cfg.max_speed_rad_s), V2_DERATED_TENDON_SPEED_RAD_S)
+        )
+        max_step = max(eff_speed, 1e-3) * max(int(self.cfg.move_interval_ms), 1) * 1e-3
+        s_cmd = self._last_cmd_servo + np.clip(s_in - self._last_cmd_servo, -max_step, max_step)
+        y_cmd = self._last_cmd_yaw + np.clip(y_in - self._last_cmd_yaw, -max_step, max_step)
+        targets = np.concatenate((s_cmd, y_cmd))
         frames = [self.build_set_angle_packet(i, float(targets[i])) for i in range(self._n_servos)]
         self.last_tx_frames = frames
         if not self._has_open_serial():
@@ -744,10 +811,14 @@ class FashionStarSerialBridge(HardwareBridge):
                     'Cannot write targets without an open serial connection '
                     '(strict_hardware=True / allow_dry_run_fallback=False).'
                 )
+            self._last_cmd_servo = s_cmd.copy()
+            self._last_cmd_yaw = y_cmd.copy()
             # First-order echo tracking in dry-run so closed-loop HIL behaves smoothly
-            self._echo_servo = self._echo_servo + 0.35 * (s_in - self._echo_servo)
-            self._echo_yaw = self._echo_yaw + 0.35 * (y_in - self._echo_yaw)
+            self._echo_servo = self._echo_servo + 0.35 * (s_cmd - self._echo_servo)
+            self._echo_yaw = self._echo_yaw + 0.35 * (y_cmd - self._echo_yaw)
             return
+        self._last_cmd_servo = s_cmd.copy()
+        self._last_cmd_yaw = y_cmd.copy()
         self._servo_ser.write(b''.join(frames))
 
     def _read_servo_response_packet(self) -> tuple[int, bytes] | None:
