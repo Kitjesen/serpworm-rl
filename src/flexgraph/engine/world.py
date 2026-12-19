@@ -201,6 +201,7 @@ class RobotEntrySpec:
     torsional_mu: float | None = None
     rolling_mu: float | None = None
     frictionloss: float | Sequence[float] | dict[str, float] | None = None
+    contact_excludes: Sequence[tuple[int | str, int | str]] | None = None
 
     _compiled_tree: ArticulationTree = field(init=False, repr=False)
     _resolved_equalities: list[EqualityConstraintSpec] = field(init=False, repr=False)
@@ -234,6 +235,10 @@ class RobotEntrySpec:
             tree = compile_articulation_tree(graph, frictionloss=self.frictionloss, allow_tendons=True)
             if hasattr(src, 'equality_specs') and callable(src.equality_specs):
                 bundle_eqs = list(src.equality_specs())
+            if self.contact_excludes is None and hasattr(src, 'metadata') and isinstance(src.metadata, dict):
+                excl_m = src.metadata.get('contact_excludes')
+                if excl_m:
+                    self.contact_excludes = list(excl_m)
         else:
             raise TypeError(
                 f'add_robot expects RigidFlexGraph, ArticulationTree, or AssetBundle, got {type(src).__name__}'
@@ -648,6 +653,12 @@ class WorldBuilder:
         beam_contact_k: float = 4000.0,
         beam_contact_c: float = 20.0,
         beam_contact_mu: float = 0.5,
+        noslip_iters: int = 0,
+        noslip_tol: float = 1e-6,
+        solref: tuple[float, float] | None = None,
+        solimp: Sequence[float] | None = None,
+        coupled_elliptic_cone: bool = False,
+        fast_math: bool = False,
     ) -> UnifiedGpuWorld:
         """Compile the unified CUDA kernel and instantiate ``UnifiedGpuWorld`` on GPU."""
         if not self._robots and not self._objects and not self._continuum:
@@ -738,6 +749,12 @@ class WorldBuilder:
             beam_contact_k=float(beam_contact_k),
             beam_contact_c=float(beam_contact_c),
             beam_contact_mu=float(beam_contact_mu),
+            noslip_iters=int(noslip_iters),
+            noslip_tol=float(noslip_tol),
+            solref=solref,
+            solimp=solimp,
+            coupled_elliptic_cone=bool(coupled_elliptic_cone),
+            fast_math=bool(fast_math),
         )
 
 
@@ -791,6 +808,12 @@ class UnifiedGpuWorld:
         beam_contact_k: float = 4000.0,
         beam_contact_c: float = 20.0,
         beam_contact_mu: float = 0.5,
+        noslip_iters: int = 0,
+        noslip_tol: float = 1e-6,
+        solref: tuple[float, float] | None = None,
+        solimp: Sequence[float] | None = None,
+        coupled_elliptic_cone: bool = False,
+        fast_math: bool = False,
     ) -> None:
         if batch < 1:
             raise ValueError(f'batch must be >= 1, got {batch}')
@@ -824,6 +847,29 @@ class UnifiedGpuWorld:
         self.sleep_enabled = bool(sleep_enabled)
         self.torsional_mu = max(float(torsional_mu), 0.0)
         self.rolling_mu = max(float(rolling_mu), 0.0)
+        self.noslip_iters = max(int(noslip_iters), 0)
+        self.noslip_tol = max(float(noslip_tol), 1e-12)
+        self.coupled_elliptic_cone = bool(coupled_elliptic_cone)
+        self.fast_math = bool(fast_math)
+
+        resolved_solref: tuple[float, float] | None = None
+        if solref is not None:
+            sr_t = tuple(float(v) for v in solref)
+            if len(sr_t) != 2:
+                raise ValueError(f'solref must have 2 elements (timeconst, dampratio), got {len(sr_t)}')
+            resolved_solref = (sr_t[0], sr_t[1])
+
+        resolved_solimp: tuple[float, float, float, float, float] | None = None
+        if solimp is not None or resolved_solref is not None:
+            defaults_si = (0.9, 0.95, 0.001, 0.5, 2.0)
+            si_list = [float(v) for v in (solimp if solimp is not None else defaults_si)]
+            if len(si_list) > 5 or len(si_list) < 1:
+                raise ValueError(f'solimp must have 1 to 5 elements, got {len(si_list)}')
+            while len(si_list) < 5:
+                si_list.append(defaults_si[len(si_list)])
+            resolved_solimp = (si_list[0], si_list[1], si_list[2], si_list[3], si_list[4])
+        self.solref = resolved_solref
+        self.solimp = resolved_solimp
 
         # Validate batch size across continuum solvers
         for c_ent in self._continuum_entries:
@@ -881,6 +927,12 @@ class UnifiedGpuWorld:
             beam_contact_k=float(beam_contact_k),
             beam_contact_c=float(beam_contact_c),
             beam_contact_mu=float(beam_contact_mu),
+            noslip_iters=self.noslip_iters,
+            noslip_tol=self.noslip_tol,
+            solref=self.solref,
+            solimp=self.solimp,
+            coupled_elliptic_cone=self.coupled_elliptic_cone,
+            fast_math=self.fast_math,
         )
         self._mod = self._compiled.mod
         self.topology_hash = self._compiled.topology_hash

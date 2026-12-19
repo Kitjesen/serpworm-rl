@@ -291,6 +291,12 @@ type FnCuMemAlloc = unsafe extern "system" fn(*mut u64, usize) -> c_int;
 type FnCuMemFree = unsafe extern "system" fn(u64) -> c_int;
 type FnCuMemcpyHtoD = unsafe extern "system" fn(u64, *const c_void, usize) -> c_int;
 type FnCuMemcpyDtoH = unsafe extern "system" fn(*mut c_void, u64, usize) -> c_int;
+type FnCuMemcpyHtoDAsync =
+    unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+type FnCuMemcpyDtoHAsync =
+    unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> c_int;
+type FnCuMemcpyDtoD = unsafe extern "system" fn(u64, u64, usize) -> c_int;
+type FnCuMemcpyDtoDAsync = unsafe extern "system" fn(u64, u64, usize, *mut c_void) -> c_int;
 type FnCuLaunchKernel = unsafe extern "system" fn(
     *mut c_void,
     c_uint,
@@ -346,6 +352,10 @@ struct CudaDriverApi {
     cu_mem_free: FnCuMemFree,
     cu_memcpy_htod: FnCuMemcpyHtoD,
     cu_memcpy_dtoh: FnCuMemcpyDtoH,
+    cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
+    cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+    cu_memcpy_dtod: FnCuMemcpyDtoD,
+    cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
     cu_launch_kernel: FnCuLaunchKernel,
     cu_ctx_synchronize: FnCuCtxSynchronize,
     cu_stream_synchronize: FnCuStreamSynchronize,
@@ -597,6 +607,10 @@ fn load_cuda_driver_api() -> Result<CudaDriverApi, String> {
             cu_mem_free: lib.sym("cuMemFree_v2")?,
             cu_memcpy_htod: lib.sym("cuMemcpyHtoD_v2")?,
             cu_memcpy_dtoh: lib.sym("cuMemcpyDtoH_v2")?,
+            cu_memcpy_htod_async: lib.sym("cuMemcpyHtoDAsync_v2")?,
+            cu_memcpy_dtoh_async: lib.sym("cuMemcpyDtoHAsync_v2")?,
+            cu_memcpy_dtod: lib.sym("cuMemcpyDtoD_v2")?,
+            cu_memcpy_dtod_async: lib.sym("cuMemcpyDtoDAsync_v2")?,
             cu_launch_kernel: lib.sym("cuLaunchKernel")?,
             cu_ctx_synchronize: lib.sym("cuCtxSynchronize")?,
             cu_stream_synchronize: lib.sym("cuStreamSynchronize")?,
@@ -909,6 +923,128 @@ impl CudaDeviceBuf {
         };
         if rc != 0 {
             Err(format!("cuMemcpyDtoH_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously copy host slice to GPU device memory on `stream`.
+    ///
+    /// # Safety
+    /// Host memory `src` must remain valid until the async transfer on `stream` completes.
+    pub unsafe fn copy_from_host_async<T: Copy>(
+        &self,
+        src: &[T],
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let nbytes = std::mem::size_of_val(src);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if nbytes > self.bytes {
+            return Err(format!(
+                "async host copy size {nbytes} exceeds device buffer size {}",
+                self.bytes
+            ));
+        }
+        let rc =
+            (self.api.cu_memcpy_htod_async)(self.ptr, src.as_ptr().cast::<c_void>(), nbytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemcpyHtoDAsync_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously copy GPU device memory to host slice on `stream`.
+    ///
+    /// # Safety
+    /// Host memory `dst` must remain valid and not be read until `stream` synchronizes.
+    pub unsafe fn copy_to_host_async<T: Copy>(
+        &self,
+        dst: &mut [T],
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let nbytes = std::mem::size_of_val(dst);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if nbytes > self.bytes {
+            return Err(format!(
+                "async device copy size {nbytes} exceeds buffer size {}",
+                self.bytes
+            ));
+        }
+        let rc = (self.api.cu_memcpy_dtoh_async)(
+            dst.as_mut_ptr().cast::<c_void>(),
+            self.ptr,
+            nbytes,
+            stream,
+        );
+        if rc != 0 {
+            Err(format!("cuMemcpyDtoHAsync_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Copy `bytes` from another GPU device buffer synchronously.
+    pub fn copy_from_device(&self, src: &CudaDeviceBuf, bytes: usize) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > self.bytes || bytes > src.bytes {
+            return Err(format!(
+                "device-to-device copy size {bytes} out of bounds (dst={}, src={})",
+                self.bytes, src.bytes
+            ));
+        }
+        let rc = unsafe { (self.api.cu_memcpy_dtod)(self.ptr, src.ptr, bytes) };
+        if rc != 0 {
+            Err(format!("cuMemcpyDtoD_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously copy `bytes` from another GPU device buffer on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `CUstream` in the active CUDA context.
+    pub unsafe fn copy_from_device_async(
+        &self,
+        src: &CudaDeviceBuf,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > self.bytes || bytes > src.bytes {
+            return Err(format!(
+                "async device-to-device copy size {bytes} out of bounds (dst={}, src={})",
+                self.bytes, src.bytes
+            ));
+        }
+        let rc = (self.api.cu_memcpy_dtod_async)(self.ptr, src.ptr, bytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemcpyDtoDAsync_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously zero the entire buffer on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `CUstream` in the active CUDA context.
+    pub unsafe fn zero_async(&self, stream: *mut c_void) -> Result<(), String> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let rc = (self.api.cu_memset_d8_async)(self.ptr, 0, self.bytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemsetD8Async failed with CUDA error {rc}"))
         } else {
             Ok(())
         }
@@ -1298,6 +1434,27 @@ impl NvrtcCudaRuntime {
                 bytes,
             })
         }
+    }
+
+    /// Allocate `bytes` of zero-initialized GPU device memory.
+    pub fn alloc_zeros(&self, bytes: usize) -> Result<CudaDeviceBuf, String> {
+        let buf = self.alloc_bytes(bytes)?;
+        if bytes > 0 {
+            unsafe {
+                buf.zero_async(ptr::null_mut())?;
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Allocate GPU device memory sized to `src` and copy `src` onto the GPU synchronously.
+    pub fn alloc_slice<T: Copy>(&self, src: &[T]) -> Result<CudaDeviceBuf, String> {
+        let bytes = std::mem::size_of_val(src);
+        let buf = self.alloc_bytes(bytes)?;
+        if bytes > 0 {
+            buf.copy_from_host(src)?;
+        }
+        Ok(buf)
     }
 
     /// Launch a compiled CUDA kernel on `stream` (pass `ptr::null_mut()` for default stream).

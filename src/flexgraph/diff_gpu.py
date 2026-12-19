@@ -50,6 +50,7 @@ from flexgraph.sdf_world import (
     ComposableSDFWorld,
     CylinderSDF,
     DifferenceSDF,
+    GridHeightFieldSDF,
     HeightFieldSDF,
     IntersectionSDF,
     SDFPrimitive,
@@ -59,6 +60,7 @@ from flexgraph.sdf_world import (
     UnionSDF,
     VoxelGridSDF,
 )
+from flexgraph.gpu_nvrtc import _GRID_HFIELD_DEVICE_CUH, _encode_grid_hfield
 from flexgraph.solver import CondensedBundleRom, _apply_timoshenko_shear
 from serpworm.physics.rom_nvrtc import NvrtcModule
 
@@ -1613,6 +1615,7 @@ class _DiffSdfCodegen:
         self.buf: list[float] = []
         self.tmp_id: int = 0
         self.has_voxel: bool = False
+        self.has_grid_hfield: bool = False
         self._nodes: list[tuple[str, str, tuple[Any, ...]]] = []
 
     def _alloc(self, vals: list[float]) -> int:
@@ -1708,6 +1711,17 @@ class _DiffSdfCodegen:
                 f'sb[{meta_off}], sb[{meta_off+1}], sb[{meta_off+2}], {int(prim.mat_id)}, {awo});'
             )
             self._nodes.append((v, 'spline_tube', (seg_off, K, meta_off, awo)))
+            return v
+        if isinstance(prim, GridHeightFieldSDF):
+            self.has_grid_hfield = True
+            meta_off, h_off, m_off, nx, ny, is_bicubic, has_mats = _encode_grid_hfield(self, prim)
+            m_ptr = f'sb + {m_off}' if has_mats else 'nullptr'
+            fwd_lines.append(
+                f'    SdfHit {v} = sdf_grid_hfield(px, py, pz, sb + {h_off}, {m_ptr}, {nx}, {ny}, '
+                f'sb[{meta_off}], sb[{meta_off+1}], sb[{meta_off+2}], sb[{meta_off+3}], sb[{meta_off+4}], '
+                f'{is_bicubic}, {has_mats}, {int(prim.mat_id)});'
+            )
+            self._nodes.append((v, 'grid_hfield', ()))
             return v
         if isinstance(prim, VoxelGridSDF):
             self.has_voxel = True
@@ -1870,6 +1884,11 @@ class _DiffSdfCodegen:
                         f'    if (bp_{v} != R(0.0) || bn_{v}[0] != R(0.0) || bn_{v}[1] != R(0.0) || bn_{v}[2] != R(0.0)) '
                         f'sdf_spline_tube_bwd(px, py, pz, sb + {seg_off}, {K}, sb[{meta_off}], sb[{meta_off+1}], sb[{meta_off+2}], {awo}, bp_{v}, bn_{v}, bar_p);'
                     )
+                elif kind == 'grid_hfield':
+                    bwd_lines.append(
+                        f'    if (bp_{v} != R(0.0)) {{ '
+                        f'bar_p[0] += bp_{v} * {v}.normal[0]; bar_p[1] += bp_{v} * {v}.normal[1]; bar_p[2] += bp_{v} * {v}.normal[2]; }}'
+                    )
                 elif kind == 'voxel_grid':
                     grid_off, nx, ny, nz, meta_off = data
                     bwd_lines.append(
@@ -1927,8 +1946,10 @@ __device__ __forceinline__ SdfHit sdf_voxel_grid(
 """
         fwd_body = '\n'.join(fwd_lines + ([f'    return {root_var};'] if root_var is not None else []))
         bwd_body = '\n'.join(bwd_lines) if bwd_lines else '    (void)px; (void)py; (void)pz; (void)sb; (void)bar_phi; (void)bar_n; (void)bar_p;'
+        ghf_helper = _GRID_HFIELD_DEVICE_CUH if self.has_grid_hfield else ''
         code = (
             voxel_helper
+            + ghf_helper
             + '\n__device__ __forceinline__ SdfHit sdf_world_query('
             + 'real_t px, real_t py, real_t pz, const real_t* __restrict__ sb) {\n'
             + fwd_body

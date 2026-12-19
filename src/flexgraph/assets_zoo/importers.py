@@ -588,7 +588,7 @@ _SENSOR_DIMS = {
 
 @dataclass
 class AssetBundle:
-    """Importer output: tree ``graph`` + loop/mimic ``equalities`` + ``meshes`` + ``sensors`` + ``tendons``."""
+    """Importer output: tree ``graph`` + loop/mimic ``equalities`` + ``meshes`` + ``sensors`` + ``tendons`` + ``hfields``."""
 
     graph: RigidFlexGraph
     equalities: list[EqualityDescriptor] = field(default_factory=list)
@@ -596,6 +596,7 @@ class AssetBundle:
     sensors: list[SensorSpec] = field(default_factory=list)
     tendons: list[TendonSpec] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    hfields: list[Any] = field(default_factory=list)
 
     @property
     def name(self) -> str:
@@ -604,6 +605,21 @@ class AssetBundle:
     @property
     def n_actuators(self) -> int:
         return len(self.graph.actuators)
+
+    def make_sdf_world(
+        self,
+        extra_primitives: Sequence[Any] = (),
+        *,
+        include_ground_plane: bool = False,
+    ) -> Any:
+        """Build a ``ComposableSDFWorld`` containing any imported ``hfields`` and optional extras."""
+        from flexgraph.sdf_world import ComposableSDFWorld, HeightFieldSDF
+
+        prims: list[Any] = list(self.hfields)
+        prims.extend(extra_primitives)
+        if include_ground_plane or not prims:
+            prims.append(HeightFieldSDF())
+        return ComposableSDFWorld(primitives=prims, gravity_m_s2=self.graph.gravity)
 
     def equality_specs(self) -> list[Any]:
         return [e.to_spec() for e in self.equalities]
@@ -648,6 +664,9 @@ class _Geom:
     mesh: MeshData | None = None
     mass: float | None = None
     density: float = 1000.0
+    condim: int | None = None
+    solref: tuple[float, float] | None = None
+    solimp: tuple[float, ...] | None = None
 
 
 @dataclass
@@ -880,11 +899,20 @@ class _Assembler:
                     }
                 )
                 if g.kind == 'sphere' and is_foot:
+                    sr_imp = None
+                    if g.solref is not None or g.solimp is not None:
+                        sr_imp = {}
+                        if g.solref is not None:
+                            sr_imp['solref_0'], sr_imp['solref_1'] = float(g.solref[0]), float(g.solref[1])
+                        if g.solimp is not None:
+                            for idx_si, sv_si in enumerate(g.solimp):
+                                sr_imp[f'solimp_{idx_si}'] = float(sv_si)
                     contact_sites.append(
                         ContactSiteSpec(
                             name=gname, owner_body=bi, local_pos=tuple(float(v) for v in g.pos),
                             contact_mode='isotropic_pad', radius_m=float(r), patch_radius_m=float(r),
                             mu_fwd=float(g.mu), mu_rev=float(g.mu), mu_lat=float(g.mu),
+                            solref_imp=sr_imp,
                         )
                     )
                 if g.kind in ('box', 'capsule', 'cylinder'):
@@ -985,11 +1013,11 @@ class _Assembler:
         for j in self.joints:
             q_ax = tuple(float(v) for v in j.axis_parent)
             gj = gains.get(j.name, {})
-            if j.kind in ('fixed', 'ball'):
+            if j.kind == 'fixed':
                 joints.append(
                     JointEdgeSpec(
                         name=j.name, body_a=j.parent, body_b=j.child,
-                        joint_type='weld' if j.kind == 'fixed' else 'spherical',
+                        joint_type='weld',
                         anchor_a=tuple(float(v) for v in j.anchor_a),
                         anchor_b=tuple(float(v) for v in j.anchor_b),
                         k_pos=20000.0, c_pos=30.0, k_align=200.0, c_align=2.0,
@@ -997,6 +1025,33 @@ class _Assembler:
                         implicit_coupling=True,
                     )
                 )
+                continue
+            if j.kind == 'ball':
+                kp_b = float(gj.get('kp', j.kp if j.kp is not None else 0.0))
+                kd_b = float(gj.get('kd', j.kd if j.kd is not None else 0.0))
+                lim_b = j.limits if (j.limits is not None and j.limits[1] > j.limits[0]) else None
+                joints.append(
+                    JointEdgeSpec(
+                        name=j.name, body_a=j.parent, body_b=j.child,
+                        joint_type='spherical',
+                        anchor_a=tuple(float(v) for v in j.anchor_a),
+                        anchor_b=tuple(float(v) for v in j.anchor_b),
+                        kp=kp_b, kd=kd_b,
+                        k_pos=20000.0, c_pos=30.0, k_align=kp_b, c_align=kd_b,
+                        tau_max=float(gj.get('effort', j.effort if j.effort > 0 else o['default_effort'])),
+                        omega_max=float(j.velocity if j.velocity > 0 else o['default_velocity']),
+                        limits=(float(lim_b[0]), float(lim_b[1])) if lim_b else None,
+                        rel_pose_quat=tuple(float(v) for v in _mat_to_quat(j.R_rel)),
+                        implicit_coupling=True,
+                    )
+                )
+                arm_b = float(gj.get('armature', j.armature if j.armature > 0 else o['default_armature']))
+                if arm_b > 0.0:
+                    armature[j.name] = arm_b
+                if j.damping > 0.0:
+                    damping[j.name] = float(j.damping)
+                if j.friction > 0.0:
+                    friction[j.name] = float(j.friction)
                 continue
             is_pris = j.kind == 'prismatic'
             kp = gj.get('kp', j.kp if j.kp is not None else (o['kp_prismatic'] if is_pris else o['default_kp']))
@@ -1233,6 +1288,7 @@ def _pack_bundle(
     meta: dict[str, Any],
     tendons: list[TendonSpec] | None = None,
     sensors: list[SensorSpec] | None = None,
+    hfields: list[Any] | None = None,
 ) -> AssetBundle:
     equalities = asm.make_equalities(raw_eq, P, R)
     bmeta = dict(meta)
@@ -1249,7 +1305,7 @@ def _pack_bundle(
     graph.metadata['warnings'] = list(asm.warnings)
     return AssetBundle(
         graph=graph, equalities=equalities, meshes=meshes, sensors=sensors or [],
-        tendons=tendons or [], metadata=bmeta,
+        tendons=tendons or [], metadata=bmeta, hfields=hfields or [],
     )
 
 
@@ -1609,8 +1665,51 @@ def load_industrial_mjcf(
     eff_mesh_dir: str | Path | None = mesh_dir
     if eff_mesh_dir is None and meshdir and base_dir is not None:
         eff_mesh_dir = base_dir / meshdir
+    hfield_assets: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     asset_el = root.find('asset')
     if asset_el is not None:
+        for he in asset_el.findall('hfield'):
+            ha = merged(he, None, 'hfield')
+            hname = ha.get('name', f'hfield_{len(hfield_assets)}')
+            hsize = _floats(ha.get('size'), (1.0, 1.0, 1.0, 0.1))
+            if hsize.size < 4:
+                hsize = np.pad(hsize, (0, 4 - hsize.size))
+            h_norm: np.ndarray | None = None
+            if 'elevation' in ha:
+                nr = int(float(ha.get('nrow', '0')))
+                nc = int(float(ha.get('ncol', '0')))
+                raw_e = _floats(ha['elevation'])
+                if nr > 0 and nc > 0 and raw_e.size >= nr * nc:
+                    arr = raw_e[: nr * nc].reshape(nr, nc).astype(np.float64)
+                    emin, emax = float(arr.min()), float(arr.max())
+                    if emax - emin > 1e-12:
+                        arr = (arr - emin) / (emax - emin)
+                    else:
+                        arr = np.zeros_like(arr)
+                    # XML rows run top-to-bottom (+y to -y), MuJoCo heightfield runs -y to +y
+                    h_norm = arr[::-1, :].T.copy()  # (Nx=ncol, Ny=nrow)
+            elif 'file' in ha:
+                pth = _resolve_mesh_path(ha['file'], base_dir, eff_mesh_dir)
+                if pth is not None:
+                    if pth.suffix.lower() == '.png':
+                        try:
+                            from PIL import Image
+
+                            img = Image.open(pth).convert('L')
+                            arr = np.asarray(img, dtype=np.float64) / 255.0
+                            h_norm = arr[::-1, :].T.copy()
+                        except Exception as exc:
+                            asm.warnings.append(f'hfield {hname!r} PNG load failed: {exc}')
+                    elif pth.suffix.lower() == '.hfield':
+                        raw = pth.read_bytes()
+                        if len(raw) >= 8:
+                            nr, nc = struct.unpack('<ii', raw[:8])
+                            arr = np.frombuffer(raw[8 : 8 + 4 * nr * nc], dtype=np.float32).reshape(nr, nc).astype(np.float64)
+                            h_norm = np.clip(arr, 0.0, 1.0).T.copy()
+            if h_norm is not None:
+                hfield_assets[hname] = (h_norm, hsize[:4].copy())
+            else:
+                asm.warnings.append(f'hfield asset {hname!r} could not be loaded')
         for me in asset_el.findall('mesh'):
             ma = merged(me, None, 'mesh')
             sc = _floats(ma.get('scale'), (1, 1, 1))
@@ -1638,6 +1737,7 @@ def load_industrial_mjcf(
     qpos_layout: list[tuple[str, str]] = []
     world_idx: list[int] = []
     flexcomps: list[dict[str, Any]] = []
+    hfields: list[Any] = []
 
     def parse_flexcomp(fc: ET.Element, parent_name: str) -> dict[str, Any]:
         fa = merged(fc, None, 'flexcomp')
@@ -1679,11 +1779,17 @@ def load_industrial_mjcf(
         contype = int(float(ga.get('contype', '1')))
         conaff = int(float(ga.get('conaffinity', '1')))
         fr = _floats(ga.get('friction'), (1.0, 0.005, 0.0001))
+        g_cd = int(float(ga['condim'])) if 'condim' in ga else None
+        g_sr = tuple(float(v) for v in _floats(ga['solref'])[:2]) if 'solref' in ga else None
+        g_si = tuple(float(v) for v in _floats(ga['solimp'])[:5]) if 'solimp' in ga else None
         g = _Geom(
             kind='sphere', name=ga.get('name', ''), pos=pos, R=R, size=size,
             collides=(contype != 0) or (conaff != 0), mu=float(fr[0]) if fr.size else mu_def,
             mass=float(ga['mass']) if 'mass' in ga else None,
             density=float(ga.get('density', '1000')),
+            condim=g_cd,
+            solref=g_sr if (g_sr is not None and len(g_sr) >= 2) else None,
+            solimp=g_si if (g_si is not None and len(g_si) >= 1) else None,
         )
         if gtype in ('sphere', 'capsule', 'cylinder', 'box', 'ellipsoid', 'plane'):
             g.kind = gtype
@@ -1696,6 +1802,16 @@ def load_industrial_mjcf(
                 g.kind, g.size = 'sphere', np.array([0.025 * float(np.max(np.abs(_sc)))])
             else:
                 g.kind, g.mesh = 'mesh', md
+        elif gtype == 'hfield':
+            hn = ga.get('hfield', '')
+            if hn in hfield_assets:
+                h_norm, hsize = hfield_assets[hn]
+                from flexgraph.sdf_world import GridHeightFieldSDF
+
+                hfields.append(GridHeightFieldSDF.from_mjcf_hfield(h_norm, hsize, pos=pos))
+            else:
+                asm.warnings.append(f'geom references unknown hfield {hn!r}')
+            return None
         else:
             asm.warnings.append(f'geom type {gtype!r} unsupported on body {bname!r}; skipped')
             return None
@@ -1784,11 +1900,12 @@ def load_industrial_mjcf(
                     rv = _floats(ja['range'])
                     lim = (float(rv[0]) * sc - ref, float(rv[1]) * sc - ref)
                 jname = ja.get('name') or f'{bname}_joint{k}'
+                kp_stiff = float(ja['stiffness']) if 'stiffness' in ja else None
                 asm.add_joint(
                     _Joint(
                         name=jname, kind=kind, parent=cur_parent, child=cidx, anchor_a=anchor_a,
                         anchor_b=jpos if last else np.zeros(3), R_rel=R_rel, axis_parent=axis_parent,
-                        limits=lim, damping=float(ja.get('damping', '0')), armature=float(ja.get('armature', '0')),
+                        limits=lim, kp=kp_stiff, damping=float(ja.get('damping', '0')), armature=float(ja.get('armature', '0')),
                         friction=float(ja.get('frictionloss', '0')), ref=0.0, actuated=True,
                     )
                 )
@@ -1838,6 +1955,34 @@ def load_industrial_mjcf(
         for tb in wb.findall('body'):
             walk(tb, -1, None)
 
+    # ---- <contact> (exclude / pair) --------------------------------------
+    contact_excludes: list[tuple[str, str]] = []
+    contact_pairs: list[dict[str, Any]] = []
+    con_el = root.find('contact')
+    if con_el is not None:
+        for ce in con_el:
+            if ce.tag == 'exclude':
+                b1 = ce.attrib.get('body1', '').strip()
+                b2 = ce.attrib.get('body2', '').strip()
+                if b1 and b2:
+                    contact_excludes.append((b1, b2))
+            elif ce.tag == 'pair':
+                ca = merged(ce, None, 'pair')
+                pd: dict[str, Any] = {
+                    'name': ca.get('name', ''),
+                    'geom1': ca.get('geom1', ''),
+                    'geom2': ca.get('geom2', ''),
+                }
+                if 'condim' in ca:
+                    pd['condim'] = int(float(ca['condim']))
+                if 'friction' in ca:
+                    pd['friction'] = tuple(float(v) for v in _floats(ca['friction']))
+                if 'solref' in ca:
+                    pd['solref'] = tuple(float(v) for v in _floats(ca['solref']))
+                if 'solimp' in ca:
+                    pd['solimp'] = tuple(float(v) for v in _floats(ca['solimp']))
+                contact_pairs.append(pd)
+
     # ---- <equality> -------------------------------------------------------
     raw_eq: list[dict[str, Any]] = []
     eq_el = root.find('equality')
@@ -1884,11 +2029,56 @@ def load_industrial_mjcf(
 
     # ---- <actuator> -------------------------------------------------------
     act_el = root.find('actuator')
+    muscles: list[dict[str, object]] = []
     if act_el is not None:
         listed: set[str] = set()
         for a in act_el:
             aa = merged(a, None, a.tag)
             jref = aa.get('joint')
+            tref = aa.get('tendon')
+            if a.tag == 'muscle':
+                rng = _floats(aa.get('range'), (0.75, 1.05))
+                tc = _floats(aa.get('timeconst'), (0.01, 0.04))
+                gear_val = float(_floats(aa.get('gear'), (1.0,))[0])
+                cr_vals = _floats(aa.get('ctrlrange'), (0.0, 1.0)) if 'ctrlrange' in aa else (0.0, 1.0)
+                if 'lengthrange' in aa:
+                    lr = _floats(aa['lengthrange'])
+                    lr_tup = (float(lr[0]), float(lr[1]))
+                elif jref and jref in asm.joint_idx and asm.joints[asm.joint_idx[jref]].limits is not None:
+                    lim = asm.joints[asm.joint_idx[jref]].limits
+                    assert lim is not None
+                    g0 = gear_val if abs(gear_val) > 1e-12 else 1.0
+                    a_lr, b_lr = g0 * lim[0], g0 * lim[1]
+                    lr_tup = (float(min(a_lr, b_lr)), float(max(a_lr, b_lr)))
+                else:
+                    lr_tup = (-1.0, 1.0)
+                force_val = float(aa.get('force', '-1'))
+                muscles.append({
+                    'name': aa.get('name', f'muscle_{len(muscles)}'),
+                    'target_kind': 'joint' if jref else ('tendon' if tref else 'none'),
+                    'target_name': jref or tref or '',
+                    'range': (float(rng[0]), float(rng[1])),
+                    'force': force_val,
+                    'scale': float(aa.get('scale', '200')),
+                    'lmin': float(aa.get('lmin', '0.5')),
+                    'lmax': float(aa.get('lmax', '1.6')),
+                    'vmax': float(aa.get('vmax', '1.5')),
+                    'fpmax': float(aa.get('fpmax', '1.3')),
+                    'fvmax': float(aa.get('fvmax', '1.2')),
+                    'tau_act': float(tc[0]) if tc.size > 0 else 0.01,
+                    'tau_deact': float(tc[1]) if tc.size > 1 else 0.04,
+                    'tau_smooth': float(tc[2]) if tc.size > 2 else 0.0,
+                    'gear': gear_val,
+                    'lengthrange': lr_tup,
+                    'ctrlrange': (float(cr_vals[0]), float(cr_vals[1])),
+                })
+                if jref and jref in asm.joint_idx:
+                    j = asm.joints[asm.joint_idx[jref]]
+                    listed.add(jref)
+                    j.ctrlrange = (float(cr_vals[0]), float(cr_vals[1]))
+                    if force_val > 0.0:
+                        j.effort = max(j.effort, force_val * abs(gear_val))
+                continue
             if not jref or jref not in asm.joint_idx:
                 continue
             j = asm.joints[asm.joint_idx[jref]]
@@ -1917,6 +2107,7 @@ def load_industrial_mjcf(
 
     # ---- default pose (<keyframe>) ----------------------------------------
     dpos: dict[str, float] = {}
+    dball: dict[str, tuple[float, float, float, float]] = {}
     key_root: tuple[str, np.ndarray, np.ndarray] | None = None
     kf = root.find('keyframe')
     if kf is not None:
@@ -1932,6 +2123,14 @@ def load_industrial_mjcf(
                     key_root = (nm, pos.copy(), _quat_to_mat((x, y, z, w)))
                     cur += 7
                 elif kind == 'joint:ball':
+                    w, x, y, z = qv[cur:cur + 4]
+                    qn_b = np.array([x, y, z, w], dtype=np.float64)
+                    nq_b = float(np.linalg.norm(qn_b))
+                    if nq_b > 1e-12:
+                        qn_b /= nq_b
+                    else:
+                        qn_b = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+                    dball[nm] = (float(qn_b[0]), float(qn_b[1]), float(qn_b[2]), float(qn_b[3]))
                     cur += 4
                 else:
                     sc = 1.0 if kind == 'joint:prismatic' else ang
@@ -1945,8 +2144,15 @@ def load_industrial_mjcf(
         if settle_on_ground is None:
             opts['settle_on_ground'] = False
 
-    meta = {'source': 'mjcf', 'path': str(xml_or_path) if base_dir is not None else '', 'missing_meshes': missing,
-            'n_meshes': len(meshes), 'timestep': float(opt.attrib.get('timestep', '0.002')) if opt is not None else 0.002}
+    noslip_iterations = int(float(opt.attrib.get('noslip_iterations', '0'))) if opt is not None else 0
+    cone_mode = opt.attrib.get('cone', 'pyramidal') if opt is not None else 'pyramidal'
+    meta = {
+        'source': 'mjcf', 'path': str(xml_or_path) if base_dir is not None else '', 'missing_meshes': missing,
+        'n_meshes': len(meshes), 'timestep': float(opt.attrib.get('timestep', '0.002')) if opt is not None else 0.002,
+        'noslip_iterations': noslip_iterations, 'cone': cone_mode,
+        'contact_excludes': contact_excludes, 'contact_pairs': contact_pairs,
+        'default_ball_quat': dball,
+    }
     graph, P, R, gmeta = asm.finalize(dpos, meta)
     graph.metadata['source'] = 'mjcf'
 
@@ -2041,4 +2247,8 @@ def load_industrial_mjcf(
     meta['n_tendons'] = len(tendons)
     meta['flexcomps'] = flexcomps
     meta['n_flexcomps'] = len(flexcomps)
-    return _pack_bundle(asm, graph, P, R, raw_eq, meshes, meta, tendons, sensors)
+    meta['hfields'] = hfields
+    meta['muscles'] = muscles
+    meta['n_muscles'] = len(muscles)
+    graph.metadata['muscles'] = muscles
+    return _pack_bundle(asm, graph, P, R, raw_eq, meshes, meta, tendons, sensors, hfields=hfields)

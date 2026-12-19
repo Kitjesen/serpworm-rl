@@ -30,22 +30,30 @@ from flexgraph.collision.narrowphase_gpu import (
     GpuRigidStackSolver,
     is_gpu_collision_available,
 )
+from flexgraph.collision.ccd_gpu import (
+    CcdResult,
+    GpuCcdSolver,
+    is_gpu_ccd_available,
+)
 
 __all__ = [
     'BoxShape',
     'COLLISION_DEVICE_CUH',
     'CapsuleShape',
+    'CcdResult',
     'CollisionShape',
     'ContactManifold',
     'ConvexHullShape',
     'CylinderShape',
     'DistanceResult',
+    'GpuCcdSolver',
     'GpuNarrowphaseEngine',
     'GpuRigidStackSolver',
     'RigidBodyCollider',
     'SphereShape',
     'TriangleMeshShape',
     'convex_hull_numpy',
+    'is_gpu_ccd_available',
     'is_gpu_collision_available',
     'make_box_hull',
     'make_convex_hull_from_points',

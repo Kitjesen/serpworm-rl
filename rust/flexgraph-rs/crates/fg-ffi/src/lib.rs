@@ -22,6 +22,14 @@ mod rust_core_abi;
 pub use rust_core_abi::*;
 mod terrain_gpu_abi;
 pub use terrain_gpu_abi::*;
+mod v2_gpu_abi;
+pub use v2_gpu_abi::*;
+mod wave_abi;
+pub use wave_abi::*;
+mod wave_gpu_abi;
+pub use wave_gpu_abi::*;
+mod core_v4_abi;
+pub use core_v4_abi::*;
 
 use fg_contact::{ArpcSiteState, LcpSolverConfig, LcpSolverMethod};
 use fg_ir::schema::GraphRomSpec;

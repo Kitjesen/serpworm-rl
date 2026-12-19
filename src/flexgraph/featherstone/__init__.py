@@ -14,14 +14,17 @@ from flexgraph.featherstone.tree import (
     BeamCouplingSpec,
     CapsuleColliderSpec,
     FeatherstoneRefSolver,
+    TendonCouplingSpec,
     JOINT_FIXED,
     JOINT_FREE,
     JOINT_PRISMATIC,
     JOINT_REVOLUTE,
+    JOINT_SPHERICAL,
     build_go2_rigid_quadruped_graph,
     build_rigid_humanoid_graph,
     compile_articulation_tree,
     is_featherstone_compatible,
+    resolve_frictionloss_for_tree,
 )
 
 __all__ = [
@@ -29,14 +32,17 @@ __all__ = [
     'JOINT_FIXED',
     'JOINT_REVOLUTE',
     'JOINT_PRISMATIC',
+    'JOINT_SPHERICAL',
     'CapsuleColliderSpec',
     'BeamCouplingSpec',
+    'TendonCouplingSpec',
     'ArticulationTree',
     'is_featherstone_compatible',
     'compile_articulation_tree',
     'build_go2_rigid_quadruped_graph',
     'build_rigid_humanoid_graph',
     'FeatherstoneRefSolver',
+    'resolve_frictionloss_for_tree',
 ]
 
 try:
