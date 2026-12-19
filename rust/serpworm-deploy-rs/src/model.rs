@@ -12,8 +12,8 @@ use crate::kernels::{
 use crate::safety::{MAX_MLP_ACT_DIM, MAX_MLP_OBS_DIM};
 use crate::swb::{MlpActivation, ModelType, SwbArchive, SwbMetadata};
 
-pub const MAX_ACTION_DIM: usize = 16;
-pub const MAX_EST_DIM: usize = 8;
+pub const MAX_ACTION_DIM: usize = 32;
+pub const MAX_EST_DIM: usize = 16;
 pub const MAX_RISK_DIM: usize = 4;
 pub const MAX_MLP_LAYERS: usize = 16;
 pub const MAX_MLP_HIDDEN_DIM: usize = 4096;
@@ -256,6 +256,12 @@ fn activate_est_inplace(raw: &mut [f32]) {
         raw[4] = raw[4].tanh();
         raw[5] = sigmoid_f32(raw[5]);
         raw[6] = sigmoid_f32(raw[6]);
+    } else if raw.len() == 11 {
+        raw[3] = sigmoid_f32(raw[3]);
+        raw[4] = raw[4].tanh();
+        for v in raw[5..11].iter_mut() {
+            *v = sigmoid_f32(*v);
+        }
     }
 }
 

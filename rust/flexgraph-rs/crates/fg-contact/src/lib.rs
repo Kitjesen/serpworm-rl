@@ -27,9 +27,13 @@
 pub mod arpc;
 pub mod broadphase;
 pub mod ccd;
+pub mod ccd_toi;
+pub mod decompose;
 pub mod distance;
+pub mod filter;
 pub mod ipc;
 pub mod lcp;
+pub mod narrowphase;
 pub mod spd;
 pub mod tight_inclusion;
 
@@ -46,11 +50,19 @@ pub use ccd::{
     compute_safe_step_segments_tight_inclusion, tight_inclusion_edge_edge_ccd,
     tight_inclusion_point_triangle_ccd, TightInclusionConfig,
 };
+pub use ccd_toi::*;
+pub use decompose::{
+    compute_mesh_aabb, decompose_mesh_into_convex_parts, pca_obb_fit, ConvexPart, ConvexPartKind,
+    MeshAabb, MeshDecompConfig, PcaObb,
+};
 pub use distance::{
     edge_edge_mollifier, point_point_distance, point_segment_distance, point_triangle_distance,
     point_triangle_distance_grad_hess, segment_segment_distance, EdgeEdgeMollifierEval,
     PointPointDist, PointSegmentDist, PointTriangleDist, SegmentFeature, SegmentSegmentDist,
     TriangleFeature,
+};
+pub use filter::{
+    CollisionFilter, CollisionGroupMask, FilterDecision, FilterReason, PairOverride,
 };
 pub use ipc::{
     ipc_barrier_eval, ipc_mollifier_friction_eval, ipc_point_point_barrier, ipc_point_sdf_barrier,
@@ -63,6 +75,10 @@ pub use ipc::{
 pub use lcp::{
     ContactConstraint, DelassusSystem, LcpContactConstraint, LcpSolution, LcpSolverConfig,
     LcpSolverKind, LcpSolverMethod,
+};
+pub use narrowphase::{
+    detect_manifolds_batch, detect_pair_manifold, NpContactManifold, NpContactPoint, NpPairResult,
+    NpQueryPair, NpShape, NP_MAX_MANIFOLD_POINTS,
 };
 pub use spd::{project_spd_n, sym_eigen_n};
 

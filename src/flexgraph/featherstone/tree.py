@@ -55,6 +55,7 @@ __all__ = [
     'JOINT_FIXED',
     'JOINT_REVOLUTE',
     'JOINT_PRISMATIC',
+    'JOINT_SPHERICAL',
     'CapsuleColliderSpec',
     'BeamCouplingSpec',
     'TendonCouplingSpec',
@@ -71,8 +72,9 @@ JOINT_FREE: int = 0
 JOINT_FIXED: int = 1
 JOINT_REVOLUTE: int = 2
 JOINT_PRISMATIC: int = 3
+JOINT_SPHERICAL: int = 4
 
-_SUPPORTED_KINEMATIC_JOINTS = frozenset({'revolute', 'connector_revolute', 'prismatic', 'weld'})
+_SUPPORTED_KINEMATIC_JOINTS = frozenset({'revolute', 'connector_revolute', 'prismatic', 'weld', 'spherical', 'ball'})
 _NEXT_TREE_UID = itertools.count(1)
 
 
@@ -385,22 +387,28 @@ def resolve_frictionloss_for_tree(
         val = max(float(frictionloss), 0.0)
         out = [0.0] * tree.n_v
         for b in range(tree.n_bodies):
-            if tree.n_v_body[b] == 1:
-                out[tree.v_offset[b]] = val
+            if tree.n_v_body[b] in (1, 3):
+                vo = tree.v_offset[b]
+                for d in range(tree.n_v_body[b]):
+                    out[vo + d] = val
         return out
     if isinstance(frictionloss, dict):
         out = list(base)
         for b in range(tree.n_bodies):
-            if tree.n_v_body[b] != 1:
+            if tree.n_v_body[b] not in (1, 3):
                 continue
             vo = tree.v_offset[b]
             jname = tree.joint_names[b]
             aid = tree.act_idx_of_body[b]
             aname = tree.act_names[aid] if 0 <= aid < len(tree.act_names) else ''
+            val_d: float | None = None
             if jname in frictionloss:
-                out[vo] = max(float(frictionloss[jname]), 0.0)
+                val_d = max(float(frictionloss[jname]), 0.0)
             elif aname and aname in frictionloss:
-                out[vo] = max(float(frictionloss[aname]), 0.0)
+                val_d = max(float(frictionloss[aname]), 0.0)
+            if val_d is not None:
+                for d in range(tree.n_v_body[b]):
+                    out[vo + d] = val_d
         return out
     seq = [max(float(v), 0.0) for v in frictionloss]
     if len(seq) == tree.n_v:
@@ -620,6 +628,45 @@ def compile_articulation_tree(
                 has_limits_list.append(False)
                 q_min_list.append(0.0)
                 q_max_list.append(0.0)
+            elif jt.joint_type in ('spherical', 'ball'):
+                joint_type.append(JOINT_SPHERICAL)
+                n_q_body.append(4)
+                n_v_body.append(3)
+                act_idx_of_body.append(-1)
+                kp_list.append(float(jt.kp))
+                kd_list.append(float(jt.kd))
+                tau_max_list.append(float(jt.tau_max))
+                omega_max_list.append(float(jt.omega_max))
+                if jt.limits is not None:
+                    has_limits_list.append(True)
+                    q_min_list.append(0.0)
+                    q_max_list.append(max(abs(float(jt.limits[0])), abs(float(jt.limits[1]))))
+                else:
+                    has_limits_list.append(False)
+                    q_min_list.append(0.0)
+                    q_max_list.append(1e9)
+                default_ball_meta = graph.metadata.get('default_ball_quat', {})
+                if jt.name in default_ball_meta:
+                    q0_b = np.asarray(default_ball_meta[jt.name], dtype=np.float64)
+                    nq_b = float(np.linalg.norm(q0_b))
+                    q0_b = (q0_b / nq_b) if nq_b > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+                else:
+                    p_bd = graph.bodies[int(jt.body_a)]
+                    qa_r = np.asarray(p_bd.rest_pose_7d[3:7], dtype=np.float64)
+                    qb_r = np.asarray(bd.rest_pose_7d[3:7], dtype=np.float64)
+                    q_zero = _quat_mul_np(qa_r, rel_q)
+                    q0_b = _quat_mul_np(_quat_conj_np(q_zero), qb_r)
+                    nq_b = float(np.linalg.norm(q0_b))
+                    q0_b = (q0_b / nq_b) if nq_b > 1e-12 else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+                if q0_b[3] < 0.0:
+                    q0_b = -q0_b
+                q_default.extend([float(q0_b[0]), float(q0_b[1]), float(q0_b[2]), float(q0_b[3])])
+                arm_v = float(default_armature_meta.get(jt.name, default_armature_scalar))
+                armature.extend([max(arm_v, 0.0)] * 3)
+                fl_v = float(default_fricloss_meta.get(jt.name, default_fricloss_scalar))
+                fricloss_list.extend([max(fl_v, 0.0)] * 3)
+                q_cursor += 4
+                v_cursor += 3
             else:
                 jcode = JOINT_PRISMATIC if jt.joint_type == 'prismatic' else JOINT_REVOLUTE
                 joint_type.append(jcode)
@@ -934,9 +981,9 @@ def compile_articulation_tree(
                 break
             cur = parent[cur]
         v0 = v_offset[tb]
-        if n_v_body[tb] == 6:
+        if n_v_body[tb] > 1:
             dof_parent[v0] = p_dof
-            for d in range(1, 6):
+            for d in range(1, n_v_body[tb]):
                 dof_parent[v0 + d] = v0 + d - 1
         else:
             dof_parent[v0] = p_dof
@@ -2344,6 +2391,11 @@ class FeatherstoneRefSolver:
                     q_rel = unit(quat_mul(q_t, q_j))
                     r_p = r_t
                     vb_joint = self._S_vec[b] * qd_eff[vo]  # type: ignore[operator]
+                elif jt == JOINT_SPHERICAL:
+                    q_j = unit(q[qo : qo + 4])
+                    q_rel = unit(quat_mul(q_t, q_j))
+                    r_p = r_t
+                    vb_joint = torch.cat((qd_eff[vo : vo + 3], torch.zeros(3, dtype=q.dtype, device=q.device)))
                 else:  # JOINT_PRISMATIC
                     disp = q[qo]
                     q_rel = q_t
@@ -2423,6 +2475,10 @@ class FeatherstoneRefSolver:
                     S_b = self._S_vec[b]
                     assert S_b is not None
                     a_b[b] = a_p + S_b * qdd_eff[vo] + _spatial_cross_motion(v_b[b], S_b * qd[vo])
+                elif jt == JOINT_SPHERICAL:
+                    s_qd = torch.cat((qd[vo : vo + 3], z3))
+                    s_qdd = torch.cat((qdd_eff[vo : vo + 3], z3))
+                    a_b[b] = a_p + s_qdd + _spatial_cross_motion(v_b[b], s_qd)
                 else:
                     a_b[b] = a_p
             I_m = self._I_spatial[b] * float(mass_scale)
@@ -2435,6 +2491,8 @@ class FeatherstoneRefSolver:
             vo = tree.v_offset[b]
             if jt == JOINT_FREE:
                 tau[vo : vo + 6] = f_b[b]
+            elif jt == JOINT_SPHERICAL:
+                tau[vo : vo + 3] = f_b[b][:3]
             elif jt in (JOINT_REVOLUTE, JOINT_PRISMATIC):
                 S_b = self._S_vec[b]
                 assert S_b is not None
@@ -2471,6 +2529,28 @@ class FeatherstoneRefSolver:
             vo = tree.v_offset[b]
             if nv_b == 6:
                 M[vo : vo + 6, vo : vo + 6] = Ic[b]
+            elif nv_b == 3:
+                M[vo : vo + 3, vo : vo + 3] = Ic[b][:3, :3]
+                for d_col in range(3):
+                    F = Ic[b][:, d_col]
+                    j = b
+                    while tree.parent[j] >= 0:
+                        F = _plucker_force_xform(E_rel[j], r_rel[j], F)
+                        j = tree.parent[j]
+                        nv_j = tree.n_v_body[j]
+                        vj = tree.v_offset[j]
+                        if nv_j == 1:
+                            S_j = self._S_vec[j]
+                            assert S_j is not None
+                            val = torch.dot(S_j, F)
+                            M[vo + d_col, vj] = val
+                            M[vj, vo + d_col] = val
+                        elif nv_j == 3:
+                            M[vo + d_col, vj : vj + 3] = F[:3]
+                            M[vj : vj + 3, vo + d_col] = F[:3]
+                        elif nv_j == 6:
+                            M[vo + d_col, vj : vj + 6] = F
+                            M[vj : vj + 6, vo + d_col] = F
             else:
                 S_b = self._S_vec[b]
                 assert S_b is not None
@@ -2488,6 +2568,10 @@ class FeatherstoneRefSolver:
                         val = torch.dot(S_j, F)
                         M[vo, vj] = val
                         M[vj, vo] = val
+                    elif nv_j == 3:
+                        vj = tree.v_offset[j]
+                        M[vo, vj : vj + 3] = F[:3]
+                        M[vj : vj + 3, vo] = F[:3]
                     elif nv_j == 6:
                         vj = tree.v_offset[j]
                         M[vo, vj : vj + 6] = F
@@ -2571,6 +2655,8 @@ class FeatherstoneRefSolver:
             vo = tree.v_offset[j]
             if nv_j == 6:
                 J[:, vo : vo + 6] = W_cur.T
+            elif nv_j == 3:
+                J[:, vo : vo + 3] = W_cur[:3, :].T
             elif nv_j == 1:
                 S_j = self._S_vec[j]
                 assert S_j is not None
@@ -2612,6 +2698,8 @@ class FeatherstoneRefSolver:
             vo = tree.v_offset[j]
             if nv_j == 6:
                 Jc[:, vo : vo + 6] = W.T
+            elif nv_j == 3:
+                Jc[:, vo : vo + 3] = W[:3, :].T
             elif nv_j == 1:
                 S_j = self._S_vec[j]
                 assert S_j is not None
@@ -2647,6 +2735,8 @@ class FeatherstoneRefSolver:
             vo = tree.v_offset[j]
             if nv_j == 6:
                 Ja[:, vo : vo + 6] = W.T
+            elif nv_j == 3:
+                Ja[:, vo : vo + 3] = W[:3, :].T
             elif nv_j == 1:
                 S_j = self._S_vec[j]
                 assert S_j is not None
@@ -3096,6 +3186,24 @@ class FeatherstoneRefSolver:
             else:
                 M_eff[vo, vo] = M_eff[vo, vo] + h * kd
 
+        for b in range(tree.n_bodies):
+            if tree.joint_type[b] != JOINT_SPHERICAL:
+                continue
+            vo = tree.v_offset[b]
+            qo = tree.q_offset[b]
+            kd = tree.kd[b] * float(kd_scale)
+            kp = tree.kp[b] * float(kp_scale)
+            for c in range(3):
+                M_eff[vo + c, vo + c] = M_eff[vo + c, vo + c] + h * kd + h * h * kp
+            if kp > 0.0:
+                q_cur = unit(q[qo : qo + 4])
+                q_ref = torch.tensor(tree.q_default[qo : qo + 4], dtype=q.dtype, device=q.device)
+                q_err = quat_mul(quat_conj(q_cur), q_ref)
+                if float(q_err[3].item()) < 0.0:
+                    q_err = -q_err
+                err_vec = quat_log(q_err)
+                rhs_q[vo : vo + 3] = rhs_q[vo : vo + 3] + h * kp * err_vec
+
         # Hybrid flexible-beam Schur projection J^T K_schur J
         beam_caches: list[dict[str, Any]] = []
         J_beam_bodies: dict[int, torch.Tensor] = {}
@@ -3131,22 +3239,45 @@ class FeatherstoneRefSolver:
         contacts = self.detect_contacts(fk, mu_scale=mu_scale)
         n_c = len(contacts)
 
-        lim_rows: list[tuple[int, float, float]] = []  # (dof_idx, sign +1/-1, v_target)
+        lim_rows: list[tuple[torch.Tensor, float]] = []  # (J_row, v_target)
         for b in range(tree.n_bodies):
-            if tree.n_v_body[b] != 1 or not tree.has_limits[b]:
+            if not tree.has_limits[b]:
                 continue
             qo = tree.q_offset[b]
             vo = tree.v_offset[b]
-            q_k = float(q[qo].item())
-            q_pred = q_k + h * float(qd_free[vo].item())
-            if q_k < tree.q_min[b] or q_pred < tree.q_min[b]:
-                pen = tree.q_min[b] - q_k
-                v_tgt = (self.erp * pen / h) if pen > 0.0 else (pen / h)
-                lim_rows.append((vo, +1.0, min(v_tgt, self.max_baumgarte_vel)))
-            elif q_k > tree.q_max[b] or q_pred > tree.q_max[b]:
-                pen = q_k - tree.q_max[b]
-                v_tgt = (self.erp * pen / h) if pen > 0.0 else (pen / h)
-                lim_rows.append((vo, -1.0, min(v_tgt, self.max_baumgarte_vel)))
+            if tree.n_v_body[b] == 1:
+                q_k = float(q[qo].item())
+                q_pred = q_k + h * float(qd_free[vo].item())
+                if q_k < tree.q_min[b] or q_pred < tree.q_min[b]:
+                    pen = tree.q_min[b] - q_k
+                    v_tgt = (self.erp * pen / h) if pen > 0.0 else (pen / h)
+                    row = torch.zeros(nv, dtype=self.dtype, device=self.device)
+                    row[vo] = 1.0
+                    lim_rows.append((row, min(v_tgt, self.max_baumgarte_vel)))
+                elif q_k > tree.q_max[b] or q_pred > tree.q_max[b]:
+                    pen = q_k - tree.q_max[b]
+                    v_tgt = (self.erp * pen / h) if pen > 0.0 else (pen / h)
+                    row = torch.zeros(nv, dtype=self.dtype, device=self.device)
+                    row[vo] = -1.0
+                    lim_rows.append((row, min(v_tgt, self.max_baumgarte_vel)))
+            elif tree.joint_type[b] == JOINT_SPHERICAL and tree.q_max[b] < 1e8:
+                q_cur = unit(q[qo : qo + 4])
+                q_ref = torch.tensor(tree.q_default[qo : qo + 4], dtype=q.dtype, device=q.device)
+                q_rel = quat_mul(quat_conj(q_ref), q_cur)
+                if float(q_rel[3].item()) < 0.0:
+                    q_rel = -q_rel
+                vec = q_rel[:3]
+                vn = float(torch.linalg.vector_norm(vec).item())
+                if vn > 1e-8:
+                    theta = 2.0 * math.atan2(vn, float(q_rel[3].item()))
+                    u = vec / vn
+                    theta_pred = theta + h * float(torch.dot(u, qd_free[vo : vo + 3]).item())
+                    if theta > tree.q_max[b] or theta_pred > tree.q_max[b]:
+                        pen = theta - tree.q_max[b]
+                        v_tgt = (self.erp * pen / h) if pen > 0.0 else (pen / h)
+                        row = torch.zeros(nv, dtype=self.dtype, device=self.device)
+                        row[vo : vo + 3] = -u
+                        lim_rows.append((row, min(v_tgt, self.max_baumgarte_vel)))
 
         # Build Delassus columns Z = M_eff^-1 J^T and diagonal blocks W_cc
         qd_cur = qd_free.clone()
@@ -3198,25 +3329,25 @@ class FeatherstoneRefSolver:
         lim_Z: list[torch.Tensor] = []
         lim_W: list[float] = []
         lim_lam = [0.0] * len(lim_rows)
-        for dof_i, sgn, _ in lim_rows:
-            e_row = torch.zeros(nv, dtype=self.dtype, device=self.device)
-            e_row[dof_i] = sgn
-            z_l = self.ltdl_solve(L_vals, D_vec, e_row)
+        for row_l, _ in lim_rows:
+            z_l = self.ltdl_solve(L_vals, D_vec, row_l)
             lim_Z.append(z_l)
-            lim_W.append(float(sgn * z_l[dof_i].item()))
+            lim_W.append(float(torch.dot(row_l, z_l).item()))
 
         # Joint dry Coulomb friction (frictionloss) rows
         fl_rows: list[tuple[int, float, torch.Tensor, float]] = []
         for b in range(tree.n_bodies):
-            if tree.n_v_body[b] != 1:
+            if tree.n_v_body[b] not in (1, 3):
                 continue
             vo = tree.v_offset[b]
-            fl_v = float(self.frictionloss[vo]) if vo < len(self.frictionloss) else 0.0
-            if fl_v > 0.0:
-                e_row = torch.zeros(nv, dtype=self.dtype, device=self.device)
-                e_row[vo] = 1.0
-                z_f = self.ltdl_solve(L_vals, D_vec, e_row)
-                fl_rows.append((vo, h * fl_v, z_f, float(z_f[vo].item())))
+            for d in range(tree.n_v_body[b]):
+                dof_i = vo + d
+                fl_v = float(self.frictionloss[dof_i]) if dof_i < len(self.frictionloss) else 0.0
+                if fl_v > 0.0:
+                    e_row = torch.zeros(nv, dtype=self.dtype, device=self.device)
+                    e_row[dof_i] = 1.0
+                    z_f = self.ltdl_solve(L_vals, D_vec, e_row)
+                    fl_rows.append((dof_i, h * fl_v, z_f, float(z_f[dof_i].item())))
         fl_lam = [0.0] * len(fl_rows)
 
         # Primal-velocity-cached Delassus PGS iterations
@@ -3311,8 +3442,8 @@ class FeatherstoneRefSolver:
                         qd_cur = qd_cur + dr1 * Zc[:, 4] + dr2 * Zc[:, 5]
 
             # 2. Unilateral joint limits
-            for li, (dof_i, sgn, v_tgt) in enumerate(lim_rows):
-                v_l = sgn * float(qd_cur[dof_i].item())
+            for li, (row_l, v_tgt) in enumerate(lim_rows):
+                v_l = float(torch.dot(row_l, qd_cur).item())
                 dlam = (v_tgt - v_l) / (lim_W[li] + eps_reg)
                 lam_new = max(lim_lam[li] + dlam, 0.0)
                 dl = lam_new - lim_lam[li]
@@ -3365,6 +3496,10 @@ class FeatherstoneRefSolver:
                 v_lin_b = qd_int[vo + 3 : vo + 6]
                 q_new[qo : qo + 3] = p_old + h * (R_old @ v_lin_b)
                 q_new[qo + 3 : qo + 7] = quat_exp_step(q_old, R_old @ w_b, h)
+            elif jt == JOINT_SPHERICAL:
+                q_j_old = unit(q[qo : qo + 4])
+                w_j = qd_int[vo : vo + 3]
+                q_new[qo : qo + 4] = quat_exp_step(q_j_old, quat_rotate(q_j_old, w_j), h)
             elif jt in (JOINT_REVOLUTE, JOINT_PRISMATIC):
                 q_new[qo] = q[qo] + h * qd_int[vo]
 

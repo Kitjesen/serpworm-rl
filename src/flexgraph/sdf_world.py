@@ -395,6 +395,256 @@ class VoxelGridSDF(SDFPrimitive):
         return SDFQuery(phi=phi, normal=normal, arc_s=arc_s, tangent=tangent, mat_id=mat)
 
 
+class GridHeightFieldSDF(SDFPrimitive):
+    """2D discrete heightfield ``z = z_offset + H(x, y)`` with analytical surface normals.
+
+    Supports ``'bilinear'`` and $C^1$-smooth Catmull-Rom ``'bicubic'`` interpolation,
+    optional per-cell material IDs, and IsaacLab / MuJoCo procedural terrain constructors.
+    """
+
+    def __init__(
+        self,
+        heights: torch.Tensor,
+        x_range: tuple[float, float],
+        y_range: tuple[float, float],
+        z_offset: float = 0.0,
+        interpolation: str = 'bilinear',
+        mat_id: int = 1,
+        mat_ids: torch.Tensor | None = None,
+    ):
+        h = torch.as_tensor(heights, dtype=torch.float64)
+        if h.ndim != 2 or h.shape[0] < 2 or h.shape[1] < 2:
+            raise ValueError(f'heights must have shape (Nx >= 2, Ny >= 2), got {tuple(h.shape)}')
+        interp = str(interpolation).lower()
+        if interp not in ('bilinear', 'bicubic'):
+            raise ValueError(f"interpolation must be 'bilinear' or 'bicubic', got {interpolation!r}")
+        x0, x1 = float(x_range[0]), float(x_range[1])
+        y0, y1 = float(y_range[0]), float(y_range[1])
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError(f'Invalid heightfield bounds x={x_range}, y={y_range}')
+        self.heights = h.detach().cpu().to(dtype=torch.float64).contiguous()
+        self.x_range = (x0, x1)
+        self.y_range = (y0, y1)
+        self.z_offset = float(z_offset)
+        self.interpolation = interp
+        self.mat_id = int(mat_id)
+        if mat_ids is not None:
+            m = torch.as_tensor(mat_ids, dtype=torch.long).detach().cpu()
+            if m.shape != self.heights.shape:
+                raise ValueError(f'mat_ids shape {tuple(m.shape)} != heights {tuple(self.heights.shape)}')
+            self.mat_ids: torch.Tensor | None = m.contiguous()
+        else:
+            self.mat_ids = None
+        self._dev_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor | None]] = {}
+
+    @classmethod
+    def from_stairs(
+        cls,
+        nx: int,
+        ny: int,
+        x_range: tuple[float, float],
+        y_range: tuple[float, float],
+        *,
+        step_width: float = 0.30,
+        step_height: float = 0.06,
+        flat_start_x: float = 0.5,
+        ascending: bool = True,
+        mat_id: int = 0,
+    ) -> 'GridHeightFieldSDF':
+        xs = torch.linspace(float(x_range[0]), float(x_range[1]), int(nx), dtype=torch.float64)
+        k = ((xs - float(flat_start_x)) / max(float(step_width), 1e-6)).floor().clamp_min(0.0)
+        z = (k if ascending else -k) * float(step_height)
+        return cls(z[:, None].expand(int(nx), int(ny)), x_range, y_range, interpolation='bilinear', mat_id=mat_id)
+
+    @classmethod
+    def from_rough_perlin(
+        cls,
+        nx: int,
+        ny: int,
+        x_range: tuple[float, float],
+        y_range: tuple[float, float],
+        *,
+        amplitude: float = 0.05,
+        octaves: int = 4,
+        freq: float = 1.0,
+        seed: int = 0,
+        interpolation: str = 'bicubic',
+        mat_id: int = 2,
+    ) -> 'GridHeightFieldSDF':
+        xs = torch.linspace(float(x_range[0]), float(x_range[1]), int(nx), dtype=torch.float64)
+        ys = torch.linspace(float(y_range[0]), float(y_range[1]), int(ny), dtype=torch.float64)
+        gx, gy = torch.meshgrid(xs, ys, indexing='ij')
+        gen = torch.Generator(device='cpu').manual_seed(int(seed))
+        z = torch.zeros((int(nx), int(ny)), dtype=torch.float64)
+        amp_sum = 0.0
+        cur_f = 2.0 * math.pi * float(freq)
+        cur_a = 1.0
+        for _ in range(max(1, int(octaves))):
+            n_modes = 4
+            for _m in range(n_modes):
+                ang = float(torch.rand((), generator=gen).item()) * 2.0 * math.pi
+                ph = float(torch.rand((), generator=gen).item()) * 2.0 * math.pi
+                kx = cur_f * math.cos(ang)
+                ky = cur_f * math.sin(ang)
+                z = z + cur_a * torch.sin(kx * gx + ky * gy + ph)
+                amp_sum += cur_a
+            cur_f *= 2.0
+            cur_a *= 0.5
+        if amp_sum > 0.0:
+            z = z * (float(amplitude) / (0.65 * amp_sum))
+        return cls(z, x_range, y_range, interpolation=interpolation, mat_id=mat_id)
+
+    @classmethod
+    def from_stepping_stones(
+        cls,
+        nx: int,
+        ny: int,
+        x_range: tuple[float, float],
+        y_range: tuple[float, float],
+        *,
+        stone_size: float = 0.25,
+        gap_width: float = 0.12,
+        pit_depth: float = 0.25,
+        height_jitter: float = 0.03,
+        seed: int = 0,
+        mat_id: int = 0,
+    ) -> 'GridHeightFieldSDF':
+        xs = torch.linspace(float(x_range[0]), float(x_range[1]), int(nx), dtype=torch.float64)
+        ys = torch.linspace(float(y_range[0]), float(y_range[1]), int(ny), dtype=torch.float64)
+        gx, gy = torch.meshgrid(xs, ys, indexing='ij')
+        pitch = max(float(stone_size) + float(gap_width), 1e-6)
+        ix = torch.floor(gx / pitch).to(torch.long)
+        iy = torch.floor(gy / pitch).to(torch.long)
+        lx = gx - ix.to(torch.float64) * pitch
+        ly = gy - iy.to(torch.float64) * pitch
+        in_stone = (lx <= float(stone_size)) & (ly <= float(stone_size))
+        h = ((ix * 73856093 ^ iy * 19349663 ^ int(seed) * 83492791) & 0xFFFF).to(torch.float64) / 65535.0
+        stone_z = (2.0 * h - 1.0) * float(height_jitter)
+        z = torch.where(in_stone, stone_z, torch.full_like(stone_z, -abs(float(pit_depth))))
+        return cls(z, x_range, y_range, interpolation='bilinear', mat_id=mat_id)
+
+    @classmethod
+    def from_mjcf_hfield(
+        cls,
+        heights_norm: torch.Tensor,
+        size_4: Sequence[float],
+        pos: Sequence[float] = (0.0, 0.0, 0.0),
+        interpolation: str = 'bilinear',
+        mat_id: int = 0,
+    ) -> 'GridHeightFieldSDF':
+        """Construct from MuJoCo ``<hfield>`` (normalized elevations [0, 1], ``size=(rx, ry, z_top, z_base)``)."""
+        h = torch.as_tensor(heights_norm, dtype=torch.float64)
+        rx, ry, z_top = float(size_4[0]), float(size_4[1]), float(size_4[2])
+        px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+        return cls(
+            heights=h * z_top,
+            x_range=(px - rx, px + rx),
+            y_range=(py - ry, py + ry),
+            z_offset=pz,
+            interpolation=interpolation,
+            mat_id=mat_id,
+        )
+
+    def _get_device(self, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor | None]:
+        key = (device, dtype)
+        cached = self._dev_cache.get(key)
+        if cached is None:
+            h_d = self.heights.to(device=device, dtype=dtype)
+            m_d = self.mat_ids.to(device=device) if self.mat_ids is not None else None
+            cached = (h_d, m_d)
+            self._dev_cache[key] = cached
+        return cached
+
+    def query(self, pos: torch.Tensor) -> SDFQuery:
+        H, M_ids = self._get_device(pos.device, pos.dtype)
+        nx, ny = int(H.shape[0]), int(H.shape[1])
+        x0, x1 = self.x_range
+        y0, y1 = self.y_range
+        px, py, pz = pos[..., 0], pos[..., 1], pos[..., 2]
+        span_x = max(x1 - x0, 1e-12)
+        span_y = max(y1 - y0, 1e-12)
+        dx = span_x / float(nx - 1)
+        dy = span_y / float(ny - 1)
+        in_x = (px >= x0) & (px <= x1)
+        in_y = (py >= y0) & (py <= y1)
+        fx = ((px - x0) / span_x).clamp(0.0, 1.0) * float(nx - 1)
+        fy = ((py - y0) / span_y).clamp(0.0, 1.0) * float(ny - 1)
+        ix = fx.floor().to(torch.long).clamp(0, nx - 2)
+        iy = fy.floor().to(torch.long).clamp(0, ny - 2)
+        tx = fx - ix.to(pos.dtype)
+        ty = fy - iy.to(pos.dtype)
+
+        if self.interpolation == 'bilinear':
+            h00 = H[ix, iy]
+            h10 = H[ix + 1, iy]
+            h01 = H[ix, iy + 1]
+            h11 = H[ix + 1, iy + 1]
+            zh = (
+                (1.0 - tx) * (1.0 - ty) * h00
+                + tx * (1.0 - ty) * h10
+                + (1.0 - tx) * ty * h01
+                + tx * ty * h11
+            )
+            hx = ((1.0 - ty) * (h10 - h00) + ty * (h11 - h01)) / dx
+            hy = ((1.0 - tx) * (h01 - h00) + tx * (h11 - h10)) / dy
+        else:
+            tx2, tx3 = tx * tx, tx * tx * tx
+            ty2, ty3 = ty * ty, ty * ty * ty
+            wx = (
+                -0.5 * tx + tx2 - 0.5 * tx3,
+                1.0 - 2.5 * tx2 + 1.5 * tx3,
+                0.5 * tx + 2.0 * tx2 - 1.5 * tx3,
+                -0.5 * tx2 + 0.5 * tx3,
+            )
+            dwx = (
+                -0.5 + 2.0 * tx - 1.5 * tx2,
+                -5.0 * tx + 4.5 * tx2,
+                0.5 + 4.0 * tx - 4.5 * tx2,
+                -1.0 * tx + 1.5 * tx2,
+            )
+            wy = (
+                -0.5 * ty + ty2 - 0.5 * ty3,
+                1.0 - 2.5 * ty2 + 1.5 * ty3,
+                0.5 * ty + 2.0 * ty2 - 1.5 * ty3,
+                -0.5 * ty2 + 0.5 * ty3,
+            )
+            dwy = (
+                -0.5 + 2.0 * ty - 1.5 * ty2,
+                -5.0 * ty + 4.5 * ty2,
+                0.5 + 4.0 * ty - 4.5 * ty2,
+                -1.0 * ty + 1.5 * ty2,
+            )
+            zh = torch.zeros_like(px)
+            hx_raw = torch.zeros_like(px)
+            hy_raw = torch.zeros_like(px)
+            for a in range(4):
+                iax = (ix + (a - 1)).clamp(0, nx - 1)
+                for b in range(4):
+                    iby = (iy + (b - 1)).clamp(0, ny - 1)
+                    hab = H[iax, iby]
+                    zh = zh + (wx[a] * wy[b]) * hab
+                    hx_raw = hx_raw + (dwx[a] * wy[b]) * hab
+                    hy_raw = hy_raw + (wx[a] * dwy[b]) * hab
+            hx = hx_raw / dx
+            hy = hy_raw / dy
+
+        hx = torch.where(in_x, hx, torch.zeros_like(hx))
+        hy = torch.where(in_y, hy, torch.zeros_like(hy))
+        inv_n = torch.rsqrt(1.0 + hx * hx + hy * hy)
+        phi = (pz - (self.z_offset + zh)) * inv_n
+        normal = torch.stack((-hx * inv_n, -hy * inv_n, inv_n), dim=-1)
+        inv_tx = torch.rsqrt(1.0 + hx * hx)
+        tangent = torch.stack((inv_tx, torch.zeros_like(hx), hx * inv_tx), dim=-1)
+        arc_s = px
+        if M_ids is not None:
+            jmx = (fx + 0.5).floor().to(torch.long).clamp(0, nx - 1)
+            jmy = (fy + 0.5).floor().to(torch.long).clamp(0, ny - 1)
+            mat = M_ids[jmx, jmy]
+        else:
+            mat = torch.full(pos.shape[:-1], self.mat_id, device=pos.device, dtype=torch.long)
+        return SDFQuery(phi=phi, normal=normal, arc_s=arc_s, tangent=tangent, mat_id=mat)
+
+
 class SphereSDF(SDFPrimitive):
     """Exact sphere SDF (outside is free phi > 0 by default, or interior cavity when ``interior=True``)."""
 

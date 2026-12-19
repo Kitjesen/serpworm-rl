@@ -21,8 +21,8 @@ from serpworm.physics.rom_nvrtc import NvrtcModule, _NVRTC_PREAMBLE, _ptr_val, i
 
 __all__ = ['RomHyperCore', 'get_hyper_nvrtc_module', 'is_hyper_available']
 
-_HYPER_MODS: dict[int, NvrtcModule] = {}
-_LAST_CONST_TAG_BY_COUNT: dict[int, int] = {}
+_HYPER_MODS: dict[tuple[int, int, int], NvrtcModule] = {}
+_LAST_CONST_TAG_BY_COUNT: dict[tuple[int, int, int], int] = {}
 _NEXT_CONST_TAG: int = 0
 _SNAP_FLOATS = 28
 _HYPER_THREADS = 32
@@ -102,33 +102,43 @@ def _build_hyper_nvrtc_source(count: int = 5) -> str:
     )
 
 
-def get_hyper_nvrtc_module(count: int = 5) -> NvrtcModule:
+def get_hyper_nvrtc_module(count: int = 5, device: int | torch.device | None = None) -> NvrtcModule:
+    from serpworm.physics.rom_nvrtc import _current_ctx_id, _load_nvrtc_and_driver, _resolve_device_index
+
     c = int(count)
-    mod = _HYPER_MODS.get(c)
-    if mod is None:
-        src = _build_hyper_nvrtc_source(c)
-        mod = NvrtcModule(
-            src,
-            f'serpworm_rom_hyper_v2_c{c}_nvrtc',
-            extra_opts=('--use_fast_math', '--maxrregcount=128'),
-        )
-        core_kernels = (
-            'rom_hyper_pack_aos_to_soa',
-            'rom_hyper_unpack_soa_to_aos',
-            'rom_hyper_unpack_params_soa_to_aos',
-            'rom_hyper_advance_flat_kernel',
-            'rom_hyper_advance_general_kernel',
-        )
-        v8_kernels = (
-            'rom_hyper_policy_step_kernel',
-            'rom_hyper_eval_geom_clearance_soa_kernel',
-            'rom_hyper_post_step_soa_kernel',
-            'rom_hyper_selective_reset_v8_soa_kernel',
-        )
-        for kname in (core_kernels + v8_kernels if c == 5 else core_kernels):
-            mod.func(kname)
-        _HYPER_MODS[c] = mod
-    return mod
+    torch.cuda.init()
+    dev_idx = _resolve_device_index(device)
+    with torch.cuda.device(dev_idx):
+        _ = torch.empty(1, device=f'cuda:{dev_idx}')
+        _, cuda_dll = _load_nvrtc_and_driver()
+        ctx_id = _current_ctx_id(cuda_dll)
+        key = (c, dev_idx, ctx_id)
+        mod = _HYPER_MODS.get(key)
+        if mod is None:
+            src = _build_hyper_nvrtc_source(c)
+            mod = NvrtcModule(
+                src,
+                f'serpworm_rom_hyper_v2_c{c}_nvrtc',
+                extra_opts=('--use_fast_math', '--maxrregcount=128'),
+                device=dev_idx,
+            )
+            core_kernels = (
+                'rom_hyper_pack_aos_to_soa',
+                'rom_hyper_unpack_soa_to_aos',
+                'rom_hyper_unpack_params_soa_to_aos',
+                'rom_hyper_advance_flat_kernel',
+                'rom_hyper_advance_general_kernel',
+            )
+            v8_kernels = (
+                'rom_hyper_policy_step_kernel',
+                'rom_hyper_eval_geom_clearance_soa_kernel',
+                'rom_hyper_post_step_soa_kernel',
+                'rom_hyper_selective_reset_v8_soa_kernel',
+            )
+            for kname in (core_kernels + v8_kernels if c == 5 else core_kernels):
+                mod.func(kname)
+            _HYPER_MODS[key] = mod
+        return mod
 
 
 def _make_lazy_aos_property(name: str, is_param: bool):
@@ -185,7 +195,7 @@ class RomHyperCore(RomCore):
         kwargs.setdefault('_load_v1_ext', False)
         super().__init__(*args, **kwargs)
         self.plate_solver = 'rom_hyper'
-        self._hyper = get_hyper_nvrtc_module(self.count)
+        self._hyper = get_hyper_nvrtc_module(self.count, device=self.device)
 
         # Coalesced warp-aligned stride S = ceil(B / 32) * 32
         state_floats, param_floats = _hyper_layout_sizes(self.count)
@@ -225,9 +235,10 @@ class RomHyperCore(RomCore):
         self._upload_consts()
 
     def _upload_consts(self) -> None:
-        if _LAST_CONST_TAG_BY_COUNT.get(self.count) != self._const_tag:
+        key = (self.count, int(self._hyper.device_index), int(getattr(self._hyper, 'ctx_id', 0)))
+        if _LAST_CONST_TAG_BY_COUNT.get(key) != self._const_tag:
             self._hyper.copy_to_symbol_from_device('c_rom', self._rom_consts_packed)
-            _LAST_CONST_TAG_BY_COUNT[self.count] = self._const_tag
+            _LAST_CONST_TAG_BY_COUNT[key] = self._const_tag
 
     def _pack_aos_to_soa(self) -> None:
         B = self.batch
@@ -358,6 +369,7 @@ class RomHyperCore(RomCore):
             ctypes.c_float(float(self.rayleigh_alpha)),
             ctypes.c_int(1 if self.strip_node_contact else 0),
             ctypes.c_float(float(self.wheel_mass_kg)), ctypes.c_float(float(self.rom.L_rest)),
+            ctypes.c_float(float(self.wheel_radius)), ctypes.c_float(float(self.tendon_rest_base)),
             _ptr_val(self._st_soa), _ptr_val(self._pr_soa),
             _ptr_val(self._chol_ws), _ptr_val(self._scratch_ws),
             _ptr_val(self.failed),
@@ -448,6 +460,7 @@ class RomHyperCore(RomCore):
             ctypes.c_float(float(self.rayleigh_alpha)),
             ctypes.c_int(1 if self.strip_node_contact else 0),
             ctypes.c_float(float(self.wheel_mass_kg)), ctypes.c_float(float(self.rom.L_rest)),
+            ctypes.c_float(float(self.wheel_radius)), ctypes.c_float(float(self.tendon_rest_base)),
             _ptr_val(self._st_soa), _ptr_val(self._pr_soa),
             _ptr_val(self._chol_ws), _ptr_val(self._scratch_ws),
             _ptr_val(self.failed),

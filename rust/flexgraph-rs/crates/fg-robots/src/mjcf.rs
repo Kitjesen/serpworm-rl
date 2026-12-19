@@ -11,6 +11,8 @@ use fg_ir::{
     SolRefImp, SolverHints, SymmetryGroupSpec, TendonDriveMode, TendonEdgeSpec, TendonWaypoint,
 };
 use fg_math::{BeamMaterial, BeamSection, Mat3, Quat, Se3, Vec3};
+use fg_sdf::{GridHeightFieldSdf, HeightFieldInterp};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
@@ -693,13 +695,29 @@ impl MjcfBuilder {
                 .unwrap_or(self.defaults.joint_stiffness);
             let limited = jnode
                 .attr("limited")
-                .map(|v| v == "true" || v == "1")
+                .map(|v| {
+                    if v.eq_ignore_ascii_case("auto") {
+                        jnode.attr("range").is_some()
+                    } else {
+                        v == "true" || v == "1"
+                    }
+                })
                 .unwrap_or(self.defaults.joint_limited || jnode.attr("range").is_some());
             let limits = if limited {
                 if let Some(r_str) = jnode.attr("range") {
                     let rv = parse_f64_list(r_str, "joint.range")?;
-                    if rv.len() == 2 {
-                        let scale = if jtype == "slide" { 1.0 } else { self.angle_scale };
+                    let scale = if jtype == "slide" { 1.0 } else { self.angle_scale };
+                    if jtype == "ball" {
+                        // MuJoCo ball cone limits accept either a single max half-angle
+                        // (`range="max"`) or a pair (`range="min max"` with `max > min`).
+                        if rv.len() == 1 && rv[0].abs() > 0.0 {
+                            Some([0.0, rv[0].abs() * scale])
+                        } else if rv.len() == 2 && rv[1] > rv[0] {
+                            Some([rv[0] * scale, rv[1] * scale])
+                        } else {
+                            None
+                        }
+                    } else if rv.len() == 2 {
                         Some([rv[0] * scale, rv[1] * scale])
                     } else {
                         None
@@ -1216,4 +1234,752 @@ pub fn load_graph_from_mjcf_str(xml: &str) -> Result<RigidFlexGraph, RobotLoadEr
 pub fn load_graph_from_mjcf_file(path: impl AsRef<Path>) -> Result<RigidFlexGraph, RobotLoadError> {
     let xml = std::fs::read_to_string(path.as_ref())?;
     load_graph_from_mjcf_str(&xml)
+}
+
+// ============================================================================
+// Wave 1/2/3/6/10 MJCF Extensions (hfield, keyframe, contact, muscle, sensor)
+// ============================================================================
+
+/// Parsed MuJoCo `<asset><hfield .../>` elevation terrain asset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MjcfHfieldSpec {
+    pub name: String,
+    /// Number of elevation rows (`ny` along world Y).
+    pub nrow: usize,
+    /// Number of elevation columns (`nx` along world X).
+    pub ncol: usize,
+    /// MuJoCo hfield half-extents and vertical scale `[rx, ry, z_scale, base_z]`.
+    pub size: [f64; 4],
+    /// Optional external `.png` or `.hfield` file path.
+    pub file: Option<String>,
+    /// Optional raw inline elevation values (XML row-major order, `+y` to `-y`).
+    pub elevation: Option<Vec<f64>>,
+}
+
+impl MjcfHfieldSpec {
+    /// Return inline elevations normalized to `[0, 1]` (matching `importers.py`),
+    /// or `None` when no inline elevation data is present or `nrow * ncol == 0`.
+    pub fn normalized_elevation(&self) -> Option<Vec<f64>> {
+        let raw = self.elevation.as_ref()?;
+        let need = self.nrow.checked_mul(self.ncol)?;
+        if need == 0 || raw.len() < need {
+            return None;
+        }
+        let slice = &raw[..need];
+        let mut emin = f64::INFINITY;
+        let mut emax = f64::NEG_INFINITY;
+        for &v in slice {
+            if v < emin {
+                emin = v;
+            }
+            if v > emax {
+                emax = v;
+            }
+        }
+        let span = emax - emin;
+        if span > 1e-12 {
+            Some(slice.iter().map(|&v| (v - emin) / span).collect())
+        } else {
+            Some(vec![0.0; need])
+        }
+    }
+
+    /// Convert inline elevation data into a [`GridHeightFieldSdf`] placed at `pos`.
+    /// Returns `None` if inline elevation data is absent, `nrow < 2`, `ncol < 2`,
+    /// or horizontal half-extents are non-positive.
+    pub fn to_grid_heightfield(
+        &self,
+        pos: Vec3,
+        interp: HeightFieldInterp,
+        mat_id: usize,
+    ) -> Option<GridHeightFieldSdf> {
+        if self.nrow < 2 || self.ncol < 2 || self.size[0] <= 0.0 || self.size[1] <= 0.0 {
+            return None;
+        }
+        let norm = self.normalized_elevation()?;
+        Some(GridHeightFieldSdf::from_mjcf_hfield(
+            &norm,
+            self.nrow,
+            self.ncol,
+            self.size,
+            pos,
+            true,
+            interp,
+            mat_id,
+        ))
+    }
+}
+
+/// Parsed MuJoCo `<keyframe><key .../>` state snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MjcfKeyframe {
+    pub name: String,
+    pub time: f64,
+    pub qpos: Vec<f64>,
+    pub qvel: Vec<f64>,
+    pub ctrl: Vec<f64>,
+}
+
+/// Parsed MuJoCo `<contact><exclude body1=... body2=.../>` pair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MjcfContactExclude {
+    pub body1: String,
+    pub body2: String,
+}
+
+/// Parsed MuJoCo `<contact><pair .../>` explicit geom-pair contact override.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MjcfContactPair {
+    pub name: Option<String>,
+    pub geom1: String,
+    pub geom2: String,
+    pub condim: Option<u32>,
+    /// Optional friction array (MuJoCo supports 1 to 5 entries: tangent/spin/roll).
+    pub friction: Option<Vec<f64>>,
+    /// Typed impedance & reference acceleration parsed from `solref`/`solimp`.
+    pub solref_imp: Option<SolRefImp>,
+    /// Raw `solref` numeric values when specified.
+    pub solref: Option<Vec<f64>>,
+    /// Raw `solimp` numeric values when specified.
+    pub solimp: Option<Vec<f64>>,
+    pub margin: Option<f64>,
+    pub gap: Option<f64>,
+}
+
+/// Parsed MuJoCo `<actuator><muscle .../>` Hill-type muscle actuator specification.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MjcfMuscleActuator {
+    pub name: String,
+    pub joint: Option<String>,
+    pub tendon: Option<String>,
+    /// `[tau_act, tau_deact]` activation and deactivation time constants (s).
+    pub timeconst: [f64; 2],
+    /// Smooth activation/deactivation transition width (s).
+    pub tausmooth: f64,
+    /// Normalized operating muscle length range `[min, max]`.
+    pub range: [f64; 2],
+    /// Peak isometric force (N); `-1.0` enables automatic scaling via `scale`.
+    pub force: f64,
+    /// Automatic force scaling factor used when `force < 0`.
+    pub scale: f64,
+    /// Lower normalized length bound.
+    pub lmin: f64,
+    /// Upper normalized length bound.
+    pub lmax: f64,
+    /// Peak passive force multiplier.
+    pub fpmax: f64,
+    /// Peak eccentric force-velocity multiplier.
+    pub fvmax: f64,
+    /// Maximum normalized shortening velocity.
+    pub vmax: f64,
+    /// Actuator transmission gear ratio.
+    pub gear: f64,
+    /// Control input range `[min, max]`.
+    pub ctrlrange: [f64; 2],
+    /// Optional explicit actuator length range `[min, max]`.
+    pub lengthrange: Option<[f64; 2]>,
+}
+
+/// MuJoCo `<sensor>` tag classification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MjcfSensorKind {
+    Accelerometer,
+    Gyro,
+    Magnetometer,
+    Force,
+    Torque,
+    Jointpos,
+    Jointvel,
+    Framepos,
+    Framequat,
+    Framelinvel,
+    Frameangvel,
+    Touch,
+    /// Any additional MuJoCo sensor tag preserved verbatim.
+    Other(String),
+}
+
+impl MjcfSensorKind {
+    /// Classify an MJCF sensor XML element tag.
+    pub fn from_tag(tag: &str) -> Self {
+        match tag {
+            "accelerometer" => Self::Accelerometer,
+            "gyro" => Self::Gyro,
+            "magnetometer" => Self::Magnetometer,
+            "force" => Self::Force,
+            "torque" => Self::Torque,
+            "jointpos" => Self::Jointpos,
+            "jointvel" => Self::Jointvel,
+            "framepos" => Self::Framepos,
+            "framequat" => Self::Framequat,
+            "framelinvel" => Self::Framelinvel,
+            "frameangvel" => Self::Frameangvel,
+            "touch" => Self::Touch,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    /// Output vector dimension matching `flexgraph.assets_zoo.importers._SENSOR_DIMS`.
+    pub fn dim(&self) -> usize {
+        match self {
+            Self::Accelerometer
+            | Self::Gyro
+            | Self::Magnetometer
+            | Self::Force
+            | Self::Torque
+            | Self::Framepos
+            | Self::Framelinvel
+            | Self::Frameangvel => 3,
+            Self::Framequat => 4,
+            Self::Jointpos | Self::Jointvel | Self::Touch => 1,
+            Self::Other(t) => match t.as_str() {
+                "velocimeter" | "framexaxis" | "frameyaxis" | "framezaxis" | "framelinacc"
+                | "frameangacc" | "subtreecom" | "subtreelinvel" | "subtreeangmom"
+                | "ballangvel" => 3,
+                "ballquat" => 4,
+                _ => 1,
+            },
+        }
+    }
+}
+
+/// Parsed MuJoCo `<sensor>` element specification.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MjcfSensorSpec {
+    pub name: String,
+    pub kind: MjcfSensorKind,
+    /// Output channel dimension.
+    pub dim: usize,
+    pub site: Option<String>,
+    pub joint: Option<String>,
+    pub objtype: Option<String>,
+    pub objname: Option<String>,
+    pub actuator: Option<String>,
+    pub tendon: Option<String>,
+    pub noise: f64,
+    pub cutoff: f64,
+}
+
+/// Aggregated Wave 1/2/3/6/10 MJCF extension sections extracted without modifying the
+/// core [`RigidFlexGraph`] schema.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MjcfExtensions {
+    pub hfields: Vec<MjcfHfieldSpec>,
+    pub keyframes: Vec<MjcfKeyframe>,
+    pub contact_excludes: Vec<MjcfContactExclude>,
+    pub contact_pairs: Vec<MjcfContactPair>,
+    pub muscles: Vec<MjcfMuscleActuator>,
+    pub sensors: Vec<MjcfSensorSpec>,
+}
+
+fn attr_or_default<'a>(
+    node: &'a XmlNode,
+    def_node: Option<&'a XmlNode>,
+    tag: &str,
+    key: &str,
+) -> Option<&'a str> {
+    node.attr(key)
+        .or_else(|| def_node.and_then(|d| d.child(tag)).and_then(|c| c.attr(key)))
+}
+
+/// Parse optional Wave 1/2/3/6/10 MJCF extension sections (`<asset><hfield>`, `<keyframe>`,
+/// `<contact><exclude|pair>`, `<actuator><muscle>`, and `<sensor>`) from a `<mujoco>` XML string.
+///
+/// Reuses the crate's lightweight XML parser and `solref`/`solimp` conversion without changing
+/// the backwards-compatible [`load_graph_from_mjcf_str`] entry point.
+pub fn parse_mjcf_extensions(xml: &str) -> Result<MjcfExtensions, RobotLoadError> {
+    let root = parse_xml_str(xml)?;
+    if root.tag != "mujoco" {
+        return Err(RobotLoadError::Mjcf(format!(
+            "expected root <mujoco>, found <{}>",
+            root.tag
+        )));
+    }
+    let def_node = root.child("default");
+    let mut ext = MjcfExtensions::default();
+
+    // 1. <asset><hfield .../>
+    for asset in root.children_named("asset") {
+        for hnode in asset.children_named("hfield") {
+            let idx = ext.hfields.len();
+            let name = attr_or_default(hnode, def_node, "hfield", "name")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("hfield_{idx}"));
+            let nrow = attr_or_default(hnode, def_node, "hfield", "nrow")
+                .map(|s| parse_f64_ctx(s, "hfield.nrow"))
+                .transpose()?
+                .map(|v| v.round().max(0.0) as usize)
+                .unwrap_or(0);
+            let ncol = attr_or_default(hnode, def_node, "hfield", "ncol")
+                .map(|s| parse_f64_ctx(s, "hfield.ncol"))
+                .transpose()?
+                .map(|v| v.round().max(0.0) as usize)
+                .unwrap_or(0);
+            let mut size = [1.0, 1.0, 1.0, 0.1];
+            if let Some(s) = attr_or_default(hnode, def_node, "hfield", "size") {
+                let vals = parse_f64_list(s, "hfield.size")?;
+                let n = vals.len().min(4);
+                size[..n].copy_from_slice(&vals[..n]);
+            }
+            let file = attr_or_default(hnode, def_node, "hfield", "file").map(ToString::to_string);
+            let elevation = hnode
+                .attr("elevation")
+                .map(|s| parse_f64_list(s, "hfield.elevation"))
+                .transpose()?;
+            ext.hfields.push(MjcfHfieldSpec {
+                name,
+                nrow,
+                ncol,
+                size,
+                file,
+                elevation,
+            });
+        }
+    }
+
+    // 2. <keyframe><key .../>
+    for kf in root.children_named("keyframe") {
+        for knode in kf.children_named("key") {
+            let idx = ext.keyframes.len();
+            let name = knode
+                .attr("name")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("key_{idx}"));
+            let time = knode
+                .attr("time")
+                .map(|s| parse_f64_ctx(s, "keyframe.key.time"))
+                .transpose()?
+                .unwrap_or(0.0);
+            let qpos = knode
+                .attr("qpos")
+                .map(|s| parse_f64_list(s, "keyframe.key.qpos"))
+                .transpose()?
+                .unwrap_or_default();
+            let qvel = knode
+                .attr("qvel")
+                .map(|s| parse_f64_list(s, "keyframe.key.qvel"))
+                .transpose()?
+                .unwrap_or_default();
+            let ctrl = knode
+                .attr("ctrl")
+                .map(|s| parse_f64_list(s, "keyframe.key.ctrl"))
+                .transpose()?
+                .unwrap_or_default();
+            ext.keyframes.push(MjcfKeyframe {
+                name,
+                time,
+                qpos,
+                qvel,
+                ctrl,
+            });
+        }
+    }
+
+    // 3. <contact><exclude .../> and <pair .../>
+    for contact in root.children_named("contact") {
+        for child in &contact.children {
+            match child.tag.as_str() {
+                "exclude" => {
+                    let b1 = child.attr("body1").unwrap_or("").trim();
+                    let b2 = child.attr("body2").unwrap_or("").trim();
+                    if !b1.is_empty() && !b2.is_empty() {
+                        ext.contact_excludes.push(MjcfContactExclude {
+                            body1: b1.to_string(),
+                            body2: b2.to_string(),
+                        });
+                    }
+                }
+                "pair" => {
+                    let g1 = attr_or_default(child, def_node, "pair", "geom1")
+                        .unwrap_or("")
+                        .trim();
+                    let g2 = attr_or_default(child, def_node, "pair", "geom2")
+                        .unwrap_or("")
+                        .trim();
+                    if g1.is_empty() || g2.is_empty() {
+                        continue;
+                    }
+                    let name = child.attr("name").map(ToString::to_string);
+                    let condim = attr_or_default(child, def_node, "pair", "condim")
+                        .map(|s| parse_f64_ctx(s, "contact.pair.condim"))
+                        .transpose()?
+                        .map(|v| v.round().max(1.0) as u32);
+                    let friction = attr_or_default(child, def_node, "pair", "friction")
+                        .map(|s| parse_f64_list(s, "contact.pair.friction"))
+                        .transpose()?;
+                    let solref_attr = attr_or_default(child, def_node, "pair", "solref");
+                    let solimp_attr = attr_or_default(child, def_node, "pair", "solimp");
+                    let solref = solref_attr
+                        .map(|s| parse_f64_list(s, "contact.pair.solref"))
+                        .transpose()?;
+                    let solimp = solimp_attr
+                        .map(|s| parse_f64_list(s, "contact.pair.solimp"))
+                        .transpose()?;
+                    let solref_imp = parse_solref_imp_attrs(solref_attr, solimp_attr, None)?;
+                    let margin = attr_or_default(child, def_node, "pair", "margin")
+                        .map(|s| parse_f64_ctx(s, "contact.pair.margin"))
+                        .transpose()?;
+                    let gap = attr_or_default(child, def_node, "pair", "gap")
+                        .map(|s| parse_f64_ctx(s, "contact.pair.gap"))
+                        .transpose()?;
+                    ext.contact_pairs.push(MjcfContactPair {
+                        name,
+                        geom1: g1.to_string(),
+                        geom2: g2.to_string(),
+                        condim,
+                        friction,
+                        solref_imp,
+                        solref,
+                        solimp,
+                        margin,
+                        gap,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 4. <actuator><muscle .../>
+    for actuator in root.children_named("actuator") {
+        for mnode in actuator.children_named("muscle") {
+            let idx = ext.muscles.len();
+            let name = attr_or_default(mnode, def_node, "muscle", "name")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("muscle_{idx}"));
+            let joint = mnode.attr("joint").map(ToString::to_string);
+            let tendon = mnode.attr("tendon").map(ToString::to_string);
+
+            let tc_vals = attr_or_default(mnode, def_node, "muscle", "timeconst")
+                .map(|s| parse_f64_list(s, "actuator.muscle.timeconst"))
+                .transpose()?;
+            let mut timeconst = [0.01, 0.04];
+            if let Some(ref tc) = tc_vals {
+                let n = tc.len().min(2);
+                timeconst[..n].copy_from_slice(&tc[..n]);
+            }
+            let tausmooth = attr_or_default(mnode, def_node, "muscle", "tausmooth")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.tausmooth"))
+                .transpose()?
+                .unwrap_or_else(|| {
+                    tc_vals
+                        .as_ref()
+                        .and_then(|tc| tc.get(2).copied())
+                        .unwrap_or(0.0)
+                });
+
+            let mut range = [0.75, 1.05];
+            if let Some(s) = attr_or_default(mnode, def_node, "muscle", "range") {
+                let rv = parse_f64_list(s, "actuator.muscle.range")?;
+                let n = rv.len().min(2);
+                range[..n].copy_from_slice(&rv[..n]);
+            }
+            let force = attr_or_default(mnode, def_node, "muscle", "force")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.force"))
+                .transpose()?
+                .unwrap_or(-1.0);
+            let scale = attr_or_default(mnode, def_node, "muscle", "scale")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.scale"))
+                .transpose()?
+                .unwrap_or(200.0);
+            let lmin = attr_or_default(mnode, def_node, "muscle", "lmin")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.lmin"))
+                .transpose()?
+                .unwrap_or(0.5);
+            let lmax = attr_or_default(mnode, def_node, "muscle", "lmax")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.lmax"))
+                .transpose()?
+                .unwrap_or(1.6);
+            let fpmax = attr_or_default(mnode, def_node, "muscle", "fpmax")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.fpmax"))
+                .transpose()?
+                .unwrap_or(1.3);
+            let fvmax = attr_or_default(mnode, def_node, "muscle", "fvmax")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.fvmax"))
+                .transpose()?
+                .unwrap_or(1.2);
+            let vmax = attr_or_default(mnode, def_node, "muscle", "vmax")
+                .map(|s| parse_f64_ctx(s, "actuator.muscle.vmax"))
+                .transpose()?
+                .unwrap_or(1.5);
+            let gear = attr_or_default(mnode, def_node, "muscle", "gear")
+                .map(|s| parse_f64_list(s, "actuator.muscle.gear"))
+                .transpose()?
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1.0);
+            let mut ctrlrange = [0.0, 1.0];
+            if let Some(s) = attr_or_default(mnode, def_node, "muscle", "ctrlrange") {
+                let cr = parse_f64_list(s, "actuator.muscle.ctrlrange")?;
+                if cr.len() >= 2 {
+                    ctrlrange = [cr[0], cr[1]];
+                }
+            }
+            let lengthrange = attr_or_default(mnode, def_node, "muscle", "lengthrange")
+                .map(|s| parse_f64_list(s, "actuator.muscle.lengthrange"))
+                .transpose()?
+                .and_then(|lr| (lr.len() >= 2).then_some([lr[0], lr[1]]));
+
+            ext.muscles.push(MjcfMuscleActuator {
+                name,
+                joint,
+                tendon,
+                timeconst,
+                tausmooth,
+                range,
+                force,
+                scale,
+                lmin,
+                lmax,
+                fpmax,
+                fvmax,
+                vmax,
+                gear,
+                ctrlrange,
+                lengthrange,
+            });
+        }
+    }
+
+    // 5. <sensor>
+    for sensor_sec in root.children_named("sensor") {
+        for snode in &sensor_sec.children {
+            let idx = ext.sensors.len();
+            let kind = MjcfSensorKind::from_tag(&snode.tag);
+            let dim = kind.dim();
+            let name = snode
+                .attr("name")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{}_{idx}", snode.tag));
+            let site = snode.attr("site").map(ToString::to_string);
+            let joint = snode.attr("joint").map(ToString::to_string);
+            let objtype = snode.attr("objtype").map(ToString::to_string);
+            let objname = snode.attr("objname").map(ToString::to_string);
+            let actuator = snode.attr("actuator").map(ToString::to_string);
+            let tendon = snode.attr("tendon").map(ToString::to_string);
+            let noise = attr_or_default(snode, def_node, &snode.tag, "noise")
+                .map(|s| parse_f64_ctx(s, "sensor.noise"))
+                .transpose()?
+                .unwrap_or(0.0);
+            let cutoff = attr_or_default(snode, def_node, &snode.tag, "cutoff")
+                .map(|s| parse_f64_ctx(s, "sensor.cutoff"))
+                .transpose()?
+                .unwrap_or(0.0);
+            ext.sensors.push(MjcfSensorSpec {
+                name,
+                kind,
+                dim,
+                site,
+                joint,
+                objtype,
+                objname,
+                actuator,
+                tendon,
+                noise,
+                cutoff,
+            });
+        }
+    }
+
+    Ok(ext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fg_sdf::SdfField;
+
+    const FULL_EXT_XML: &str = r#"<mujoco model="wave_ext_test">
+      <compiler angle="degree"/>
+      <option timestep="0.002" gravity="0 0 -9.81"/>
+      <asset>
+        <hfield name="ramp" nrow="2" ncol="3" size="2.0 1.5 0.8 0.1"
+                elevation="0.0 0.5 1.0
+                           0.0 0.25 0.5"/>
+        <hfield name="external_map" nrow="128" ncol="128" size="5.0 5.0 1.2 0.2"
+                file="terrain.png"/>
+      </asset>
+      <worldbody>
+        <body name="torso" pos="0 0 0.5">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+          <geom name="torso_geom" type="box" size="0.1 0.1 0.05"/>
+          <site name="imu_site" pos="0 0 0"/>
+          <site name="foot_site" pos="0 0 -0.2"/>
+          <body name="shoulder_link" pos="0.1 0 0">
+            <joint name="shoulder_ball" type="ball" range="0 45" damping="0.05"/>
+            <geom name="shoulder_geom" type="sphere" size="0.04"/>
+            <body name="wrist_link" pos="0.15 0 0">
+              <joint name="wrist_ball" type="ball" range="30" limited="auto"/>
+              <geom name="wrist_geom" type="sphere" size="0.03"/>
+            </body>
+          </body>
+          <body name="arm" pos="0 0.1 0">
+            <joint name="elbow" type="hinge" axis="0 1 0" range="-90 90" damping="0.02"/>
+            <geom name="arm_geom" type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"/>
+            <body name="locked_tip" pos="0.2 0 0">
+              <joint name="tip_ball" type="ball" range="0 60" limited="false"/>
+              <geom name="tip_geom" type="sphere" size="0.02"/>
+            </body>
+          </body>
+        </body>
+      </worldbody>
+      <contact>
+        <exclude body1="torso" body2="arm"/>
+        <exclude body1="torso" body2="shoulder_link"/>
+        <pair name="foot_floor" geom1="arm_geom" geom2="torso_geom" condim="6"
+              friction="0.9 0.01 0.002" solref="0.015 0.9"
+              solimp="0.85 0.97 0.002 0.45 2.5" margin="0.003" gap="0.001"/>
+      </contact>
+      <actuator>
+        <muscle name="bicep" joint="elbow" timeconst="0.015 0.05" tausmooth="0.02"
+                range="0.7 1.1" force="250" scale="180" lmin="0.45" lmax="1.65"
+                fpmax="1.35" fvmax="1.25" vmax="1.8" gear="0.05" ctrlrange="0 1"
+                lengthrange="0.1 0.3"/>
+        <muscle name="cable_m" tendon="flex_t" timeconst="0.01 0.04 0.03"/>
+      </actuator>
+      <keyframe>
+        <key name="home" time="0.5" qpos="0 0 0.5 1 0 0 0 0.1"
+             qvel="0 0 0 0 0 0 0" ctrl="0.25 0.1"/>
+      </keyframe>
+      <sensor>
+        <accelerometer name="s_acc" site="imu_site" noise="0.01" cutoff="50"/>
+        <gyro name="s_gyro" site="imu_site" noise="0.005"/>
+        <magnetometer name="s_mag" site="imu_site"/>
+        <force name="s_frc" site="foot_site"/>
+        <torque name="s_trq" site="foot_site"/>
+        <jointpos name="s_jp" joint="elbow"/>
+        <jointvel name="s_jv" joint="elbow"/>
+        <framepos name="s_fp" objtype="body" objname="torso"/>
+        <framequat name="s_fq" objtype="body" objname="torso"/>
+        <framelinvel name="s_flv" objtype="body" objname="torso"/>
+        <frameangvel name="s_fav" objtype="body" objname="torso"/>
+        <touch name="s_touch" site="foot_site" noise="0.02"/>
+      </sensor>
+    </mujoco>"#;
+
+    #[test]
+    fn test_parse_mjcf_extensions_all_sections_and_serde() {
+        let ext = parse_mjcf_extensions(FULL_EXT_XML).expect("extensions must parse");
+
+        // 1. <asset><hfield>
+        assert_eq!(ext.hfields.len(), 2);
+        let hf = &ext.hfields[0];
+        assert_eq!(hf.name, "ramp");
+        assert_eq!((hf.nrow, hf.ncol), (2, 3));
+        assert_eq!(hf.size, [2.0, 1.5, 0.8, 0.1]);
+        assert!(hf.file.is_none());
+        let grid = hf
+            .to_grid_heightfield(Vec3::new(0.0, 0.0, 0.1), HeightFieldInterp::Bilinear, 0)
+            .expect("inline hfield converts to GridHeightFieldSdf");
+        assert!((grid.query(Vec3::new(2.0, 1.5, 0.9)).phi).abs() < 1e-12); // +x, +y -> 0.1 + 1.0 * 0.8
+        assert!((grid.sample_height_and_normal(2.0, -1.5).0 - 0.5).abs() < 1e-12); // +x, -y -> 0.1 + 0.5 * 0.8
+        assert_eq!(ext.hfields[1].file.as_deref(), Some("terrain.png"));
+        assert!(ext.hfields[1]
+            .to_grid_heightfield(Vec3::ZERO, HeightFieldInterp::Bilinear, 0)
+            .is_none());
+
+        // 2. <keyframe><key>
+        assert_eq!(ext.keyframes.len(), 1);
+        let k = &ext.keyframes[0];
+        assert_eq!(k.name, "home");
+        assert!((k.time - 0.5).abs() < 1e-12);
+        assert_eq!(k.qpos.len(), 8);
+        assert_eq!(k.qvel.len(), 7);
+        assert_eq!(k.ctrl, vec![0.25, 0.1]);
+
+        // 3. <contact><exclude> & <pair>
+        assert_eq!(ext.contact_excludes.len(), 2);
+        assert_eq!(ext.contact_excludes[0].body1, "torso");
+        assert_eq!(ext.contact_excludes[0].body2, "arm");
+        assert_eq!(ext.contact_pairs.len(), 1);
+        let p = &ext.contact_pairs[0];
+        assert_eq!(p.name.as_deref(), Some("foot_floor"));
+        assert_eq!(p.geom1, "arm_geom");
+        assert_eq!(p.geom2, "torso_geom");
+        assert_eq!(p.condim, Some(6));
+        assert_eq!(p.friction.as_deref(), Some(&[0.9, 0.01, 0.002][..]));
+        assert_eq!(p.margin, Some(0.003));
+        assert_eq!(p.gap, Some(0.001));
+        let sri = p.solref_imp.expect("pair solref_imp");
+        assert!((sri.timeconst - 0.015).abs() < 1e-12);
+        assert!((sri.dampratio - 0.9).abs() < 1e-12);
+        assert!((sri.dmin - 0.85).abs() < 1e-12);
+        assert!((sri.power - 2.5).abs() < 1e-12);
+
+        // 4. <actuator><muscle>
+        assert_eq!(ext.muscles.len(), 2);
+        let m0 = &ext.muscles[0];
+        assert_eq!(m0.name, "bicep");
+        assert_eq!(m0.joint.as_deref(), Some("elbow"));
+        assert!(m0.tendon.is_none());
+        assert_eq!(m0.timeconst, [0.015, 0.05]);
+        assert!((m0.tausmooth - 0.02).abs() < 1e-12);
+        assert_eq!(m0.range, [0.7, 1.1]);
+        assert!((m0.force - 250.0).abs() < 1e-12);
+        assert!((m0.scale - 180.0).abs() < 1e-12);
+        assert!((m0.lmin - 0.45).abs() < 1e-12);
+        assert!((m0.lmax - 1.65).abs() < 1e-12);
+        assert!((m0.fpmax - 1.35).abs() < 1e-12);
+        assert!((m0.fvmax - 1.25).abs() < 1e-12);
+        assert!((m0.vmax - 1.8).abs() < 1e-12);
+        assert!((m0.gear - 0.05).abs() < 1e-12);
+        assert_eq!(m0.lengthrange, Some([0.1, 0.3]));
+
+        let m1 = &ext.muscles[1];
+        assert_eq!(m1.tendon.as_deref(), Some("flex_t"));
+        assert_eq!(m1.timeconst, [0.01, 0.04]);
+        assert!((m1.tausmooth - 0.03).abs() < 1e-12);
+
+        // 5. <sensor>
+        assert_eq!(ext.sensors.len(), 12);
+        let expected: &[(MjcfSensorKind, usize)] = &[
+            (MjcfSensorKind::Accelerometer, 3),
+            (MjcfSensorKind::Gyro, 3),
+            (MjcfSensorKind::Magnetometer, 3),
+            (MjcfSensorKind::Force, 3),
+            (MjcfSensorKind::Torque, 3),
+            (MjcfSensorKind::Jointpos, 1),
+            (MjcfSensorKind::Jointvel, 1),
+            (MjcfSensorKind::Framepos, 3),
+            (MjcfSensorKind::Framequat, 4),
+            (MjcfSensorKind::Framelinvel, 3),
+            (MjcfSensorKind::Frameangvel, 3),
+            (MjcfSensorKind::Touch, 1),
+        ];
+        for (s, (ek, ed)) in ext.sensors.iter().zip(expected.iter()) {
+            assert_eq!(&s.kind, ek);
+            assert_eq!(s.dim, *ed);
+        }
+        assert!((ext.sensors[0].noise - 0.01).abs() < 1e-12);
+        assert!((ext.sensors[0].cutoff - 50.0).abs() < 1e-12);
+        assert_eq!(ext.sensors[5].joint.as_deref(), Some("elbow"));
+        assert_eq!(ext.sensors[8].objname.as_deref(), Some("torso"));
+        assert_eq!(ext.sensors[11].site.as_deref(), Some("foot_site"));
+
+        // Serde JSON round-trip
+        let json = serde_json::to_string(&ext).expect("serialize MjcfExtensions");
+        let round: MjcfExtensions = serde_json::from_str(&json).expect("deserialize MjcfExtensions");
+        assert_eq!(round, ext);
+    }
+
+    #[test]
+    fn test_ball_joint_cone_limits_and_backwards_compat() {
+        let g = load_graph_from_mjcf_str(FULL_EXT_XML).expect("load_graph_from_mjcf_str");
+        g.validate().expect("graph validates");
+
+        let shoulder = g.joints.iter().find(|j| j.name == "shoulder_ball").unwrap();
+        assert!(matches!(shoulder.joint_type, JointType::Spherical { .. }));
+        let s_lim = shoulder.limits.expect("pair cone limit");
+        assert!((s_lim[0]).abs() < 1e-12);
+        assert!((s_lim[1] - 45.0 * PI / 180.0).abs() < 1e-12);
+
+        let wrist = g.joints.iter().find(|j| j.name == "wrist_ball").unwrap();
+        let w_lim = wrist.limits.expect("single-value cone limit with limited=auto");
+        assert!((w_lim[0]).abs() < 1e-12);
+        assert!((w_lim[1] - 30.0 * PI / 180.0).abs() < 1e-12);
+
+        let tip = g.joints.iter().find(|j| j.name == "tip_ball").unwrap();
+        assert!(tip.limits.is_none(), "limited=false must suppress cone limit");
+    }
 }

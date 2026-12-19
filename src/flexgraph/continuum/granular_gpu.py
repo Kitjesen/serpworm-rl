@@ -189,10 +189,27 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     real_t nl[3] = {R(0.0), R(0.0), R(1.0)};
     real_t ql_surf[3] = {ql[0], ql[1], ql[2]};
     real_t pen = R(0.0);
-    // Tall directional wheel colliders (hz >= hx) use exact circular CAD wheel cylinder geometry
-    // (radius R_arc = hx, axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy), giving true
-    // circular tire-sand bearing pressure, natural low rolling drag, and zero artificial flat-ski bias.
-    if (box_h[2] >= box_h[0] && pl[2] < (-box_h[2] + box_h[0])) {
+    // Wheel cylinders (hz >= hx) use exact full circular CAD tire geometry (radius R_arc = hx,
+    // axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy) with zero upper wall plow.
+    // Cubic-equal half-extents (hx == hy == hz) signal an exact sphere collider (CY-15A omni casters).
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    if (is_sphere) {
+        real_t R_sph = box_h[0];
+        real_t d_c = r_sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
+        if (!r_isfinite(d_c) || d_c >= R_sph + r_i) return false;
+        if (d_c > EPS_PIVOT) {
+            real_t inv_dc = R(1.0) / d_c;
+            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        } else {
+            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+        }
+        ql_surf[0] = R_sph * nl[0];
+        ql_surf[1] = R_sph * nl[1];
+        ql_surf[2] = R_sph * nl[2];
+        pen = R_sph + r_i - d_c;
+    } else if (box_h[2] >= box_h[0]) {
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
         real_t cx_s = R(0.0);
@@ -225,7 +242,7 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
             real_t d_tread = -sd_xz;
             real_t d_side = -sd_y;
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-            if (d_tread <= d_side * R(1.8)) {
+            if (d_tread <= d_side) {
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
                 ql_surf[0] = cx_s + R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
                 pen = r_i + d_tread;
@@ -1721,9 +1738,40 @@ def _prepare_box_aniso_inputs(
     return 1, t
 
 
-def _generate_mpm_cuda_source(world: ComposableSDFWorld, use_fp64: bool) -> tuple[str, list[float]]:
+_MPM_MATERIAL_MODES: dict[str, int] = {
+    'drucker_prager': 0,
+    'snow': 1,
+    'von_mises': 2,
+    'fluid': 3,
+    'corotated': 4,
+}
+
+
+def _generate_mpm_cuda_source(
+    world: ComposableSDFWorld,
+    use_fp64: bool,
+    *,
+    mat_mode: int = 0,
+    snow_theta_c: float = 2.5e-2,
+    snow_theta_s: float = 7.5e-3,
+    snow_hardening: float = 10.0,
+    yield_stress_pa: float = 2500.0,
+    fluid_bulk: float = 20000.0,
+    fluid_gamma: float = 7.0,
+    fluid_visc: float = 0.05,
+) -> tuple[str, list[float]]:
     preamble, sdf_vals = _build_continuum_preamble(world, use_fp64)
-    body = _ANISO_OBB_CUDA_HELPER + r"""
+    mat_defs = (
+        f"\n#define MPM_MAT_MODE {int(mat_mode)}\n"
+        f"#define MPM_SNOW_THETA_C R({repr(float(snow_theta_c))})\n"
+        f"#define MPM_SNOW_THETA_S R({repr(float(snow_theta_s))})\n"
+        f"#define MPM_SNOW_HARDENING R({repr(float(snow_hardening))})\n"
+        f"#define MPM_YIELD_STRESS_PA R({repr(float(yield_stress_pa))})\n"
+        f"#define MPM_FLUID_BULK R({repr(float(fluid_bulk))})\n"
+        f"#define MPM_FLUID_GAMMA R({repr(float(fluid_gamma))})\n"
+        f"#define MPM_FLUID_VISC R({repr(float(fluid_visc))})\n"
+    )
+    body = _ANISO_OBB_CUDA_HELPER + mat_defs + r"""
 #if FG_USE_FP64
 #define r_log(x) log(x)
 #define r_floor_mpm(x) floor(x)
@@ -2009,6 +2057,157 @@ __device__ __forceinline__ void drucker_prager_step(
     }
 }
 
+// Shared multi-material constitutive stress & plastic return mapping helper for all dense/sparse MPM P2G kernels.
+// mat_mode: 0=drucker_prager, 1=snow (Stomakhin 2013), 2=von_mises (J2 Hencky), 3=fluid (Tait EOS), 4=corotated.
+__device__ __forceinline__ void mpm_eval_stress_return_device(
+    int mat_mode,
+    const real_t F_tr[9],
+    const real_t C_grad[9],
+    real_t mu, real_t lam,
+    real_t alpha_dp, real_t cohesion_c,
+    real_t snow_theta_c, real_t snow_theta_s, real_t snow_hardening,
+    real_t yield_stress_pa,
+    real_t fluid_bulk, real_t fluid_gamma, real_t fluid_visc,
+    real_t vc_in,
+    real_t* vc_out,
+    real_t F_out[9],
+    real_t tau_out[9],
+    int* diag_counters
+) {
+    if (mat_mode == 0) {
+        drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc_in, vc_out, F_out, tau_out, diag_counters);
+        return;
+    }
+
+    if (mat_mode == 3) {
+        // Weakly-compressible MPM fluid: scalar J_f + Tait/EOS pressure + Newtonian shear viscosity
+        real_t det_F = F_tr[0] * (F_tr[4] * F_tr[8] - F_tr[5] * F_tr[7])
+                     - F_tr[1] * (F_tr[3] * F_tr[8] - F_tr[5] * F_tr[6])
+                     + F_tr[2] * (F_tr[3] * F_tr[7] - F_tr[4] * F_tr[6]);
+        if (!r_isfinite(det_F)) det_F = R(1.0);
+        real_t J_f = r_clamp(det_F, R(0.2), R(5.0));
+        real_t s_iso = r_pow(J_f, R(1.0) / R(3.0));
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) F_out[k] = R(0.0);
+        F_out[0] = s_iso; F_out[4] = s_iso; F_out[8] = s_iso;
+        *vc_out = R(0.0);
+
+        real_t p = r_max(fluid_bulk * (r_pow(J_f, -fluid_gamma) - R(1.0)), R(0.0));
+        real_t visc_scale = J_f * fluid_visc;
+        real_t p_vol = -J_f * p;
+        tau_out[0] = p_vol + visc_scale * (C_grad[0] + C_grad[0]);
+        tau_out[1] = visc_scale * (C_grad[1] + C_grad[3]);
+        tau_out[2] = visc_scale * (C_grad[2] + C_grad[6]);
+        tau_out[3] = tau_out[1];
+        tau_out[4] = p_vol + visc_scale * (C_grad[4] + C_grad[4]);
+        tau_out[5] = visc_scale * (C_grad[5] + C_grad[7]);
+        tau_out[6] = tau_out[2];
+        tau_out[7] = tau_out[5];
+        tau_out[8] = p_vol + visc_scale * (C_grad[8] + C_grad[8]);
+        return;
+    }
+
+    real_t U[9], s[3], V[9];
+    svd3x3(F_tr, U, s, V);
+
+    if (mat_mode == 1 || mat_mode == 4) {
+        // Stomakhin et al. (2013) Snow MPM (mat_mode == 1) & Fixed-Corotated Hyperelastic (mat_mode == 4)
+        real_t sp[3] = {s[0], s[1], s[2]};
+        real_t mu_eff = mu;
+        real_t lam_eff = lam;
+        bool reconstruct_F = false;
+        if (mat_mode == 1) {
+            real_t s_min = r_max(R(1.0) - snow_theta_c, R(1e-4));
+            real_t s_max = r_max(R(1.0) + snow_theta_s, s_min);
+            bool clamped = false;
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                if (sp[k] < s_min || sp[k] > s_max) clamped = true;
+                sp[k] = r_clamp(sp[k], s_min, s_max);
+            }
+            if (clamped) atomic_inc_counter(diag_counters, 3);
+            real_t Jp_in = r_exp(r_clamp(vc_in, R(-2.3025850929940457), R(2.3025850929940457)));
+            real_t ratio = (r_max(s[0], R(1e-4)) / sp[0])
+                         * (r_max(s[1], R(1e-4)) / sp[1])
+                         * (r_max(s[2], R(1e-4)) / sp[2]);
+            real_t Jp_new = r_clamp(Jp_in * ratio, R(0.1), R(10.0));
+            *vc_out = r_log(Jp_new);
+            real_t hard = r_exp(r_clamp(snow_hardening * (R(1.0) - Jp_new), R(-5.0), R(5.0)));
+            mu_eff = mu * hard;
+            lam_eff = lam * hard;
+            reconstruct_F = true;
+        } else {
+            *vc_out = vc_in;
+        }
+
+        real_t J = sp[0] * sp[1] * sp[2];
+        real_t vol_term = lam_eff * (J - R(1.0)) * J;
+        real_t tk[3] = {
+            R(2.0) * mu_eff * (sp[0] - R(1.0)) * sp[0] + vol_term,
+            R(2.0) * mu_eff * (sp[1] - R(1.0)) * sp[1] + vol_term,
+            R(2.0) * mu_eff * (sp[2] - R(1.0)) * sp[2] + vol_term,
+        };
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                F_out[r * 3 + c] = reconstruct_F
+                    ? (U[r * 3 + 0] * sp[0] * V[c * 3 + 0]
+                     + U[r * 3 + 1] * sp[1] * V[c * 3 + 1]
+                     + U[r * 3 + 2] * sp[2] * V[c * 3 + 2])
+                    : F_tr[r * 3 + c];
+                tau_out[r * 3 + c] = U[r * 3 + 0] * tk[0] * U[c * 3 + 0]
+                                   + U[r * 3 + 1] * tk[1] * U[c * 3 + 1]
+                                   + U[r * 3 + 2] * tk[2] * U[c * 3 + 2];
+            }
+        }
+        return;
+    }
+
+    // mat_mode == 2: J2 Von Mises Hencky elastoplasticity (||2*mu*eps_dev||_F <= sqrt(2/3) * yield_stress_pa)
+    real_t e[3];
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        e[k] = r_log(r_clamp(s[k], R(0.1), R(10.0)));
+    }
+    real_t tr_e = e[0] + e[1] + e[2];
+    real_t mean_e = tr_e * (R(1.0) / R(3.0));
+    real_t e_dev[3] = {e[0] - mean_e, e[1] - mean_e, e[2] - mean_e};
+    real_t norm_dev = r_sqrt(e_dev[0] * e_dev[0] + e_dev[1] * e_dev[1] + e_dev[2] * e_dev[2]);
+    const real_t sqrt_2_3 = R(0.81649658092772603273);
+    real_t k_yield = sqrt_2_3 * yield_stress_pa / r_max(R(2.0) * mu, EPS_SAFE);
+    real_t dg = norm_dev - k_yield;
+    real_t ep[3] = {e[0], e[1], e[2]};
+    if (dg > R(0.0) && norm_dev > EPS_SAFE) {
+        real_t sc = dg / norm_dev;
+        ep[0] -= sc * e_dev[0];
+        ep[1] -= sc * e_dev[1];
+        ep[2] -= sc * e_dev[2];
+        atomic_inc_counter(diag_counters, 3);
+    }
+    *vc_out = R(0.0);
+
+    real_t sp[3] = {r_exp(ep[0]), r_exp(ep[1]), r_exp(ep[2])};
+    real_t tr_ep = ep[0] + ep[1] + ep[2];
+    real_t tk[3] = {
+        R(2.0) * mu * ep[0] + lam * tr_ep,
+        R(2.0) * mu * ep[1] + lam * tr_ep,
+        R(2.0) * mu * ep[2] + lam * tr_ep,
+    };
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            F_out[r * 3 + c] = U[r * 3 + 0] * sp[0] * V[c * 3 + 0]
+                             + U[r * 3 + 1] * sp[1] * V[c * 3 + 1]
+                             + U[r * 3 + 2] * sp[2] * V[c * 3 + 2];
+            tau_out[r * 3 + c] = U[r * 3 + 0] * tk[0] * U[c * 3 + 0]
+                               + U[r * 3 + 1] * tk[1] * U[c * 3 + 1]
+                               + U[r * 3 + 2] * tk[2] * U[c * 3 + 2];
+        }
+    }
+}
+
 extern "C" __global__ void mpm_clear_grid_kernel(
     int total_g,
     real_t* __restrict__ grid_m,
@@ -2066,7 +2265,12 @@ extern "C" __global__ void mpm_p2g_kernel(
 
     real_t F_new[9], tau[9];
     real_t vc_new = R(0.0);
-    drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+    mpm_eval_stress_return_device(
+        MPM_MAT_MODE, F_tr, Cp, mu, lam, alpha_dp, cohesion_c,
+        MPM_SNOW_THETA_C, MPM_SNOW_THETA_S, MPM_SNOW_HARDENING,
+        MPM_YIELD_STRESS_PA, MPM_FLUID_BULK, MPM_FLUID_GAMMA, MPM_FLUID_VISC,
+        vc[idx], &vc_new, F_new, tau, diag_counters
+    );
     vc[idx] = vc_new;
     #pragma unroll
     for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
@@ -2577,7 +2781,12 @@ extern "C" __global__ void mpm_g2p2g_kernel(
 
     real_t F_new[9], tau[9];
     real_t vc_new = R(0.0);
-    drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+    mpm_eval_stress_return_device(
+        MPM_MAT_MODE, F_tr, new_C, mu, lam, alpha_dp, cohesion_c,
+        MPM_SNOW_THETA_C, MPM_SNOW_THETA_S, MPM_SNOW_HARDENING,
+        MPM_YIELD_STRESS_PA, MPM_FLUID_BULK, MPM_FLUID_GAMMA, MPM_FLUID_VISC,
+        vc[idx], &vc_new, F_new, tau, diag_counters
+    );
     vc[idx] = vc_new;
     #pragma unroll
     for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
@@ -2828,7 +3037,12 @@ extern "C" __global__ void mpm_p2g_sparse_kernel(
             }
         }
         real_t F_new[9], tau[9], vc_new = R(0.0);
-        drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+        mpm_eval_stress_return_device(
+            MPM_MAT_MODE, F_tr, Cp, mu, lam, alpha_dp, cohesion_c,
+            MPM_SNOW_THETA_C, MPM_SNOW_THETA_S, MPM_SNOW_HARDENING,
+            MPM_YIELD_STRESS_PA, MPM_FLUID_BULK, MPM_FLUID_GAMMA, MPM_FLUID_VISC,
+            vc[idx], &vc_new, F_new, tau, diag_counters
+        );
         vc[idx] = vc_new;
         #pragma unroll
         for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
@@ -2963,7 +3177,12 @@ extern "C" __global__ void mpm_g2p2g_sparse_kernel(
             }
         }
         real_t F_new[9], tau[9], vc_new = R(0.0);
-        drucker_prager_step(F_tr, mu, lam, alpha_dp, cohesion_c, vc[idx], &vc_new, F_new, tau, diag_counters);
+        mpm_eval_stress_return_device(
+            MPM_MAT_MODE, F_tr, new_C, mu, lam, alpha_dp, cohesion_c,
+            MPM_SNOW_THETA_C, MPM_SNOW_THETA_S, MPM_SNOW_HARDENING,
+            MPM_YIELD_STRESS_PA, MPM_FLUID_BULK, MPM_FLUID_GAMMA, MPM_FLUID_VISC,
+            vc[idx], &vc_new, F_new, tau, diag_counters
+        );
         vc[idx] = vc_new;
         #pragma unroll
         for (int k = 0; k < 9; ++k) Fp[k] = F_new[k];
@@ -3423,7 +3642,25 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
         if (r_abs(pl[0]) < bh[0] && r_abs(pl[1]) < bh[1] && r_abs(pl[2]) < bh[2]) {
             bool inside_shape = true;
             real_t nl[3] = {R(0.0), R(0.0), R(0.0)};
-            if (bh[2] >= bh[0] && pl[2] < (-bh[2] + bh[0])) {
+            const bool is_sphere = (bh[0] > R(0.0))
+                && (r_abs(bh[0] - bh[1]) <= R(1e-6) * r_max(bh[0], R(1.0)))
+                && (r_abs(bh[0] - bh[2]) <= R(1e-6) * r_max(bh[0], R(1.0)));
+            if (is_sphere) {
+                real_t R_sph = bh[0];
+                real_t rho2 = pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2];
+                if (rho2 >= R_sph * R_sph) {
+                    inside_shape = false;
+                } else {
+                    real_t rho = r_sqrt(rho2);
+                    real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
+                    nl[0] = (rho > EPS_SAFE) ? (pl[0] * inv_r) : R(0.0);
+                    nl[1] = (rho > EPS_SAFE) ? (pl[1] * inv_r) : R(0.0);
+                    nl[2] = (rho > EPS_SAFE) ? (pl[2] * inv_r) : R(-1.0);
+                    pl[0] = (R_sph + R(1e-4)) * nl[0];
+                    pl[1] = (R_sph + R(1e-4)) * nl[1];
+                    pl[2] = (R_sph + R(1e-4)) * nl[2];
+                }
+            } else {
                 real_t R_arc = bh[0];
                 real_t z_ax = -bh[2] + R_arc;
                 real_t cx_s = R(0.0);
@@ -3434,7 +3671,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                 } else {
                     real_t d_tread = R_arc - rho;
                     real_t py_d = bh[1] - r_abs(pl[1]);
-                    if (d_tread <= py_d * R(1.5)) {
+                    if (d_tread <= py_d) {
                         real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
                         real_t rx_u = (rho > EPS_SAFE) ? (dx_c * inv_r) : R(0.0);
                         real_t rz_u = (rho > EPS_SAFE) ? (dz_c * inv_r) : R(-1.0);
@@ -3446,22 +3683,6 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                         pl[1] = sgn * (bh[1] + R(1e-4));
                         nl[1] = sgn;
                     }
-                }
-            } else {
-                real_t px_d = bh[0] - r_abs(pl[0]);
-                real_t py_d = bh[1] - r_abs(pl[1]);
-                real_t pz_d = pl[2] + bh[2];
-                if (py_d <= pz_d && py_d <= px_d) {
-                    real_t sgn = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[1] = sgn * (bh[1] + R(1e-4));
-                    nl[1] = sgn;
-                } else if (pz_d <= px_d) {
-                    pl[2] = -(bh[2] + R(1e-4));
-                    nl[2] = R(-1.0);
-                } else {
-                    real_t sgn = (pl[0] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[0] = sgn * (bh[0] + R(1e-4));
-                    nl[0] = sgn;
                 }
             }
             if (inside_shape) {
@@ -4616,10 +4837,13 @@ class GranularDemGpuSolver:
 # MlsMpmSoilGpuSolver: 3D MLS-MPM with Drucker-Prager Sand/Soil Plasticity
 # ---------------------------------------------------------------------------
 class MlsMpmSoilGpuSolver:
-    """Batched NVRTC GPU 3D MLS-MPM solver with Drucker-Prager sand/soil plasticity.
+    """Batched NVRTC GPU 3D MLS-MPM solver supporting multi-material constitutive models.
 
-    Implements P2G (with GPU 3x3 Jacobi SVD + Hencky Drucker-Prager yield surface
-    projection) -> Grid Gravity/SDF/Two-Way Coupling -> G2P on ``sm_120`` NVRTC.
+    Implements P2G (with GPU 3x3 Jacobi SVD + constitutive return mapping) ->
+    Grid Gravity/SDF/Two-Way Coupling -> G2P on ``sm_120`` NVRTC.
+    Supports ``'drucker_prager'`` (default soil/sand), ``'snow'`` (Stomakhin 2013),
+    ``'von_mises'`` (J2 metal/clay), ``'fluid'`` (weakly-compressible Tait EOS),
+    and ``'corotated'`` (fixed-corotated hyperelastic).
     Note: ``cohesion`` is Hencky volumetric log-strain ``c_eps = c_Pa * cot(phi) / K``;
     alternatively pass ``cohesion_pa`` in Pascals directly.
     """
@@ -4652,6 +4876,14 @@ class MlsMpmSoilGpuSolver:
         friction_angle_deg: float = 34.0,
         cohesion: float = 0.0,
         cohesion_pa: float | None = None,
+        material: str = 'drucker_prager',
+        snow_theta_c: float = 2.5e-2,
+        snow_theta_s: float = 7.5e-3,
+        snow_hardening: float = 10.0,
+        yield_stress_pa: float = 2500.0,
+        fluid_bulk: float = 20000.0,
+        fluid_gamma: float = 7.0,
+        fluid_visc: float = 0.05,
         particles_per_cell: float = 8.0,
         sdf_mu: float = 0.65,
         sdf_margin: float = 0.0,
@@ -4672,6 +4904,29 @@ class MlsMpmSoilGpuSolver:
             raise ValueError(f'dtype must be float32 or float64, got {dtype}')
         if not (-0.99 < float(poisson_ratio) < 0.499):
             raise ValueError(f'poisson_ratio must lie in (-0.99, 0.499), got {poisson_ratio}')
+        mat_key = str(material).strip().lower()
+        if mat_key not in _MPM_MATERIAL_MODES:
+            raise ValueError(
+                f'Unknown MPM material {material!r}; expected one of {tuple(_MPM_MATERIAL_MODES)}'
+            )
+        if not (0.0 <= float(snow_theta_c) < 0.99):
+            raise ValueError(f'snow_theta_c must lie in [0.0, 0.99), got {snow_theta_c}')
+        if float(snow_theta_s) < 0.0:
+            raise ValueError(f'snow_theta_s must be >= 0, got {snow_theta_s}')
+        if float(yield_stress_pa) < 0.0:
+            raise ValueError(f'yield_stress_pa must be >= 0, got {yield_stress_pa}')
+        if float(fluid_bulk) < 0.0 or float(fluid_gamma) <= 0.0 or float(fluid_visc) < 0.0:
+            raise ValueError('fluid_bulk >= 0, fluid_gamma > 0, fluid_visc >= 0 required')
+
+        self.material = mat_key
+        self.mat_mode = _MPM_MATERIAL_MODES[mat_key]
+        self.snow_theta_c = float(snow_theta_c)
+        self.snow_theta_s = float(snow_theta_s)
+        self.snow_hardening = float(snow_hardening)
+        self.yield_stress_pa = float(yield_stress_pa)
+        self.fluid_bulk = float(fluid_bulk)
+        self.fluid_gamma = float(fluid_gamma)
+        self.fluid_visc = float(fluid_visc)
 
         self.device = torch.device(device)
         if self.device.type != 'cuda':
@@ -4767,11 +5022,23 @@ class MlsMpmSoilGpuSolver:
             self.sort_particles_spatial()
 
         use_fp64 = self.dtype == torch.float64
-        src, sdf_vals = _generate_mpm_cuda_source(self.world, use_fp64)
+        src, sdf_vals = _generate_mpm_cuda_source(
+            self.world,
+            use_fp64,
+            mat_mode=self.mat_mode,
+            snow_theta_c=self.snow_theta_c,
+            snow_theta_s=self.snow_theta_s,
+            snow_hardening=self.snow_hardening,
+            yield_stress_pa=self.yield_stress_pa,
+            fluid_bulk=self.fluid_bulk,
+            fluid_gamma=self.fluid_gamma,
+            fluid_visc=self.fluid_visc,
+        )
         self._sdf_buf = torch.tensor(sdf_vals, device=self.device, dtype=self.dtype)
+        mod_prefix = f'fg_mpm_multi_v12_m{self.mat_mode}'
         self._mod = _compile_continuum_module(
             src,
-            'fg_mpm_dp_v11',
+            mod_prefix,
             use_fp64=use_fp64,
             kernel_names=(
                 'mpm_clear_grid_kernel',
@@ -4799,12 +5066,17 @@ class MlsMpmSoilGpuSolver:
                     dev_ord = int(self.device.index or 0)
                     self._rust_driver = RustMpmGpuDriver(
                         src,
-                        f'fg_mpm_dp_v11_{"f64" if use_fp64 else "f32"}',
+                        f'{mod_prefix}_{"f64" if use_fp64 else "f32"}',
                         is_fp64=use_fp64,
                         device_ordinal=dev_ord,
                     )
             except Exception:
                 self._rust_driver = None
+
+    @property
+    def Jp(self) -> torch.Tensor:
+        """Plastic volume determinant ``J_p = exp(vc)`` ``[B, N]`` (1.0 at rest)."""
+        return torch.exp(self.vc)
 
     @property
     def particle_pos(self) -> torch.Tensor:

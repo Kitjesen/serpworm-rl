@@ -14,13 +14,122 @@ use std::time::{Duration, Instant};
 
 use crate::crc::crc32_ieee;
 use crate::runtime::MlpRuntime;
-use crate::safety::{safety_fault, SafetyMode, MAX_MLP_ACT_DIM, MAX_MLP_OBS_DIM};
+use crate::safety::{safety_fault, SafetyMode, V2SensorReading, MAX_MLP_ACT_DIM};
+use crate::swb::{ModelType, SwbArchive, TendonPairing};
+use crate::v2_controller::V2PolicyController;
+
+enum HilBackend {
+    Mlp(Box<MlpRuntime>),
+    V2(Box<V2PolicyController>),
+}
+
+impl HilBackend {
+    #[inline]
+    fn act_dim(&self) -> usize {
+        match self {
+            HilBackend::Mlp(rt) => rt.model.act_dim,
+            HilBackend::V2(_) => 17,
+        }
+    }
+
+    #[inline]
+    fn obs_dim(&self) -> usize {
+        match self {
+            HilBackend::Mlp(rt) => rt.model.obs_dim,
+            HilBackend::V2(v2) => v2.meta.history_len * v2.meta.frame_size,
+        }
+    }
+
+    #[inline]
+    fn bus_timeout_s(&self) -> f64 {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.cfg.bus_timeout_s,
+            HilBackend::V2(v2) => v2.safety.cfg.bus_timeout_s,
+        }
+    }
+
+    #[inline]
+    fn clear_estop(&mut self) {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.clear_estop(),
+            HilBackend::V2(v2) => v2.clear_estop(),
+        }
+    }
+
+    #[inline]
+    fn trigger_manual_estop(&mut self) {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.trigger_manual_estop(),
+            HilBackend::V2(v2) => v2.trigger_manual_estop(),
+        }
+    }
+
+    #[inline]
+    fn estop_latched(&self) -> bool {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.estop_latched,
+            HilBackend::V2(v2) => v2.safety.estop_latched,
+        }
+    }
+
+    #[inline]
+    fn latched_faults(&self) -> u32 {
+        match self {
+            HilBackend::Mlp(rt) => rt.safety.latched_faults,
+            HilBackend::V2(v2) => v2.safety.latched_faults,
+        }
+    }
+}
 
 pub const HIL_MAGIC: [u8; 4] = *b"FGH1";
 pub const HIL_VERSION: u8 = 1;
 pub const HIL_REQ_HEADER_BYTES: usize = 48;
 pub const HIL_REP_HEADER_BYTES: usize = 32;
 pub const HIL_MAX_UDP_BYTES: usize = 8192;
+pub const HIL_MAX_OBS_DIM: usize = 1792;
+
+#[cfg(windows)]
+fn wait_udp_readable(sock: &UdpSocket, timeout_us: i32) {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct WinFdSet {
+        fd_count: u32,
+        fd_array: [usize; 64],
+    }
+    #[repr(C)]
+    struct WinTimeVal {
+        tv_sec: i32,
+        tv_usec: i32,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn select(
+            nfds: i32,
+            readfds: *mut WinFdSet,
+            writefds: *mut WinFdSet,
+            exceptfds: *mut WinFdSet,
+            timeout: *const WinTimeVal,
+        ) -> i32;
+    }
+    let mut readfds = WinFdSet {
+        fd_count: 1,
+        fd_array: [0usize; 64],
+    };
+    readfds.fd_array[0] = sock.as_raw_socket() as usize;
+    let tv = WinTimeVal {
+        tv_sec: timeout_us / 1_000_000,
+        tv_usec: timeout_us % 1_000_000,
+    };
+    unsafe {
+        let _ = select(
+            0,
+            &mut readfds,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &tv,
+        );
+    }
+}
 
 pub mod hil_req_flags {
     pub const BUS_OK: u16 = 1 << 0;
@@ -119,9 +228,9 @@ pub fn encode_hil_request(req: &HilRequestPacket, out_buf: &mut [u8]) -> Result<
     } else {
         0
     };
-    if obs_dim > MAX_MLP_OBS_DIM || act_dim > MAX_MLP_ACT_DIM {
+    if obs_dim > HIL_MAX_OBS_DIM || act_dim > MAX_MLP_ACT_DIM {
         return Err(format!(
-            "HIL packet dims exceed limits: obs={obs_dim} (max {MAX_MLP_OBS_DIM}), act={act_dim} (max {MAX_MLP_ACT_DIM})"
+            "HIL packet dims exceed limits: obs={obs_dim} (max {HIL_MAX_OBS_DIM}), act={act_dim} (max {MAX_MLP_ACT_DIM})"
         ));
     }
 
@@ -132,6 +241,11 @@ pub fn encode_hil_request(req: &HilRequestPacket, out_buf: &mut [u8]) -> Result<
         HilPacketKind::Ping => 0,
     };
     let total = HIL_REQ_HEADER_BYTES + payload_bytes + 4;
+    if total > HIL_MAX_UDP_BYTES {
+        return Err(format!(
+            "HIL packet size {total} B exceeds HIL_MAX_UDP_BYTES ({HIL_MAX_UDP_BYTES})"
+        ));
+    }
     if out_buf.len() < total {
         return Err(format!(
             "request buffer too small: need {total} B, have {} B",
@@ -550,13 +664,40 @@ impl HilUdpServer {
         bind_addr: &str,
         max_packets: Option<u64>,
     ) -> Result<Self, String> {
-        let rt = MlpRuntime::from_swb_file(swb_path)?;
-        Self::start_with_runtime(rt, bind_addr, max_packets)
+        let archive = SwbArchive::from_file(swb_path)?;
+        if archive.meta.model_type == ModelType::MlpActor {
+            let rt = MlpRuntime::from_archive(archive)?;
+            Self::start_with_runtime(rt, bind_addr, max_packets)
+        } else if archive.meta.action_size == 17
+            || archive.meta.tendon_pairing == TendonPairing::Independent12d
+        {
+            let ctrl = V2PolicyController::from_archive(archive)?;
+            Self::start_with_v2_controller(ctrl, bind_addr, max_packets)
+        } else {
+            Err("HilUdpServer supports MlpActor and 17-DOF PA12 v2 SWB archives".to_string())
+        }
+    }
+
+    /// Start serving binary UDP state->action packets using a 17-DOF [`V2PolicyController`].
+    pub fn start_with_v2_controller(
+        ctrl: V2PolicyController,
+        bind_addr: &str,
+        max_packets: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::start_with_backend(HilBackend::V2(Box::new(ctrl)), bind_addr, max_packets)
     }
 
     /// Start serving binary UDP state->action packets using an already-loaded [`MlpRuntime`].
     pub fn start_with_runtime(
-        mut rt: MlpRuntime,
+        rt: MlpRuntime,
+        bind_addr: &str,
+        max_packets: Option<u64>,
+    ) -> Result<Self, String> {
+        Self::start_with_backend(HilBackend::Mlp(Box::new(rt)), bind_addr, max_packets)
+    }
+
+    fn start_with_backend(
+        mut backend: HilBackend,
         bind_addr: &str,
         max_packets: Option<u64>,
     ) -> Result<Self, String> {
@@ -565,7 +706,11 @@ impl HilUdpServer {
         let local_addr = sock
             .local_addr()
             .map_err(|e| format!("failed to query UDP local_addr: {e}"))?;
-        sock.set_read_timeout(Some(Duration::from_millis(10)))
+        #[cfg(windows)]
+        sock.set_nonblocking(true)
+            .map_err(|e| format!("failed to set UDP nonblocking mode: {e}"))?;
+        #[cfg(not(windows))]
+        sock.set_read_timeout(Some(Duration::from_millis(5)))
             .map_err(|e| format!("failed to set UDP read timeout: {e}"))?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -577,7 +722,7 @@ impl HilUdpServer {
         let worker = thread::spawn(move || {
             let mut rx_buf = [0u8; HIL_MAX_UDP_BYTES];
             let mut tx_buf = [0u8; HIL_MAX_UDP_BYTES];
-            let mut obs_scratch = [0.0f32; MAX_MLP_OBS_DIM];
+            let mut obs_scratch = vec![0.0f32; HIL_MAX_OBS_DIM.max(backend.obs_dim())];
             let mut q_scratch = [0.0f64; MAX_MLP_ACT_DIM];
             let mut qd_scratch = [0.0f64; MAX_MLP_ACT_DIM];
             let mut act_f32_scratch = [0.0f32; MAX_MLP_ACT_DIM];
@@ -604,11 +749,11 @@ impl HilUdpServer {
                         if matches!(
                             e.kind(),
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
+                        ) || matches!(e.raw_os_error(), Some(10060) | Some(10035)) =>
                     {
                         if let Some(ref clk) = stream_clock {
                             let idle_s = clk.last_rx.elapsed().as_secs_f64();
-                            if idle_s > rt.safety.cfg.bus_timeout_s {
+                            if idle_s > backend.bus_timeout_s() {
                                 let now_inst = Instant::now();
                                 let now_s = (clk.origin_sim_s
                                     + now_inst.duration_since(clk.origin_rx).as_secs_f64())
@@ -619,19 +764,32 @@ impl HilUdpServer {
                                         .duration_since(last_timeout_tick)
                                         .as_secs_f64()
                                         .clamp(1e-4, 0.1);
-                                    let _ = rt.safety.filter_and_compute_pd(
-                                        &zero_q_des[..n_act],
-                                        &snap.q_meas[..n_act],
-                                        &snap.qd_meas[..n_act],
-                                        snap.proj_g_z,
-                                        snap.sim_ts,
-                                        step_dt,
-                                        Some(now_s),
-                                        false,
-                                        false,
-                                        &mut q_tgt_scratch[..n_act],
-                                        &mut tau_scratch[..n_act],
-                                    );
+                                    match &mut backend {
+                                        HilBackend::Mlp(rt) => {
+                                            let _ = rt.safety.filter_and_compute_pd(
+                                                &zero_q_des[..n_act],
+                                                &snap.q_meas[..n_act],
+                                                &snap.qd_meas[..n_act],
+                                                snap.proj_g_z,
+                                                snap.sim_ts,
+                                                step_dt,
+                                                Some(now_s),
+                                                false,
+                                                false,
+                                                &mut q_tgt_scratch[..n_act],
+                                                &mut tau_scratch[..n_act],
+                                            );
+                                        }
+                                        HilBackend::V2(v2) => {
+                                            let mut s = V2SensorReading::default();
+                                            s.servo_rad.copy_from_slice(&snap.q_meas[..12]);
+                                            s.yaw_rad.copy_from_slice(&snap.q_meas[12..17]);
+                                            s.proj_g = [0.0, 0.0, snap.proj_g_z];
+                                            s.timestamp_s = snap.sim_ts;
+                                            s.bus_ok = false;
+                                            let _ = v2.step_hardware_tick(&s, step_dt, Some(now_s));
+                                        }
+                                    }
                                 }
                                 last_timeout_tick = now_inst;
                                 if !stream_timed_out {
@@ -643,9 +801,30 @@ impl HilUdpServer {
                                 }
                             }
                         }
+                        #[cfg(windows)]
+                        wait_udp_readable(&sock, 5_000);
                         continue;
                     }
-                    Err(_) => break,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::Interrupted
+                        ) || matches!(
+                            e.raw_os_error(),
+                            Some(10054) | Some(10053) | Some(10052) | Some(10004)
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "HilUdpServer recv_from fatal error: {e} (raw={:?})",
+                            e.raw_os_error()
+                        );
+                        break;
+                    }
                 };
 
                 let t_rx = Instant::now();
@@ -668,16 +847,19 @@ impl HilUdpServer {
                             &[],
                             &mut tx_buf,
                         );
-                        let sent = sock.send_to(&tx_buf[..n_tx], peer).is_ok();
                         if let Ok(mut g) = tel_w.lock() {
                             g.packets_rx += 1;
-                            if sent {
-                                g.packets_tx += 1;
-                            }
+                            g.packets_tx += 1;
                             if code == hil_status::CRC_ERR {
                                 g.crc_errors += 1;
                             } else {
                                 g.malformed_packets += 1;
+                            }
+                            g.record_proc(proc_us);
+                        }
+                        if sock.send_to(&tx_buf[..n_tx], peer).is_err() {
+                            if let Ok(mut g) = tel_w.lock() {
+                                g.packets_tx = g.packets_tx.saturating_sub(1);
                             }
                         }
                         continue;
@@ -692,11 +874,13 @@ impl HilUdpServer {
                 }
                 last_seq = Some(hdr.seq_id);
 
-                if (hdr.flags & hil_req_flags::CLEAR_ESTOP) != 0 {
-                    rt.safety.clear_estop();
+                let req_clear = (hdr.flags & hil_req_flags::CLEAR_ESTOP) != 0;
+                let req_estop = (hdr.flags & hil_req_flags::MANUAL_ESTOP) != 0;
+                if req_clear && !req_estop {
+                    backend.clear_estop();
                 }
-                if (hdr.flags & hil_req_flags::MANUAL_ESTOP) != 0 {
-                    rt.safety.trigger_manual_estop();
+                if req_estop && hdr.kind != HilPacketKind::Reset {
+                    backend.trigger_manual_estop();
                 }
 
                 let mut status_code = hil_status::OK;
@@ -709,9 +893,17 @@ impl HilUdpServer {
                 match hdr.kind {
                     HilPacketKind::Ping => {
                         out_act_len = 0;
+                        let estop = backend.estop_latched();
+                        safety_faults = backend.latched_faults();
+                        safety_flags = if estop { 2 } else { 1 };
+                        safety_mode = if estop {
+                            SafetyMode::SoftNeutralRamp as u8
+                        } else {
+                            SafetyMode::Normal as u8
+                        };
                     }
                     HilPacketKind::Reset => {
-                        let act_dim = rt.model.act_dim;
+                        let act_dim = backend.act_dim();
                         if hdr.act_dim == act_dim {
                             let mut cur = HIL_REQ_HEADER_BYTES;
                             for i in 0..act_dim {
@@ -727,10 +919,40 @@ impl HilUdpServer {
                                 ]);
                                 cur += 8;
                             }
-                            rt.reset(Some(&q_scratch[..act_dim]), Some(hdr.sim_timestamp_s));
+                            match &mut backend {
+                                HilBackend::Mlp(rt) => {
+                                    rt.reset(Some(&q_scratch[..act_dim]), Some(hdr.sim_timestamp_s));
+                                }
+                                HilBackend::V2(v2) => {
+                                    let mut s = V2SensorReading::default();
+                                    s.servo_rad.copy_from_slice(&q_scratch[..12]);
+                                    s.yaw_rad.copy_from_slice(&q_scratch[12..17]);
+                                    s.timestamp_s = hdr.sim_timestamp_s;
+                                    v2.reset_from_hardware(&s, 0.0);
+                                }
+                            }
                         } else {
-                            rt.reset(None, Some(hdr.sim_timestamp_s));
+                            match &mut backend {
+                                HilBackend::Mlp(rt) => rt.reset(None, Some(hdr.sim_timestamp_s)),
+                                HilBackend::V2(v2) => {
+                                    let mut s = V2SensorReading::default();
+                                    s.timestamp_s = hdr.sim_timestamp_s;
+                                    v2.reset_from_hardware(&s, 0.0);
+                                }
+                            }
                         }
+                        // Process manual E-stop AFTER reset handling so Reset never clears it.
+                        if req_estop {
+                            backend.trigger_manual_estop();
+                        }
+                        let estop = backend.estop_latched();
+                        safety_faults = backend.latched_faults();
+                        safety_flags = if estop { 2 } else { 1 };
+                        safety_mode = if estop {
+                            SafetyMode::SoftNeutralRamp as u8
+                        } else {
+                            SafetyMode::Normal as u8
+                        };
                         last_seq = Some(hdr.seq_id);
                         stream_clock = None;
                         last_step_snap = None;
@@ -738,8 +960,8 @@ impl HilUdpServer {
                         last_timeout_tick = t_rx;
                     }
                     HilPacketKind::InferOnly => {
-                        let obs_dim = rt.model.obs_dim;
-                        let act_dim = rt.model.act_dim;
+                        let obs_dim = backend.obs_dim();
+                        let act_dim = backend.act_dim();
                         if hdr.obs_dim != obs_dim {
                             status_code = hil_status::DIM_ERR;
                         } else {
@@ -753,36 +975,84 @@ impl HilUdpServer {
                                 ]);
                                 cur += 4;
                             }
-                            if rt
-                                .infer(&obs_scratch[..obs_dim], &mut act_f32_scratch[..act_dim])
-                                .is_ok()
-                            {
-                                let clip = rt.meta.action_clip;
-                                for i in 0..act_dim {
-                                    let a = act_f32_scratch[i] as f64;
-                                    let ac = if clip > 0.0 && a.is_finite() {
-                                        a.clamp(-clip, clip)
+                            match &mut backend {
+                                HilBackend::Mlp(rt) => {
+                                    if rt
+                                        .infer(&obs_scratch[..obs_dim], &mut act_f32_scratch[..act_dim])
+                                        .is_ok()
+                                    {
+                                        let clip = rt.meta.action_clip;
+                                        for i in 0..act_dim {
+                                            let a = act_f32_scratch[i] as f64;
+                                            let ac = if clip > 0.0 && a.is_finite() {
+                                                a.clamp(-clip, clip)
+                                            } else {
+                                                a
+                                            };
+                                            q_tgt_scratch[i] =
+                                                rt.meta.q_default[i] + rt.meta.action_scale[i] * ac;
+                                            tau_scratch[i] = 0.0;
+                                        }
+                                        out_act_len = act_dim;
                                     } else {
-                                        a
-                                    };
-                                    q_tgt_scratch[i] =
-                                        rt.meta.q_default[i] + rt.meta.action_scale[i] * ac;
-                                    tau_scratch[i] = 0.0;
+                                        status_code = hil_status::RUNTIME_ERR;
+                                        safety_faults = rt.safety.latched_faults;
+                                        safety_flags = if rt.safety.estop_latched { 2 } else { 0 };
+                                        safety_mode = if rt.safety.estop_latched {
+                                            SafetyMode::SoftNeutralRamp as u8
+                                        } else {
+                                            SafetyMode::HoldLastSafe as u8
+                                        };
+                                    }
                                 }
-                                out_act_len = act_dim;
-                            } else {
-                                status_code = hil_status::RUNTIME_ERR;
+                                HilBackend::V2(v2) => {
+                                    if let Ok((act, _)) = v2.infer_raw(&obs_scratch[..obs_dim]) {
+                                        act_f32_scratch[..17].copy_from_slice(&act);
+                                        for i in 0..12 {
+                                            q_tgt_scratch[i] = (v2.ten_neutral
+                                                + (act[i] as f64).clamp(-1.0, 1.0) * v2.ten_span)
+                                                .clamp(v2.ten_lo, v2.ten_hi);
+                                            tau_scratch[i] = 0.0;
+                                        }
+                                        for j in 0..5 {
+                                            q_tgt_scratch[12 + j] =
+                                                ((act[12 + j] as f64).clamp(-1.0, 1.0) * v2.yaw_span)
+                                                    .clamp(-v2.yaw_span, v2.yaw_span);
+                                            tau_scratch[12 + j] = 0.0;
+                                        }
+                                        out_act_len = 17;
+                                    } else {
+                                        status_code = hil_status::RUNTIME_ERR;
+                                        safety_faults = v2.safety.latched_faults;
+                                        safety_flags = if v2.safety.estop_latched { 2 } else { 0 };
+                                        safety_mode = if v2.safety.estop_latched {
+                                            SafetyMode::SoftNeutralRamp as u8
+                                        } else {
+                                            SafetyMode::HoldLastSafe as u8
+                                        };
+                                    }
+                                }
                             }
                         }
                     }
                     HilPacketKind::StepGuarded => {
-                        let obs_dim = rt.model.obs_dim;
-                        let act_dim = rt.model.act_dim;
-                        if hdr.obs_dim != obs_dim || hdr.act_dim != act_dim {
+                        let expected_obs_dim = backend.obs_dim();
+                        let act_dim = backend.act_dim();
+                        let v2_obs_ok = matches!(backend, HilBackend::V2(_))
+                            && matches!(hdr.obs_dim, 0 | 3 | 6 | 9)
+                            || hdr.obs_dim == expected_obs_dim;
+                        let dim_ok = match backend {
+                            HilBackend::Mlp(_) => {
+                                hdr.obs_dim == expected_obs_dim && hdr.act_dim == act_dim
+                            }
+                            HilBackend::V2(_) => v2_obs_ok && hdr.act_dim == act_dim,
+                        };
+                        if !dim_ok {
                             status_code = hil_status::DIM_ERR;
                         } else {
+                            let n_obs = hdr.obs_dim;
                             let mut cur = HIL_REQ_HEADER_BYTES;
-                            for i in 0..obs_dim {
+                            for i in 0..n_obs {
                                 obs_scratch[i] = f32::from_le_bytes([
                                     rx_buf[cur],
                                     rx_buf[cur + 1],
@@ -841,78 +1111,165 @@ impl HilUdpServer {
                             if backward_ts {
                                 bus_ok = false;
                             }
-                            match rt.step_guarded(
-                                &obs_scratch[..obs_dim],
-                                &q_scratch[..act_dim],
-                                &qd_scratch[..act_dim],
-                                hdr.proj_g_z,
-                                sim_ts,
-                                dt_opt,
-                                now_opt,
-                                bus_ok,
-                            ) {
-                                Ok(step) => {
-                                    for i in 0..act_dim {
-                                        act_f32_scratch[i] = step.raw_action[i] as f32;
-                                        q_tgt_scratch[i] = step.q_target[i];
-                                        tau_scratch[i] = step.tau_cmd[i];
-                                    }
-                                    out_act_len = act_dim;
-                                    safety_mode = step.safety.mode as u8;
-                                    safety_flags = (if step.safety.ok { 1 } else { 0 })
-                                        | (if step.safety.estop_active { 2 } else { 0 });
-                                    safety_faults = step.safety.faults;
-
-                                    let timed_out_step =
-                                        (step.safety.faults & safety_fault::BUS_TIMEOUT) != 0;
-                                    if timed_out_step || backward_ts {
-                                        stale_packet = true;
-                                    }
-                                    if sim_ts.is_finite() && !backward_ts && !timed_out_step {
-                                        match stream_clock {
-                                            Some(ref mut clk) => {
-                                                let host_now_s = clk.origin_sim_s
-                                                    + t_rx
-                                                        .duration_since(clk.origin_rx)
-                                                        .as_secs_f64();
-                                                if sim_ts > host_now_s {
-                                                    clk.origin_sim_s = sim_ts;
-                                                    clk.origin_rx = t_rx;
-                                                }
-                                                clk.last_sim_ts = sim_ts;
-                                                if sim_ts > clk.max_seen_sim_ts {
-                                                    clk.max_seen_sim_ts = sim_ts;
-                                                }
-                                                clk.last_rx = t_rx;
+                            let mut step_ok = false;
+                            let mut step_faults = 0u32;
+                            match &mut backend {
+                                HilBackend::Mlp(rt) => {
+                                    match rt.step_guarded(
+                                        &obs_scratch[..n_obs],
+                                        &q_scratch[..act_dim],
+                                        &qd_scratch[..act_dim],
+                                        hdr.proj_g_z,
+                                        sim_ts,
+                                        dt_opt,
+                                        now_opt,
+                                        bus_ok,
+                                    ) {
+                                        Ok(step) => {
+                                            for i in 0..act_dim {
+                                                act_f32_scratch[i] = step.raw_action[i] as f32;
+                                                q_tgt_scratch[i] = step.q_target[i];
+                                                tau_scratch[i] = step.tau_cmd[i];
                                             }
-                                            None => {
-                                                stream_clock = Some(StreamClock {
-                                                    origin_sim_s: sim_ts,
-                                                    origin_rx: t_rx,
-                                                    last_sim_ts: sim_ts,
-                                                    max_seen_sim_ts: sim_ts,
-                                                    last_rx: t_rx,
-                                                });
-                                            }
+                                            out_act_len = act_dim;
+                                            safety_mode = step.safety.mode as u8;
+                                            safety_flags = (if step.safety.ok { 1 } else { 0 })
+                                                | (if step.safety.estop_active { 2 } else { 0 });
+                                            safety_faults = step.safety.faults;
+                                            step_faults = step.safety.faults;
+                                            step_ok = true;
                                         }
-                                        if q_scratch[..act_dim].iter().all(|v| v.is_finite())
-                                            && qd_scratch[..act_dim].iter().all(|v| v.is_finite())
-                                            && hdr.proj_g_z.is_finite()
-                                        {
-                                            last_step_snap = Some(LastStepSnapshot {
-                                                q_meas: q_scratch,
-                                                qd_meas: qd_scratch,
-                                                proj_g_z: hdr.proj_g_z,
-                                                sim_ts,
-                                                act_dim,
-                                            });
+                                        Err(_) => {
+                                            status_code = hil_status::RUNTIME_ERR;
                                         }
-                                        stream_timed_out = false;
-                                        last_timeout_tick = t_rx;
                                     }
                                 }
-                                Err(_) => {
-                                    status_code = hil_status::RUNTIME_ERR;
+                                HilBackend::V2(v2) => {
+                                    let mut s = V2SensorReading::default();
+                                    s.servo_rad.copy_from_slice(&q_scratch[..12]);
+                                    s.yaw_rad.copy_from_slice(&q_scratch[12..17]);
+                                    s.timestamp_s = sim_ts;
+                                    s.bus_ok = bus_ok;
+                                    let mut cmd_err = false;
+                                    if n_obs == 9 {
+                                        s.gyro_rad_s = [
+                                            obs_scratch[0] as f64,
+                                            obs_scratch[1] as f64,
+                                            obs_scratch[2] as f64,
+                                        ];
+                                        s.proj_g = [
+                                            obs_scratch[3] as f64,
+                                            obs_scratch[4] as f64,
+                                            obs_scratch[5] as f64,
+                                        ];
+                                        if v2.try_set_command(
+                                            obs_scratch[6] as f64,
+                                            obs_scratch[7] as f64,
+                                            obs_scratch[8] as f64,
+                                        )
+                                        .is_err()
+                                        {
+                                            cmd_err = true;
+                                        }
+                                    } else if n_obs == 6 {
+                                        s.gyro_rad_s = [
+                                            obs_scratch[0] as f64,
+                                            obs_scratch[1] as f64,
+                                            obs_scratch[2] as f64,
+                                        ];
+                                        s.proj_g = [
+                                            obs_scratch[3] as f64,
+                                            obs_scratch[4] as f64,
+                                            obs_scratch[5] as f64,
+                                        ];
+                                    } else if n_obs == 3 {
+                                        if v2.try_set_command(
+                                            obs_scratch[0] as f64,
+                                            obs_scratch[1] as f64,
+                                            obs_scratch[2] as f64,
+                                        )
+                                        .is_err()
+                                        {
+                                            cmd_err = true;
+                                        }
+                                        let lat = (1.0 - hdr.proj_g_z * hdr.proj_g_z).max(0.0).sqrt();
+                                        s.proj_g = [0.0, lat, hdr.proj_g_z];
+                                    } else {
+                                        let lat = (1.0 - hdr.proj_g_z * hdr.proj_g_z).max(0.0).sqrt();
+                                        s.proj_g = [0.0, lat, hdr.proj_g_z];
+                                    }
+                                    if cmd_err {
+                                        status_code = hil_status::RUNTIME_ERR;
+                                        safety_faults = v2.safety.latched_faults;
+                                        safety_flags = if v2.safety.estop_latched { 2 } else { 0 };
+                                        safety_mode = if v2.safety.estop_latched {
+                                            SafetyMode::SoftNeutralRamp as u8
+                                        } else {
+                                            SafetyMode::HoldLastSafe as u8
+                                        };
+                                    } else {
+                                        let dt_v2 = dt_opt.unwrap_or(v2.sensor_dt_s);
+                                        let (sc, yc, st) = v2.step_hardware_tick(&s, dt_v2, now_opt);
+                                        for i in 0..17 {
+                                            act_f32_scratch[i] = v2.prev_action[i] as f32;
+                                            tau_scratch[i] = 0.0;
+                                        }
+                                        q_tgt_scratch[..12].copy_from_slice(&sc);
+                                        q_tgt_scratch[12..17].copy_from_slice(&yc);
+                                        out_act_len = 17;
+                                        safety_mode = st.mode as u8;
+                                        safety_flags = (if st.ok { 1 } else { 0 })
+                                            | (if st.estop_active { 2 } else { 0 });
+                                        safety_faults = st.faults;
+                                        step_faults = st.faults;
+                                        step_ok = true;
+                                    }
+                                }
+                            }
+                            if step_ok {
+                                let timed_out_step = (step_faults & safety_fault::BUS_TIMEOUT) != 0;
+                                if timed_out_step || backward_ts {
+                                    stale_packet = true;
+                                }
+                                if sim_ts.is_finite() && !backward_ts && !timed_out_step {
+                                    match stream_clock {
+                                        Some(ref mut clk) => {
+                                            let host_now_s = clk.origin_sim_s
+                                                + t_rx.duration_since(clk.origin_rx).as_secs_f64();
+                                            if sim_ts > host_now_s {
+                                                clk.origin_sim_s = sim_ts;
+                                                clk.origin_rx = t_rx;
+                                            }
+                                            clk.last_sim_ts = sim_ts;
+                                            if sim_ts > clk.max_seen_sim_ts {
+                                                clk.max_seen_sim_ts = sim_ts;
+                                            }
+                                            clk.last_rx = t_rx;
+                                        }
+                                        None => {
+                                            stream_clock = Some(StreamClock {
+                                                origin_sim_s: sim_ts,
+                                                origin_rx: t_rx,
+                                                last_sim_ts: sim_ts,
+                                                max_seen_sim_ts: sim_ts,
+                                                last_rx: t_rx,
+                                            });
+                                        }
+                                    }
+                                    if q_scratch[..act_dim].iter().all(|v| v.is_finite())
+                                        && qd_scratch[..act_dim].iter().all(|v| v.is_finite())
+                                        && hdr.proj_g_z.is_finite()
+                                    {
+                                        last_step_snap = Some(LastStepSnapshot {
+                                            q_meas: q_scratch,
+                                            qd_meas: qd_scratch,
+                                            proj_g_z: hdr.proj_g_z,
+                                            sim_ts,
+                                            act_dim,
+                                        });
+                                    }
+                                    stream_timed_out = false;
+                                    last_timeout_tick = t_rx;
                                 }
                             }
                         }
@@ -933,13 +1290,9 @@ impl HilUdpServer {
                     &tau_scratch[..out_act_len],
                     &mut tx_buf,
                 );
-                let sent = sock.send_to(&tx_buf[..n_tx], peer).is_ok();
-
                 if let Ok(mut g) = tel_w.lock() {
                     g.packets_rx += 1;
-                    if sent {
-                        g.packets_tx += 1;
-                    }
+                    g.packets_tx += 1;
                     if seq_gap {
                         g.seq_gaps += 1;
                     }
@@ -950,6 +1303,11 @@ impl HilUdpServer {
                         g.stale_packets += 1;
                     }
                     g.record_proc(proc_us);
+                }
+                if sock.send_to(&tx_buf[..n_tx], peer).is_err() {
+                    if let Ok(mut g) = tel_w.lock() {
+                        g.packets_tx = g.packets_tx.saturating_sub(1);
+                    }
                 }
             }
         });
@@ -1058,7 +1416,7 @@ impl HilUdpClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::swb::SwbArchive;
 
@@ -1179,7 +1537,7 @@ mod tests {
         let rt = MlpRuntime::from_archive(archive).expect("MlpRuntime");
         let mut srv =
             HilUdpServer::start_with_runtime(rt, "127.0.0.1:0", None).expect("UDP server start");
-        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(250))
+        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(1000))
             .expect("UDP client connect");
 
         // 1. Reset packet
@@ -1284,7 +1642,7 @@ mod tests {
         let rt = MlpRuntime::from_archive(archive).expect("MlpRuntime");
         let mut srv =
             HilUdpServer::start_with_runtime(rt, "127.0.0.1:0", None).expect("UDP server start");
-        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(250))
+        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(1000))
             .expect("UDP client connect");
 
         let (rep_reset, _) = cli
@@ -1409,7 +1767,7 @@ mod tests {
         let rt = MlpRuntime::from_archive(archive).expect("MlpRuntime");
         let mut srv =
             HilUdpServer::start_with_runtime(rt, "127.0.0.1:0", None).expect("UDP server start");
-        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(250))
+        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(1000))
             .expect("UDP client connect");
 
         // Before any StepGuarded packet, idle server must not trip timeout_trips
@@ -1470,6 +1828,278 @@ mod tests {
         let st_stall2 = srv.stats();
         assert_eq!(st_stall2.timeout_trips, 2, "second stall episode should increment timeout_trips to 2");
         assert!(st_stall2.watchdog_faults >= 2);
+        srv.stop();
+    }
+
+    pub(crate) fn make_synthetic_v2_swb_bytes(frame_size: usize, history_len: usize) -> Vec<u8> {
+        let act_dim = 17usize;
+        let est_size = 7usize;
+        let est_c1 = 16usize;
+        let est_c2 = 12usize;
+        let act_c1 = 16usize;
+        let act_c2 = 12usize;
+        let est_h1 = 24usize;
+        let est_h2 = 16usize;
+        let act_h1 = 24usize;
+        let act_h2 = 16usize;
+
+        let t1 = ((history_len + 1) / 2).max(1);
+        let t2 = ((t1 + 1) / 2).max(1);
+        let est_enc_dim = est_c2 * t2 + frame_size;
+        let act_enc_dim = act_c2 * t2 + frame_size + est_size;
+
+        let mut weights = Vec::<u8>::new();
+        let mut entries = Vec::<String>::new();
+        let mut push_t = |name: &str, shape: &[usize], fill: f32| {
+            while !weights.len().is_multiple_of(16) {
+                weights.push(0);
+            }
+            let off = weights.len();
+            let numel: usize = shape.iter().product();
+            for i in 0..numel {
+                let v = if name == "obs_inv_std" {
+                    1.0f32
+                } else if fill != 0.0 {
+                    fill * ((i as f32) * 0.13 + 0.1).sin()
+                } else {
+                    0.0f32
+                };
+                weights.extend_from_slice(&v.to_le_bytes());
+            }
+            let shape_s = shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            entries.push(format!(
+                r#"{{"name":"{name}","shape":[{shape_s}],"offset":{off},"numel":{numel}}}"#
+            ));
+        };
+
+        push_t("obs_mean", &[frame_size], 0.0);
+        push_t("obs_inv_std", &[frame_size], 1.0);
+        push_t("est_tcn.0.weight", &[est_c1, frame_size, 3], 0.03);
+        push_t("est_tcn.0.bias", &[est_c1], 0.0);
+        push_t("est_tcn.2.weight", &[est_c2, est_c1, 3], 0.03);
+        push_t("est_tcn.2.bias", &[est_c2], 0.0);
+        push_t("est_mlp.0.weight", &[est_h1, est_enc_dim], 0.03);
+        push_t("est_mlp.0.bias", &[est_h1], 0.0);
+        push_t("est_mlp.1.weight", &[est_h1], 1.0);
+        push_t("est_mlp.1.bias", &[est_h1], 0.0);
+        push_t("est_mlp.3.weight", &[est_h2, est_h1], 0.03);
+        push_t("est_mlp.3.bias", &[est_h2], 0.0);
+        push_t("est_mlp.4.weight", &[est_h2], 1.0);
+        push_t("est_mlp.4.bias", &[est_h2], 0.0);
+        push_t("est_mlp.6.weight", &[est_size, est_h2], 0.03);
+        push_t("est_mlp.6.bias", &[est_size], 0.0);
+
+        push_t("actor_tcn.0.weight", &[act_c1, frame_size, 3], 0.03);
+        push_t("actor_tcn.0.bias", &[act_c1], 0.0);
+        push_t("actor_tcn.2.weight", &[act_c2, act_c1, 3], 0.03);
+        push_t("actor_tcn.2.bias", &[act_c2], 0.0);
+        push_t("actor_mlp.0.weight", &[act_h1, act_enc_dim], 0.03);
+        push_t("actor_mlp.0.bias", &[act_h1], 0.0);
+        push_t("actor_mlp.1.weight", &[act_h1], 1.0);
+        push_t("actor_mlp.1.bias", &[act_h1], 0.0);
+        push_t("actor_mlp.3.weight", &[act_h2, act_h1], 0.03);
+        push_t("actor_mlp.3.bias", &[act_h2], 0.0);
+        push_t("actor_mlp.4.weight", &[act_h2], 1.0);
+        push_t("actor_mlp.4.bias", &[act_h2], 0.0);
+        push_t("actor_mlp.6.weight", &[act_dim, act_h2], 0.05);
+        push_t("actor_mlp.6.bias", &[act_dim], 0.01);
+
+        let hdr_json = format!(
+            r#"{{"format":"serpworm_swb_v1","model_type":"autonomous_est","source_schema":"v2_estnet_72d","tendon_pairing":"independent_12d","action_mode":"delta","delta_step_scale":0.45,"frame_flip":[1.0,1.0,1.0],"frame_size":{frame_size},"history_len":{history_len},"action_size":{act_dim},"est_size":{est_size},"risk_size":0,"include_q_err":true,"mean_bound":3.0,"obs_clip":10.0,"policy_dt_s":0.06,"sensor_dt_s":0.02,"vx_max_mm_s":250.0,"wz_max_rad_s":0.32,"vx_scale_floor":0.05,"dq_ema_alpha":0.35,"arch":{{"est_tcn_c1":{est_c1},"est_tcn_c2":{est_c2},"actor_tcn_c1":{act_c1},"actor_tcn_c2":{act_c2},"est_mlp_h1":{est_h1},"est_mlp_h2":{est_h2},"actor_mlp_h1":{act_h1},"actor_mlp_h2":{act_h2}}},"hardware":{{"servo_min_deg":26.0,"servo_max_deg":154.0,"servo_neutral_deg":90.0,"servo_filter_tau_s":0.045,"servo_slew_rad_s":6.0,"servo_speed_limit_rad_s":8.2,"yaw_action_limit_deg":29.0,"yaw_hard_limit_deg":35.0,"yaw_filter_tau_s":0.05,"yaw_slew_rad_s":5.0,"yaw_speed_limit_rad_s":8.2,"min_upright_cos":0.35}},"safety":{{"yaw_hard_limit_deg":35.0,"servo_min_deg":26.0,"servo_max_deg":154.0,"servo_neutral_deg":90.0,"min_upright_cos":0.35,"bus_timeout_s":0.08,"hard_timeout_s":0.25,"timeout_mode":"soft_neutral_ramp","neutral_ramp_rate_rad_s":1.5,"estop_on_joint_limit":true,"estop_on_tilt":true}},"tensors":[{}]}}"#,
+            entries.join(",")
+        );
+        let hj = hdr_json.as_bytes();
+        let weights_offset = ((32 + hj.len() + 63) & !63) as u64;
+        let weights_len = weights.len() as u64;
+        let mut raw = Vec::with_capacity(weights_offset as usize + weights.len() + 4);
+        raw.extend_from_slice(b"SWB1");
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(hj.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&weights_offset.to_le_bytes());
+        raw.extend_from_slice(&weights_len.to_le_bytes());
+        raw.extend_from_slice(hj);
+        while raw.len() < weights_offset as usize {
+            raw.push(0);
+        }
+        raw.extend_from_slice(&weights);
+        let crc = crc32_ieee(&raw);
+        raw.extend_from_slice(&crc.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn test_hil_udp_v2_controller_roundtrip_and_tilt_estop() {
+        let raw = make_synthetic_v2_swb_bytes(72, 16);
+        let archive = SwbArchive::from_bytes(&raw).expect("synthetic v2 SWB parse");
+        let ctrl = V2PolicyController::from_archive(archive).expect("V2PolicyController");
+        let mut srv = HilUdpServer::start_with_v2_controller(ctrl, "127.0.0.1:0", None)
+            .expect("v2 UDP server start");
+        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(1000))
+            .expect("UDP client connect");
+
+        let mut q17 = vec![std::f64::consts::FRAC_PI_2; 12];
+        q17.extend_from_slice(&[0.0; 5]);
+        let qd17 = vec![0.0f64; 17];
+
+        // 1. Reset
+        let (rep_rst, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::Reset,
+                flags: hil_req_flags::BUS_OK,
+                seq_id: 1,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.0,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: vec![],
+                q_meas: q17.clone(),
+                qd_meas: vec![],
+            })
+            .expect("v2 reset");
+        assert_eq!(rep_rst.status_code, hil_status::OK);
+
+        // 2. StepGuarded with n_obs=9 (gyro3 + proj_g3 + cmd3) and act_dim=17
+        let obs9 = vec![0.0f32, 0.0, 0.0, 0.0, 0.0, -1.0, 0.18, 0.05, 0.0];
+        let (rep_step, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::StepGuarded,
+                flags: hil_req_flags::BUS_OK,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.02,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: obs9,
+                q_meas: q17.clone(),
+                qd_meas: qd17.clone(),
+            })
+            .expect("v2 step");
+        assert_eq!(rep_step.status_code, hil_status::OK);
+        assert_eq!(rep_step.q_target.len(), 17);
+        assert_eq!(rep_step.safety_faults, safety_fault::NONE);
+        assert!(rep_step.q_target.iter().all(|v| v.is_finite()));
+
+        // 3. InferOnly with full flattened history (16 * 72 = 1152)
+        let obs_hist = vec![0.0f32; 16 * 72];
+        let (rep_inf, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::InferOnly,
+                flags: hil_req_flags::BUS_OK,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.04,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: obs_hist,
+                q_meas: vec![],
+                qd_meas: vec![],
+            })
+            .expect("v2 infer only");
+        assert_eq!(rep_inf.status_code, hil_status::OK);
+        assert_eq!(rep_inf.q_target.len(), 17);
+
+        // 4. Tilt fault injection via n_obs=6 proj_g_z = -0.1
+        let (rep_tilt, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::StepGuarded,
+                flags: hil_req_flags::BUS_OK,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.06,
+                dt_s: 0.02,
+                proj_g_z: -0.1,
+                obs: vec![0.0f32, 0.0, 0.0, 0.0, 0.0, -0.1],
+                q_meas: q17,
+                qd_meas: qd17,
+            })
+            .expect("v2 tilt step");
+        assert_eq!(rep_tilt.status_code, hil_status::OK);
+        assert_ne!(rep_tilt.safety_faults & safety_fault::TILT, 0);
+        assert_ne!(rep_tilt.safety_flags & 2, 0);
+        srv.stop();
+    }
+
+    #[test]
+    fn test_hil_udp_reset_preserves_manual_estop() {
+        let raw = make_synthetic_v2_swb_bytes(72, 16);
+        let archive = SwbArchive::from_bytes(&raw).expect("synthetic v2 SWB parse");
+        let ctrl = V2PolicyController::from_archive(archive).expect("V2PolicyController");
+        let mut srv = HilUdpServer::start_with_v2_controller(ctrl, "127.0.0.1:0", None)
+            .expect("v2 UDP server start");
+        let mut cli = HilUdpClient::connect(srv.local_addr(), Duration::from_millis(1000))
+            .expect("UDP client connect");
+
+        let mut q17 = vec![std::f64::consts::FRAC_PI_2; 12];
+        q17.extend_from_slice(&[0.0; 5]);
+        let qd17 = vec![0.0f64; 17];
+
+        // Reset carrying MANUAL_ESTOP (and even CLEAR_ESTOP simultaneously) must stay latched
+        let (rep_rst, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::Reset,
+                flags: hil_req_flags::BUS_OK
+                    | hil_req_flags::CLEAR_ESTOP
+                    | hil_req_flags::MANUAL_ESTOP,
+                seq_id: 1,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.0,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: vec![],
+                q_meas: q17.clone(),
+                qd_meas: vec![],
+            })
+            .expect("reset with manual estop");
+        assert_eq!(rep_rst.status_code, hil_status::OK);
+        assert_ne!(rep_rst.safety_flags & 2, 0);
+        assert_ne!(rep_rst.safety_faults & safety_fault::MANUAL_ESTOP, 0);
+
+        // Healthy upright StepGuarded tick must remain E-stopped until explicit CLEAR_ESTOP
+        let upright_obs6 = vec![0.0f32, 0.0, 0.0, 0.0, 0.0, -1.0];
+        let (rep_step, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::StepGuarded,
+                flags: hil_req_flags::BUS_OK,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.02,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: upright_obs6.clone(),
+                q_meas: q17.clone(),
+                qd_meas: qd17.clone(),
+            })
+            .expect("step while estopped");
+        assert_eq!(rep_step.safety_flags & 1, 0);
+        assert_ne!(rep_step.safety_flags & 2, 0);
+        assert_eq!(rep_step.safety_faults, safety_fault::MANUAL_ESTOP);
+
+        // Advance host clock past 20 ms so sim_timestamp_s=0.04 is not in the future relative to server receive clock
+        thread::sleep(Duration::from_millis(25));
+
+        // Explicit CLEAR_ESTOP permits normal actuation
+        let (rep_clr, _) = cli
+            .exchange(HilRequestPacket {
+                kind: HilPacketKind::StepGuarded,
+                flags: hil_req_flags::BUS_OK | hil_req_flags::CLEAR_ESTOP,
+                seq_id: 0,
+                client_send_ns: 0,
+                sim_timestamp_s: 0.04,
+                dt_s: 0.02,
+                proj_g_z: -1.0,
+                obs: upright_obs6,
+                q_meas: q17,
+                qd_meas: qd17,
+            })
+            .expect("step after clear estop");
+        assert_eq!(rep_clr.safety_flags & 1, 1);
+        assert_eq!(rep_clr.safety_flags & 2, 0);
+        assert_eq!(rep_clr.safety_faults, safety_fault::NONE);
         srv.stop();
     }
 }

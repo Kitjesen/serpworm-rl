@@ -30,6 +30,7 @@ from flexgraph.featherstone.tree import (
     JOINT_FREE,
     JOINT_PRISMATIC,
     JOINT_REVOLUTE,
+    JOINT_SPHERICAL,
     compile_articulation_tree,
     resolve_frictionloss_for_tree,
 )
@@ -126,6 +127,16 @@ def _generate_featherstone_cuda_source(
     rolling_mu: float = 0.0,
     split_impulse: bool = False,
     frictionloss: Sequence[float] | None = None,
+    solref: tuple[float, float] | None = None,
+    solimp: tuple[float, float, float, float, float] = (0.9, 0.95, 0.001, 0.5, 2.0),
+    noslip_iters: int = 0,
+    noslip_tol: float = 1e-6,
+    coupled_elliptic_cone: bool = False,
+    warm_start_factor: float = 0.0,
+    contact_solver: str = 'pgs',
+    tgs_substeps: int = 4,
+    has_mat_props: bool = False,
+    golden_iters: int = 0,
 ) -> str:
     nb = tree.n_bodies
     nq = tree.n_q
@@ -142,7 +153,9 @@ def _generate_featherstone_cuda_source(
     fl_vec = [max(float(v), 0.0) for v in (frictionloss if frictionloss is not None else tree.frictionloss)]
     if len(fl_vec) != nv:
         fl_vec = [0.0] * nv
-    n_fric_raw = sum(1 for b in range(nb) if tree.n_v_body[b] == 1 and fl_vec[tree.v_offset[b]] > 0.0)
+    n_fric_raw = sum(
+        1 for b in range(nb) if tree.n_v_body[b] in (1, 3) for d in range(tree.n_v_body[b]) if fl_vec[tree.v_offset[b] + d] > 0.0
+    )
     has_fricloss = n_fric_raw > 0
     n_fric = max(n_fric_raw, 1)
     cd = int(condim)
@@ -205,9 +218,34 @@ def _generate_featherstone_cuda_source(
     has_anchor_b = any(abs(v) > 1e-12 for v in anc_b_flat)
     has_prismatic = any(jt == JOINT_PRISMATIC for jt in tree.joint_type)
     has_fixed_child = any(jt == JOINT_FIXED for jt in tree.joint_type)
+    has_spherical = any(jt == JOINT_SPHERICAL for jt in tree.joint_type)
+
+    # Ancestor-chain sparse DoF column indices per body (J is strictly zero outside ancestor DoFs)
+    anc_start: list[int] = []
+    anc_cnt: list[int] = []
+    anc_dofs: list[int] = []
+    for b in range(nb):
+        dofs_b: list[int] = []
+        for anc_b in reversed(tree.body_ancestors[b]):
+            vo_b = tree.v_offset[anc_b]
+            for d in range(tree.n_v_body[anc_b]):
+                dofs_b.append(vo_b + d)
+        dofs_b.sort()
+        anc_start.append(len(anc_dofs))
+        anc_cnt.append(len(dofs_b))
+        anc_dofs.extend(dofs_b)
+    n_anc_dofs = max(len(anc_dofs), 1)
+    if not anc_dofs:
+        anc_dofs = [0]
+
+    cs_mode = 0 if contact_solver == 'pgs' else (1 if contact_solver == 'tgs' else 2)
+    sr0 = float(solref[0]) if solref is not None else 0.02
+    sr1 = float(solref[1]) if solref is not None else 1.0
+    si0, si1, si2, si3, si4 = (float(v) for v in solimp)
 
     src = f"""
 #define FG_USE_FP64 {1 if use_fp64 else 0}
+#define FS_BLOCK_THREADS 32
 #define FS_NB {nb}
 #define FS_N_INTERNAL {max(n_internal, 1)}
 #define FS_D {D}
@@ -221,6 +259,7 @@ def _generate_featherstone_cuda_source(
 #define FS_NFEET_ALLOC {max(nfeet, 1)}
 #define FS_NCOL {ncol}
 #define FS_NSITES {n_sites}
+#define FS_NSITES_ALLOC {max(n_sites, 1)}
 #define FS_NJNT_GRAPH {n_joints_graph}
 #define FS_NMATS {max(n_mats, 1)}
 #define FS_NBEAMS {nbeams}
@@ -229,8 +268,10 @@ def _generate_featherstone_cuda_source(
 #define FS_HAS_ANCHOR_B {1 if has_anchor_b else 0}
 #define FS_HAS_PRISMATIC {1 if has_prismatic else 0}
 #define FS_HAS_FIXED {1 if has_fixed_child else 0}
+#define FS_HAS_SPHERICAL {1 if has_spherical else 0}
 #define FS_NNZ_L {max(nnz_l, 1)}
 #define FS_NNZ_L_RAW {nnz_l}
+#define FS_N_ANC_DOFS {n_anc_dofs}
 #define FS_MAX_C {max(max_contacts, 1)}
 #define FS_FAST_C 4
 #define FS_MAX_LIM {max_lim}
@@ -242,16 +283,39 @@ def _generate_featherstone_cuda_source(
 #define FS_HAS_FRICLOSS {1 if has_fricloss else 0}
 #define FS_N_FRIC_RAW {n_fric_raw}
 #define FS_N_FRIC {n_fric}
+#define FS_USE_SOLREF {1 if solref is not None else 0}
+#define FS_SOLREF_0 R({sr0!r})
+#define FS_SOLREF_1 R({sr1!r})
+#define FS_SOLIMP_DMIN R({si0!r})
+#define FS_SOLIMP_DMAX R({si1!r})
+#define FS_SOLIMP_WIDTH R({si2!r})
+#define FS_SOLIMP_MID R({si3!r})
+#define FS_SOLIMP_POW R({si4!r})
+#define FS_NOSLIP_ITERS {max(int(noslip_iters), 0)}
+#define FS_NOSLIP_TOL R({float(noslip_tol)!r})
+#define FS_ELLIPTIC_CONE {1 if coupled_elliptic_cone else 0}
+#define FS_WARM_ENABLED {1 if float(warm_start_factor) > 0.0 else 0}
+#define FS_WARM_FACTOR R({float(warm_start_factor)!r})
+#define FS_SOLVER_PGS 0
+#define FS_SOLVER_TGS 1
+#define FS_SOLVER_NEWTON 2
+#define FS_CONTACT_SOLVER {cs_mode}
+#define FS_TGS_SUBSTEPS {max(int(tgs_substeps), 1)}
+#define FS_HAS_MAT_PROPS {1 if has_mat_props else 0}
+#define FS_GOLDEN_ITERS {max(int(golden_iters), 0)}
 #define FS_J_FREE {JOINT_FREE}
 #define FS_J_FIXED {JOINT_FIXED}
 #define FS_J_REV {JOINT_REVOLUTE}
 #define FS_J_PRIS {JOINT_PRISMATIC}
+#define FS_J_SPH {JOINT_SPHERICAL}
 """ + _load_common_cuh() + f"""
 
 #if FG_USE_FP64
 __device__ __forceinline__ void r_sincos(double x, double* s, double* c) {{ sincos(x, s, c); }}
+__device__ __forceinline__ double r_floor(double x) {{ return floor(x); }}
 #else
 __device__ __forceinline__ void r_sincos(float x, float* s, float* c) {{ sincosf(x, s, c); }}
+__device__ __forceinline__ float r_floor(float x) {{ return floorf(x); }}
 #endif
 
 {sdf_code}
@@ -293,6 +357,9 @@ __device__ static const real_t FS_GRAV[3] = {{{_fmt_real_array(gravity, use_fp64
 __device__ static const int FS_LTDL_ROW_PTR[FS_NV + 1] = {{{_fmt_int_array(tree.ltdl_row_ptr)}}};
 __device__ static const int FS_LTDL_COL_IDX[FS_NNZ_L] = {{{_fmt_int_array(tree.ltdl_col_idx)}}};
 __device__ static const int16_t FS_LTDL_LUT[FS_NV * FS_NV] = {{{_fmt_int_array(lut)}}};
+__device__ static const int FS_BODY_ANC_START[FS_NB] = {{{_fmt_int_array(anc_start)}}};
+__device__ static const int FS_BODY_ANC_CNT[FS_NB] = {{{_fmt_int_array(anc_cnt)}}};
+__device__ static const int FS_BODY_ANC_DOFS[FS_N_ANC_DOFS] = {{{_fmt_int_array(anc_dofs)}}};
 
 #if FS_NCOL > 0
 __device__ static const int FS_COL_BODY[FS_NCOL] = {{{_fmt_int_array(col_body)}}};
@@ -440,6 +507,16 @@ __device__ __forceinline__ void fs_plucker_inertia_accum(
     dst10[9] += m;
 }}
 
+// Contiguous POD FK frame buffer (eliminates sm_120 NVRTC local-memory stack-slot aliasing of q_w / R_w!)
+struct FsFkBuf {{
+    real_t p_w[FS_NB * 3];
+    real_t q_w[FS_NB * 4];
+    real_t R_w[FS_NB * 9];
+    real_t E_rel[FS_NB * 9];
+    real_t r_rel[FS_NB * 3];
+    real_t v_b[FS_NB * 6];
+}};
+
 // ---------------------------------------------------------------------------
 // Core Featherstone Device Routines (Fully Inlined, Zero ABI Stack Spills)
 // ---------------------------------------------------------------------------
@@ -529,6 +606,16 @@ __device__ __forceinline__ void fs_fk(
                 q_rel[0] = qt[0]; q_rel[1] = qt[1]; q_rel[2] = qt[2]; q_rel[3] = qt[3];
                 qto_mat(q_rel, R_rel);
                 rb[0] = rt[0]; rb[1] = rt[1]; rb[2] = rt[2];
+#if FS_HAS_SPHERICAL
+            }} else if (jt == FS_J_SPH) {{
+                real_t qj_raw[4] = {{q[qo+0], q[qo+1], q[qo+2], q[qo+3]}};
+                real_t qj[4], qr_raw[4];
+                unit4(qj_raw, qj);
+                qmul(qt, qj, qr_raw);
+                unit4(qr_raw, q_rel);
+                qto_mat(q_rel, R_rel);
+                rb[0] = rt[0]; rb[1] = rt[1]; rb[2] = rt[2];
+#endif
             }} else {{
                 q_rel[0] = qt[0]; q_rel[1] = qt[1]; q_rel[2] = qt[2]; q_rel[3] = qt[3];
                 qto_mat(q_rel, R_rel);
@@ -569,6 +656,11 @@ __device__ __forceinline__ void fs_fk(
             else if (jt == FS_J_PRIS) {{
                 real_t qdk = qd[vo];
                 vb[3] += ax[0] * qdk; vb[4] += ax[1] * qdk; vb[5] += ax[2] * qdk;
+            }}
+#endif
+#if FS_HAS_SPHERICAL
+            else if (jt == FS_J_SPH) {{
+                vb[0] += qd[vo+0]; vb[1] += qd[vo+1]; vb[2] += qd[vo+2];
             }}
 #endif
         }}
@@ -616,6 +708,15 @@ __device__ __forceinline__ void fs_rnea(
                 #pragma unroll
                 for (int c = 0; c < 6; ++c) ab[c] += vxs[c];
             }}
+#if FS_HAS_SPHERICAL
+            else if (jt == FS_J_SPH) {{
+                real_t s_qd[6] = {{qd[vo+0], qd[vo+1], qd[vo+2], R(0.0), R(0.0), R(0.0)}};
+                real_t vxs[6];
+                fs_spatial_cross_m(vb, s_qd, vxs);
+                #pragma unroll
+                for (int c = 0; c < 6; ++c) ab[c] += vxs[c];
+            }}
+#endif
         }}
         real_t Ia[6], Iv[6], vxIv[6];
         fs_rb10_mul_vec(FS_I_SPATIAL + b * 10, ab, Ia);
@@ -633,6 +734,10 @@ __device__ __forceinline__ void fs_rnea(
         if (jt == FS_J_FREE) {{
             #pragma unroll
             for (int c = 0; c < 6; ++c) c_bias[vo + c] = fb[c];
+#if FS_HAS_SPHERICAL
+        }} else if (jt == FS_J_SPH) {{
+            c_bias[vo + 0] = fb[0]; c_bias[vo + 1] = fb[1]; c_bias[vo + 2] = fb[2];
+#endif
         }} else if (jt == FS_J_REV) {{
             const real_t* ax = FS_AXIS + b * 3;
             c_bias[vo] = ax[0]*fb[0] + ax[1]*fb[1] + ax[2]*fb[2];
@@ -764,7 +869,7 @@ __device__ __forceinline__ void fs_crba_sparse(
                 int idx = FS_LTDL_LUT[(vo + pairs_r[pi]) * FS_NV + (vo + pairs_c[pi])];
                 if (idx >= 0) L_vals[idx] = vals[pi];
             }}
-        }} else {{
+        }} else if (nvb == 1) {{
             int jt = FS_JTYPE[b];
             const real_t* ax = FS_AXIS + b * 3;
             real_t S[6] = {{
@@ -795,6 +900,14 @@ __device__ __forceinline__ void fs_crba_sparse(
                                      : (axj[0]*F[3] + axj[1]*F[4] + axj[2]*F[5]);
                     int idx = FS_LTDL_LUT[vo * FS_NV + vj];
                     if (idx >= 0) L_vals[idx] = val;
+#if FS_HAS_SPHERICAL
+                }} else if (nvj == 3) {{
+                    #pragma unroll
+                    for (int d = 0; d < 3; ++d) {{
+                        int idx = FS_LTDL_LUT[vo * FS_NV + (vj + d)];
+                        if (idx >= 0) L_vals[idx] = F[d];
+                    }}
+#endif
                 }} else if (nvj == 6) {{
                     #pragma unroll
                     for (int d = 0; d < 6; ++d) {{
@@ -804,6 +917,58 @@ __device__ __forceinline__ void fs_crba_sparse(
                 }}
             }}
         }}
+#if FS_HAS_SPHERICAL
+        if (nvb == 3) {{
+            D_vec[vo + 0] = Ic_b[0];
+            D_vec[vo + 1] = Ic_b[2];
+            D_vec[vo + 2] = Ic_b[5];
+            const int spr[3] = {{1, 2, 2}};
+            const int spc[3] = {{0, 0, 1}};
+            const real_t spv[3] = {{Ic_b[1], Ic_b[3], Ic_b[4]}};
+            #pragma unroll
+            for (int pi = 0; pi < 3; ++pi) {{
+                int idx = FS_LTDL_LUT[(vo + spr[pi]) * FS_NV + (vo + spc[pi])];
+                if (idx >= 0) L_vals[idx] = spv[pi];
+            }}
+            for (int dc = 0; dc < 3; ++dc) {{
+                real_t Sc[6] = {{R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)}};
+                Sc[dc] = R(1.0);
+                real_t F[6];
+                fs_rb10_mul_vec(Ic_b, Sc, F);
+                int j = b;
+                while (FS_PARENT[j] >= 0) {{
+                    real_t F_next[6];
+                    fs_plucker_force(E_rel + j * 9, r_rel + j * 3, F, F_next);
+                    #pragma unroll
+                    for (int c = 0; c < 6; ++c) F[c] = F_next[c];
+                    j = FS_PARENT[j];
+                    int nvj = FS_NV_BODY[j];
+                    int vj = FS_V_OFF[j];
+                    if (nvj == 1) {{
+                        int jtj = FS_JTYPE[j];
+                        const real_t* axj = FS_AXIS + j * 3;
+                        real_t val = (jtj == FS_J_REV)
+                                         ? (axj[0]*F[0] + axj[1]*F[1] + axj[2]*F[2])
+                                         : (axj[0]*F[3] + axj[1]*F[4] + axj[2]*F[5]);
+                        int idx = FS_LTDL_LUT[(vo + dc) * FS_NV + vj];
+                        if (idx >= 0) L_vals[idx] = val;
+                    }} else if (nvj == 3) {{
+                        #pragma unroll
+                        for (int d = 0; d < 3; ++d) {{
+                            int idx = FS_LTDL_LUT[(vo + dc) * FS_NV + (vj + d)];
+                            if (idx >= 0) L_vals[idx] = F[d];
+                        }}
+                    }} else if (nvj == 6) {{
+                        #pragma unroll
+                        for (int d = 0; d < 6; ++d) {{
+                            int idx = FS_LTDL_LUT[(vo + dc) * FS_NV + (vj + d)];
+                            if (idx >= 0) L_vals[idx] = F[d];
+                        }}
+                    }}
+                }}
+            }}
+        }}
+#endif
     }}
 }}
 
@@ -917,6 +1082,23 @@ __device__ __forceinline__ void fs_contact_tangent_basis(
     cross3(n, t1, t2);
 }}
 
+#if FS_HAS_MAT_PROPS
+__device__ __forceinline__ void fs_contact_tangent_basis_aniso(
+    const real_t n[3], const real_t Rb[9], real_t t1[3], real_t t2[3]
+) {{
+    // Align t1 with body local +X projected onto contact tangent plane
+    real_t bx[3] = {{Rb[0], Rb[3], Rb[6]}};
+    real_t d = dot3(bx, n);
+    real_t raw[3] = {{bx[0] - d * n[0], bx[1] - d * n[1], bx[2] - d * n[2]}};
+    if (dot3(raw, raw) > R(1e-10)) {{
+        unit3(raw, t1);
+        cross3(n, t1, t2);
+    }} else {{
+        fs_contact_tangent_basis(n, t1, t2);
+    }}
+}}
+#endif
+
 __device__ __forceinline__ void fs_point_contact_jacobian(
     int body_id,
     const real_t p_con[3],
@@ -965,6 +1147,15 @@ __device__ __forceinline__ void fs_point_contact_jacobian(
             J0[vo] = ax[0]*W[0][off+0] + ax[1]*W[0][off+1] + ax[2]*W[0][off+2];
             J1[vo] = ax[0]*W[1][off+0] + ax[1]*W[1][off+1] + ax[2]*W[1][off+2];
             J2[vo] = ax[0]*W[2][off+0] + ax[1]*W[2][off+1] + ax[2]*W[2][off+2];
+#if FS_HAS_SPHERICAL
+        }} else if (nvj == 3) {{
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {{
+                J0[vo + c] = W[0][c];
+                J1[vo + c] = W[1][c];
+                J2[vo + c] = W[2][c];
+            }}
+#endif
         }}
         int par = FS_PARENT[j];
         if (par < 0) break;
@@ -1006,6 +1197,11 @@ __device__ __forceinline__ void fs_ang_contact_row(
             const real_t* ax = FS_AXIS + j * 3;
             int off = (jtj == FS_J_REV) ? 0 : 3;
             J_out[vo] = ax[0]*W[off+0] + ax[1]*W[off+1] + ax[2]*W[off+2];
+#if FS_HAS_SPHERICAL
+        }} else if (nvj == 3) {{
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) J_out[vo + c] = W[c];
+#endif
         }}
         int par = FS_PARENT[j];
         if (par < 0) break;
@@ -1051,6 +1247,13 @@ __device__ __noinline__ void fs_body_world_jacobian(
             for (int r = 0; r < 6; ++r) {{
                 J6[r * FS_NV + vo] = ax[0]*W[r][off+0] + ax[1]*W[r][off+1] + ax[2]*W[r][off+2];
             }}
+#if FS_HAS_SPHERICAL
+        }} else if (nvj == 3) {{
+            for (int r = 0; r < 6; ++r) {{
+                #pragma unroll
+                for (int c = 0; c < 3; ++c) J6[r * FS_NV + (vo + c)] = W[r][c];
+            }}
+#endif
         }}
         int par = FS_PARENT[j];
         if (par < 0) break;
@@ -1063,45 +1266,6 @@ __device__ __noinline__ void fs_body_world_jacobian(
         j = par;
     }}
 }}
-
-#if FS_CONDIM >= 4
-__device__ __forceinline__ void fs_ang_contact_row(
-    int body_id,
-    const real_t dir_w[3],
-    const real_t R_w[FS_NB * 9],
-    const real_t E_rel[FS_NB * 9],
-    const real_t r_rel[FS_NB * 3],
-    real_t J_out[FS_NV]
-) {{
-    #pragma unroll
-    for (int k = 0; k < FS_NV_RAW; ++k) J_out[k] = R(0.0);
-    const real_t* Rb = R_w + body_id * 9;
-    real_t tb[3];
-    fs_mat3_T_mul_vec(Rb, dir_w, tb);
-    real_t W[6] = {{tb[0], tb[1], tb[2], R(0.0), R(0.0), R(0.0)}};
-    int j = body_id;
-    while (true) {{
-        int nvj = FS_NV_BODY[j];
-        int vo = FS_V_OFF[j];
-        if (nvj == 6) {{
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) J_out[vo + c] = W[c];
-        }} else if (nvj == 1) {{
-            int jtj = FS_JTYPE[j];
-            const real_t* ax = FS_AXIS + j * 3;
-            int off = (jtj == FS_J_REV) ? 0 : 3;
-            J_out[vo] = ax[0]*W[off+0] + ax[1]*W[off+1] + ax[2]*W[off+2];
-        }}
-        int par = FS_PARENT[j];
-        if (par < 0) break;
-        real_t Wn[6];
-        fs_plucker_force(E_rel + j * 9, r_rel + j * 3, W, Wn);
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) W[c] = Wn[c];
-        j = par;
-    }}
-}}
-#endif
 
 __device__ __noinline__ void fs_project_beam_sym(
     const real_t J[6 * FS_NV], const real_t A6[36], const real_t r6[6],
@@ -1238,8 +1402,19 @@ struct FsContactBuf {{
     real_t t1[FS_MAX_C * 3];
     real_t t2[FS_MAX_C * 3];
     real_t mu[FS_MAX_C];
+#if FS_HAS_MAT_PROPS
+    real_t mu_rev[FS_MAX_C];
+    real_t mu_lat[FS_MAX_C];
+#endif
     real_t pen[FS_MAX_C];
     real_t bias[FS_MAX_C];
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+    real_t r_reg[FS_MAX_C];
+    uint8_t use_sr[FS_MAX_C];
+#endif
+#if FS_WARM_ENABLED
+    int64_t key[FS_MAX_C];
+#endif
     real_t W[FS_MAX_C * 4];
     real_t lam[FS_MAX_C * 3];
     real_t W_fast[78];
@@ -1247,6 +1422,9 @@ struct FsContactBuf {{
     real_t p_fast[FS_FAST_C * 3];
     int lim_dof[FS_MAX_LIM];
     real_t lim_sgn[FS_MAX_LIM];
+#if FS_HAS_SPHERICAL
+    real_t lim_axis[FS_MAX_LIM * 3];
+#endif
     real_t lim_bias[FS_MAX_LIM];
     real_t lim_W[FS_MAX_LIM];
     real_t lim_lam[FS_MAX_LIM];
@@ -1270,12 +1448,633 @@ struct FsContactBuf {{
 }};
 
 #if FS_NCOL > 0
+#if FS_WARM_ENABLED
+__device__ __forceinline__ int64_t fs_pack_warm_key(
+    int body_id, int cid, int sub_id, int mat_id, const real_t p_con[3]
+) {{
+    int64_t gx = (int64_t)r_clamp(r_floor((p_con[0] + R(0.125)) * R(4.0)), R(-1023.0), R(1023.0)) + 1024;
+    int64_t gy = (int64_t)r_clamp(r_floor((p_con[1] + R(0.125)) * R(4.0)), R(-1023.0), R(1023.0)) + 1024;
+    int64_t gz = (int64_t)r_clamp(r_floor((p_con[2] + R(0.125)) * R(4.0)), R(-1023.0), R(1023.0)) + 1024;
+    int64_t b  = (int64_t)(body_id & 0xFF);
+    int64_t c  = (int64_t)(((cid * 4 + (sub_id & 3)) & 0x3FF));
+    int64_t m  = (int64_t)(mat_id & 0x3F);
+    return ((int64_t)1 << 60)
+         | (b << 50)
+         | (c << 40)
+         | (m << 34)
+         | (gx << 22)
+         | (gy << 11)
+         | gz;
+}}
+#endif
+
+__device__ __forceinline__ void fs_solve_2x2_unconstrained(
+    real_t w11, real_t w12, real_t w22,
+    real_t v1, real_t v2,
+    real_t l1_old, real_t l2_old,
+    real_t* a1_out, real_t* a2_out
+) {{
+    real_t det = w11 * w22 - w12 * w12;
+    real_t tr = w11 + w22;
+    real_t dl1, dl2;
+    if (det > r_max(R(1e-12) * tr * tr, EPS_PIVOT)) {{
+        real_t inv_det = R(1.0) / det;
+        dl1 = (-w22 * v1 + w12 * v2) * inv_det;
+        dl2 = ( w12 * v1 - w11 * v2) * inv_det;
+    }} else {{
+        real_t half_tr = R(0.5) * tr;
+        real_t half_df = R(0.5) * (w11 - w22);
+        real_t w_max = r_max(half_tr + r_hypot(half_df, w12), EPS_PIVOT);
+        dl1 = -v1 / w_max;
+        dl2 = -v2 / w_max;
+    }}
+    *a1_out = l1_old + dl1;
+    *a2_out = l2_old + dl2;
+}}
+
+__device__ __forceinline__ void fs_project_2d_iso(
+    real_t a1, real_t a2, real_t cap, real_t* out1, real_t* out2
+) {{
+    real_t rt = r_hypot(a1, a2);
+    if (rt > cap && rt > EPS_NORM) {{
+        real_t sc = cap / rt;
+        *out1 = a1 * sc;
+        *out2 = a2 * sc;
+    }} else {{
+        *out1 = a1;
+        *out2 = a2;
+    }}
+}}
+
+// Exact Euclidean closest-point projection of `a` onto the N-dimensional axis-aligned
+// ellipsoid `sum_i (t_i / c_i)^2 <= 1` via safeguarded 1D KKT secular Newton-bisection.
+// Always executes the secular solve in FP64 so extreme anisotropy (e.g. mu >> mu_spin >> mu_roll)
+// remains overflow/underflow-safe in both FP32 and FP64 kernel builds.
+// Matches Rust `fg_solver::featherstone::project_ellipsoid_kkt`.
+template <int N>
+__device__ __forceinline__ void fs_project_ellipsoid_kkt(
+    const real_t a[N], const real_t c[N], double eps_cap, real_t out[N]
+) {{
+    double af[N], cf[N];
+    bool active[N];
+    double c_max = 0.0;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        out[i] = R(0.0);
+        af[i] = 0.0;
+        cf[i] = 0.0;
+        active[i] = false;
+        double ci = (double)c[i];
+        double ai = (double)a[i];
+        if (isfinite(ci) && ci > eps_cap && isfinite(ai)) {{
+            active[i] = true;
+            cf[i] = ci;
+            af[i] = ai;
+            if (ci > c_max) c_max = ci;
+        }}
+    }}
+    if (c_max <= 0.0) return;
+
+    // Normalize by 1 / c_max so semi-axes lie in (0, 1].
+    double inv_cmax = 1.0 / c_max;
+    double u2_sum = 0.0;
+    double r2_sum = 0.0;
+    double c_min = 1.0;
+    double s_lb_axis = 0.0;
+    double a_hat[N], ca[N], c2[N];
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        a_hat[i] = 0.0;
+        ca[i] = 0.0;
+        c2[i] = 0.0;
+        if (!active[i]) continue;
+        double ch = cf[i] * inv_cmax;
+        if (ch < 1e-150) {{
+            active[i] = false;
+            continue;
+        }}
+        double ah = af[i] * inv_cmax;
+        a_hat[i] = ah;
+        double u = ah / ch;
+        u2_sum += u * u;
+        double cai = ch * ah;
+        double c2i = ch * ch;
+        ca[i] = cai;
+        c2[i] = c2i;
+        r2_sum += cai * cai;
+        if (ch < c_min) c_min = ch;
+        double lb_i = fabs(cai) - c2i;
+        if (lb_i > s_lb_axis) s_lb_axis = lb_i;
+    }}
+    if (u2_sum <= 1.0) {{
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {{
+            if (active[i]) out[i] = a[i];
+        }}
+        return;
+    }}
+
+    // Solve g(s) = sum_i (c_i * a_i / (c_i^2 + s))^2 - 1 = 0 for s > 0 (decreasing & convex).
+    double r = sqrt(r2_sum);
+    double c_min2 = c_min * c_min;
+    double lo = fmax(fmax(r - 1.0, s_lb_axis), 0.0);
+    double hi = fmax(r - c_min2, lo);
+    hi = hi * (1.0 + 1e-12) + 1e-15 * r;
+
+    double g0 = -1.0;
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        if (active[i]) {{
+            double q = ca[i] / (c2[i] + lo);
+            g0 += q * q;
+        }}
+    }}
+
+    double s = lo;
+    if (g0 < -1e-13) {{
+        hi = lo;
+        lo = 0.0;
+        s = 0.5 * hi;
+    }}
+
+    if (fabs(g0) > 1e-13) {{
+        for (int iter = 0; iter < 64; ++iter) {{
+            double g = -1.0;
+            double gp = 0.0;
+            #pragma unroll
+            for (int i = 0; i < N; ++i) {{
+                if (active[i]) {{
+                    double d = c2[i] + s;
+                    double q = ca[i] / d;
+                    double q2 = q * q;
+                    g += q2;
+                    gp -= 2.0 * q2 / d;
+                }}
+            }}
+            if (fabs(g) <= 1e-13) break;
+            if (g > 0.0) lo = s;
+            else hi = s;
+            double span = hi - lo;
+            double scale_s = fmax(fmax(lo, hi), fmax(c_min2, 1e-30));
+            if (span <= 1e-14 * scale_s) break;
+            double s_next = 0.5 * (lo + hi);
+            if (gp < 0.0 && isfinite(gp)) {{
+                double cand = s - g / gp;
+                if (isfinite(cand) && cand > lo && cand < hi) s_next = cand;
+            }}
+            if (fabs(s_next - s) <= 1e-14 * fmax(s, fmax(c_min2, 1e-30))) {{
+                s = s_next;
+                break;
+            }}
+            s = s_next;
+        }}
+    }}
+
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {{
+        if (active[i]) {{
+            double ti = c_max * (c2[i] * a_hat[i]) / (c2[i] + s);
+            out[i] = (real_t)ti;
+        }}
+    }}
+}}
+
+#if FS_HAS_MAT_PROPS
+__device__ __forceinline__ void fs_project_2d_aniso(
+    real_t a1, real_t a2, real_t c_fwd, real_t c_rev, real_t c_lat,
+    real_t* out1, real_t* out2
+) {{
+    real_t c1 = (a1 <= R(0.0)) ? c_fwd : c_rev;
+    real_t a_arr[2] = {{a1, a2}};
+    real_t c_arr[2] = {{c1, c_lat}};
+    real_t p_arr[2];
+    fs_project_ellipsoid_kkt<2>(a_arr, c_arr, (double)EPS_NORM, p_arr);
+    *out1 = p_arr[0];
+    *out2 = p_arr[1];
+}}
+#endif
+
+__device__ __forceinline__ real_t fs_row_anc_dot(
+    int body_id, int ws_row_off, int wsB, int tid,
+    const real_t* __restrict__ ws_J, const real_t qd_cur[FS_NV]
+) {{
+    int st = FS_BODY_ANC_START[body_id];
+    int cnt = FS_BODY_ANC_CNT[body_id];
+    real_t acc = R(0.0);
+    for (int p = 0; p < cnt; ++p) {{
+        int k = FS_BODY_ANC_DOFS[st + p];
+        acc += ws_J[(ws_row_off + k) * wsB + tid] * qd_cur[k];
+    }}
+    return acc;
+}}
+
+#if FS_HAS_BEAMS
+__device__ __noinline__ real_t fs_general_friction_step(
+#else
+__device__ __forceinline__ real_t fs_general_friction_step(
+#endif
+    FsContactBuf* cb, int ci, real_t eps_reg,
+    real_t qd_cur[FS_NV],
+    const real_t* __restrict__ ws_J,
+    const real_t* __restrict__ ws_Z,
+    int tid, int wsB
+) {{
+    real_t lam_n = cb->lam[ci * 3 + 0];
+    int base = ci * FS_CONDIM * FS_NV_RAW;
+    int bi = cb->body[ci];
+    int st = FS_BODY_ANC_START[bi];
+    int cnt = FS_BODY_ANC_CNT[bi];
+    real_t l1_old = cb->lam[ci * 3 + 1];
+    real_t l2_old = cb->lam[ci * 3 + 2];
+    real_t t1_new = R(0.0), t2_new = R(0.0);
+    real_t max_d = R(0.0);
+#if FS_CONDIM >= 4
+    real_t ls_old = cb->lam_ang[ci * 3 + 0];
+    real_t ls_new = R(0.0);
+#endif
+#if FS_CONDIM >= 6
+    real_t r1_old = cb->lam_ang[ci * 3 + 1];
+    real_t r2_old = cb->lam_ang[ci * 3 + 2];
+    real_t r1_new = R(0.0), r2_new = R(0.0);
+#endif
+
+#if FS_ELLIPTIC_CONE && FS_CONDIM >= 4
+    if (lam_n > EPS_NORM) {{
+        real_t mu_f = cb->mu[ci];
+#if FS_HAS_MAT_PROPS
+        real_t mu_r = cb->mu_rev[ci];
+        real_t mu_l = cb->mu_lat[ci];
+        bool has_tan = (mu_f > EPS_NORM || mu_r > EPS_NORM || mu_l > EPS_NORM);
+#else
+        bool has_tan = (mu_f > EPS_NORM);
+#endif
+        if (has_tan) {{
+            real_t vt1 = R(0.0), vt2 = R(0.0);
+            for (int p = 0; p < cnt; ++p) {{
+                int k = FS_BODY_ANC_DOFS[st + p];
+                real_t qk = qd_cur[k];
+                vt1 += ws_J[(base + FS_NV_RAW + k) * wsB + tid] * qk;
+                vt2 += ws_J[(base + 2 * FS_NV_RAW + k) * wsB + tid] * qk;
+            }}
+            real_t w11 = cb->W[ci * 4 + 1] + eps_reg;
+            real_t w12 = cb->W[ci * 4 + 2];
+            real_t w22 = cb->W[ci * 4 + 3] + eps_reg;
+            fs_solve_2x2_unconstrained(w11, w12, w22, vt1, vt2, l1_old, l2_old, &t1_new, &t2_new);
+        }}
+
+        if (FS_TORSIONAL_MU > EPS_NORM) {{
+            real_t ws = R(0.0);
+            for (int p = 0; p < cnt; ++p) {{
+                int k = FS_BODY_ANC_DOFS[st + p];
+                ws += ws_J[(base + 3 * FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
+            }}
+            real_t wss = r_max(cb->W_ang[ci * 4 + 0] + eps_reg, EPS_PIVOT);
+            ls_new = ls_old - ws / wss;
+        }}
+
+#if FS_CONDIM >= 6
+        if (FS_ROLLING_MU > EPS_NORM) {{
+            real_t wr1 = R(0.0), wr2 = R(0.0);
+            for (int p = 0; p < cnt; ++p) {{
+                int k = FS_BODY_ANC_DOFS[st + p];
+                real_t qk = qd_cur[k];
+                wr1 += ws_J[(base + 4 * FS_NV_RAW + k) * wsB + tid] * qk;
+                wr2 += ws_J[(base + 5 * FS_NV_RAW + k) * wsB + tid] * qk;
+            }}
+            real_t w44 = cb->W_ang[ci * 4 + 1] + eps_reg;
+            real_t w45 = cb->W_ang[ci * 4 + 2];
+            real_t w55 = cb->W_ang[ci * 4 + 3] + eps_reg;
+            fs_solve_2x2_unconstrained(w44, w45, w55, wr1, wr2, r1_old, r2_old, &r1_new, &r2_new);
+        }}
+#endif
+
+#if FS_HAS_MAT_PROPS
+        real_t mu1_e = (t1_new <= R(0.0)) ? mu_f : mu_r;
+        real_t c1 = (mu1_e > EPS_NORM) ? (mu1_e * lam_n) : R(0.0);
+        real_t c2 = (mu_l > EPS_NORM) ? (mu_l * lam_n) : R(0.0);
+#else
+        real_t c1 = (mu_f > EPS_NORM) ? (mu_f * lam_n) : R(0.0);
+        real_t c2 = c1;
+#endif
+        real_t cs = (FS_TORSIONAL_MU > EPS_NORM) ? (FS_TORSIONAL_MU * lam_n) : R(0.0);
+#if FS_CONDIM >= 6
+        real_t cr = (FS_ROLLING_MU > EPS_NORM) ? (FS_ROLLING_MU * lam_n) : R(0.0);
+        real_t a_ell[5] = {{t1_new, t2_new, ls_new, r1_new, r2_new}};
+        real_t c_ell[5] = {{c1, c2, cs, cr, cr}};
+        real_t p_ell[5];
+        fs_project_ellipsoid_kkt<5>(a_ell, c_ell, 0.0, p_ell);
+        t1_new = p_ell[0];
+        t2_new = p_ell[1];
+        ls_new = p_ell[2];
+        r1_new = p_ell[3];
+        r2_new = p_ell[4];
+#else
+        real_t a_ell[3] = {{t1_new, t2_new, ls_new}};
+        real_t c_ell[3] = {{c1, c2, cs}};
+        real_t p_ell[3];
+        fs_project_ellipsoid_kkt<3>(a_ell, c_ell, 0.0, p_ell);
+        t1_new = p_ell[0];
+        t2_new = p_ell[1];
+        ls_new = p_ell[2];
+#endif
+    }}
+
+    real_t dt1 = t1_new - l1_old;
+    real_t dt2 = t2_new - l2_old;
+    if (dt1 != R(0.0) || dt2 != R(0.0)) {{
+        max_d = r_max(max_d, r_max(r_abs(dt1), r_abs(dt2)));
+        cb->lam[ci * 3 + 1] = t1_new;
+        cb->lam[ci * 3 + 2] = t2_new;
+        for (int k = 0; k < FS_NV_RAW; ++k) {{
+            qd_cur[k] += dt1 * ws_Z[(base + FS_NV_RAW + k) * wsB + tid]
+                       + dt2 * ws_Z[(base + 2 * FS_NV_RAW + k) * wsB + tid];
+        }}
+    }}
+    real_t dls = ls_new - ls_old;
+    if (dls != R(0.0)) {{
+        max_d = r_max(max_d, r_abs(dls));
+        cb->lam_ang[ci * 3 + 0] = ls_new;
+        for (int k = 0; k < FS_NV_RAW; ++k) {{
+            qd_cur[k] += dls * ws_Z[(base + 3 * FS_NV_RAW + k) * wsB + tid];
+        }}
+    }}
+#if FS_CONDIM >= 6
+    real_t dr1 = r1_new - r1_old;
+    real_t dr2 = r2_new - r2_old;
+    if (dr1 != R(0.0) || dr2 != R(0.0)) {{
+        max_d = r_max(max_d, r_max(r_abs(dr1), r_abs(dr2)));
+        cb->lam_ang[ci * 3 + 1] = r1_new;
+        cb->lam_ang[ci * 3 + 2] = r2_new;
+        for (int k = 0; k < FS_NV_RAW; ++k) {{
+            qd_cur[k] += dr1 * ws_Z[(base + 4 * FS_NV_RAW + k) * wsB + tid]
+                       + dr2 * ws_Z[(base + 5 * FS_NV_RAW + k) * wsB + tid];
+        }}
+    }}
+#endif
+#else
+    // Sequential Gauss-Seidel updates matching FeatherstoneRefSolver:
+    // apply dt1/dt2 to qd_cur BEFORE torsional spin, and dls BEFORE rolling.
+    if (lam_n > EPS_NORM) {{
+        real_t mu_f = cb->mu[ci];
+#if FS_HAS_MAT_PROPS
+        real_t mu_r = cb->mu_rev[ci];
+        real_t mu_l = cb->mu_lat[ci];
+        bool has_tan = ((mu_f * lam_n) > EPS_NORM || (mu_r * lam_n) > EPS_NORM || (mu_l * lam_n) > EPS_NORM);
+#else
+        bool has_tan = ((mu_f * lam_n) > EPS_NORM);
+#endif
+        if (has_tan) {{
+            real_t vt1 = R(0.0), vt2 = R(0.0);
+            for (int p = 0; p < cnt; ++p) {{
+                int k = FS_BODY_ANC_DOFS[st + p];
+                real_t qk = qd_cur[k];
+                vt1 += ws_J[(base + FS_NV_RAW + k) * wsB + tid] * qk;
+                vt2 += ws_J[(base + 2 * FS_NV_RAW + k) * wsB + tid] * qk;
+            }}
+            real_t w11 = cb->W[ci * 4 + 1] + eps_reg;
+            real_t w12 = cb->W[ci * 4 + 2];
+            real_t w22 = cb->W[ci * 4 + 3] + eps_reg;
+            real_t a1 = R(0.0), a2 = R(0.0);
+            fs_solve_2x2_unconstrained(w11, w12, w22, vt1, vt2, l1_old, l2_old, &a1, &a2);
+#if FS_HAS_MAT_PROPS
+            fs_project_2d_aniso(a1, a2, mu_f * lam_n, mu_r * lam_n, mu_l * lam_n, &t1_new, &t2_new);
+#else
+            fs_project_2d_iso(a1, a2, mu_f * lam_n, &t1_new, &t2_new);
+#endif
+        }}
+    }}
+    real_t dt1 = t1_new - l1_old;
+    real_t dt2 = t2_new - l2_old;
+    if (dt1 != R(0.0) || dt2 != R(0.0)) {{
+        max_d = r_max(max_d, r_max(r_abs(dt1), r_abs(dt2)));
+        cb->lam[ci * 3 + 1] = t1_new;
+        cb->lam[ci * 3 + 2] = t2_new;
+        for (int k = 0; k < FS_NV_RAW; ++k) {{
+            qd_cur[k] += dt1 * ws_Z[(base + FS_NV_RAW + k) * wsB + tid]
+                       + dt2 * ws_Z[(base + 2 * FS_NV_RAW + k) * wsB + tid];
+        }}
+    }}
+
+#if FS_CONDIM >= 4
+    {{
+        real_t cap_s = FS_TORSIONAL_MU * lam_n;
+        if (lam_n > EPS_NORM && cap_s > EPS_NORM) {{
+            real_t ws = R(0.0);
+            for (int p = 0; p < cnt; ++p) {{
+                int k = FS_BODY_ANC_DOFS[st + p];
+                ws += ws_J[(base + 3 * FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
+            }}
+            real_t wss = r_max(cb->W_ang[ci * 4 + 0] + eps_reg, EPS_PIVOT);
+            ls_new = r_clamp(ls_old - ws / wss, -cap_s, cap_s);
+        }}
+        real_t dls = ls_new - ls_old;
+        if (dls != R(0.0)) {{
+            max_d = r_max(max_d, r_abs(dls));
+            cb->lam_ang[ci * 3 + 0] = ls_new;
+            for (int k = 0; k < FS_NV_RAW; ++k) {{
+                qd_cur[k] += dls * ws_Z[(base + 3 * FS_NV_RAW + k) * wsB + tid];
+            }}
+        }}
+    }}
+#endif
+
+#if FS_CONDIM >= 6
+    {{
+        real_t cap_r = FS_ROLLING_MU * lam_n;
+        if (lam_n > EPS_NORM && cap_r > EPS_NORM) {{
+            real_t wr1 = R(0.0), wr2 = R(0.0);
+            for (int p = 0; p < cnt; ++p) {{
+                int k = FS_BODY_ANC_DOFS[st + p];
+                real_t qk = qd_cur[k];
+                wr1 += ws_J[(base + 4 * FS_NV_RAW + k) * wsB + tid] * qk;
+                wr2 += ws_J[(base + 5 * FS_NV_RAW + k) * wsB + tid] * qk;
+            }}
+            real_t w44 = cb->W_ang[ci * 4 + 1] + eps_reg;
+            real_t w45 = cb->W_ang[ci * 4 + 2];
+            real_t w55 = cb->W_ang[ci * 4 + 3] + eps_reg;
+            real_t ar1 = R(0.0), ar2 = R(0.0);
+            fs_solve_2x2_unconstrained(w44, w45, w55, wr1, wr2, r1_old, r2_old, &ar1, &ar2);
+            fs_project_2d_iso(ar1, ar2, cap_r, &r1_new, &r2_new);
+        }}
+        real_t dr1 = r1_new - r1_old;
+        real_t dr2 = r2_new - r2_old;
+        if (dr1 != R(0.0) || dr2 != R(0.0)) {{
+            max_d = r_max(max_d, r_max(r_abs(dr1), r_abs(dr2)));
+            cb->lam_ang[ci * 3 + 1] = r1_new;
+            cb->lam_ang[ci * 3 + 2] = r2_new;
+            for (int k = 0; k < FS_NV_RAW; ++k) {{
+                qd_cur[k] += dr1 * ws_Z[(base + 4 * FS_NV_RAW + k) * wsB + tid]
+                           + dr2 * ws_Z[(base + 5 * FS_NV_RAW + k) * wsB + tid];
+            }}
+        }}
+    }}
+#endif
+#endif
+    return max_d;
+}}
+
+#if FS_CONTACT_SOLVER == FS_SOLVER_NEWTON
+__device__ __forceinline__ bool fs_chol_solve_ws(
+    int k_act, const int idx_map[FS_MAX_C], real_t damp,
+    const real_t b_red[FS_MAX_C], real_t x_red[FS_MAX_C],
+    const real_t* __restrict__ ws_A,
+    real_t* __restrict__ ws_L,
+    int wsB, int tid
+) {{
+    for (int i = 0; i < k_act; ++i) {{
+        int ir = idx_map[i];
+        for (int j = 0; j <= i; ++j) {{
+            int jc = idx_map[j];
+            real_t sum = ws_A[(ir * FS_MAX_C + jc) * wsB + tid];
+            if (i == j) sum += damp;
+            for (int m = 0; m < j; ++m) {{
+                sum -= ws_L[(i * FS_MAX_C + m) * wsB + tid] * ws_L[(j * FS_MAX_C + m) * wsB + tid];
+            }}
+            if (i == j) {{
+                if (!(sum > R(1e-18))) return false;
+                ws_L[(i * FS_MAX_C + i) * wsB + tid] = r_sqrt(sum);
+            }} else {{
+                ws_L[(i * FS_MAX_C + j) * wsB + tid] = sum / ws_L[(j * FS_MAX_C + j) * wsB + tid];
+            }}
+        }}
+    }}
+    for (int i = 0; i < k_act; ++i) {{
+        real_t s = b_red[i];
+        for (int m = 0; m < i; ++m) s -= ws_L[(i * FS_MAX_C + m) * wsB + tid] * x_red[m];
+        x_red[i] = s / ws_L[(i * FS_MAX_C + i) * wsB + tid];
+    }}
+    for (int i = k_act - 1; i >= 0; --i) {{
+        real_t s = x_red[i];
+        for (int m = i + 1; m < k_act; ++m) s -= ws_L[(m * FS_MAX_C + i) * wsB + tid] * x_red[m];
+        x_red[i] = s / ws_L[(i * FS_MAX_C + i) * wsB + tid];
+    }}
+    return true;
+}}
+
+__device__ __noinline__ bool fs_newton_normal_solve(
+    FsContactBuf* cb, int n_c,
+    real_t qd_cur[FS_NV],
+    const real_t* __restrict__ ws_J,
+    const real_t* __restrict__ ws_Z,
+    const real_t* __restrict__ ws_A,
+    real_t* __restrict__ ws_L,
+    int wsB, int tid
+) {{
+    real_t res[FS_MAX_C], lam_old[FS_MAX_C], dlam[FS_MAX_C];
+    bool active[FS_MAX_C];
+    for (int i = 0; i < n_c; ++i) {{
+        int ibase = i * FS_CONDIM * FS_NV_RAW;
+        real_t vn = fs_row_anc_dot(cb->body[i], ibase, wsB, tid, ws_J, qd_cur);
+        real_t ln = cb->lam[i * 3 + 0];
+        lam_old[i] = ln;
+        real_t r_i = cb->bias[i] - vn;
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+        if (cb->use_sr[i] != 0) r_i -= cb->r_reg[i] * ln;
+#endif
+        res[i] = r_i;
+        dlam[i] = R(0.0);
+        active[i] = true;
+    }}
+    const int max_passes = (n_c * 2 + 4 < 24) ? (n_c * 2 + 4) : 24;
+    int last_dropped = -1;
+    bool solved = true;
+    for (int pass = 0; pass < max_passes; ++pass) {{
+        int idx_map[FS_MAX_C];
+        real_t b_red[FS_MAX_C], x_red[FS_MAX_C];
+        int k_act = 0;
+        for (int i = 0; i < n_c; ++i) {{
+            if (active[i]) idx_map[k_act++] = i;
+            else dlam[i] = -lam_old[i];
+        }}
+        if (k_act > 0) {{
+            real_t tr = R(0.0);
+            for (int r = 0; r < k_act; ++r) {{
+                int ir = idx_map[r];
+                real_t br = res[ir];
+                for (int j = 0; j < n_c; ++j) {{
+                    if (!active[j]) br -= ws_A[(ir * FS_MAX_C + j) * wsB + tid] * (-lam_old[j]);
+                }}
+                b_red[r] = br;
+                tr += ws_A[(ir * FS_MAX_C + ir) * wsB + tid];
+            }}
+            real_t avg_diag = tr / (real_t)k_act;
+            bool ok = fs_chol_solve_ws(k_act, idx_map, R(0.0), b_red, x_red, ws_A, ws_L, wsB, tid);
+            if (!ok) {{
+                real_t damp1 = r_max(R(1e-6) * avg_diag, R(1e-7));
+                ok = fs_chol_solve_ws(k_act, idx_map, damp1, b_red, x_red, ws_A, ws_L, wsB, tid);
+            }}
+            if (!ok) {{
+                real_t damp2 = r_max(R(1e-3) * avg_diag, R(1e-4));
+                ok = fs_chol_solve_ws(k_act, idx_map, damp2, b_red, x_red, ws_A, ws_L, wsB, tid);
+            }}
+            if (!ok) {{ solved = false; break; }}
+            for (int r = 0; r < k_act; ++r) dlam[idx_map[r]] = x_red[r];
+        }}
+
+        int bad_primal = -1;
+        real_t min_lam = -R(1e-9);
+        for (int i = 0; i < n_c; ++i) {{
+            if (!active[i]) continue;
+            real_t lnew = lam_old[i] + dlam[i];
+            if (lnew < min_lam) {{
+                min_lam = lnew;
+                bad_primal = i;
+            }}
+        }}
+        if (bad_primal >= 0) {{
+            active[bad_primal] = false;
+            last_dropped = bad_primal;
+            continue;
+        }}
+
+        int bad_dual = -1;
+        real_t min_grad = R(0.0);
+        for (int i = 0; i < n_c; ++i) {{
+            if (active[i] || i == last_dropped) continue;
+            real_t g = -res[i];
+            for (int j = 0; j < n_c; ++j) g += ws_A[(i * FS_MAX_C + j) * wsB + tid] * dlam[j];
+            real_t thr = -R(1e-7) * r_max(R(1.0), r_abs(res[i]));
+            if (g < thr && g < min_grad) {{
+                min_grad = g;
+                bad_dual = i;
+            }}
+        }}
+        if (bad_dual >= 0) {{
+            active[bad_dual] = true;
+            last_dropped = -1;
+            continue;
+        }}
+        break;
+    }}
+    if (!solved) return false;
+    for (int i = 0; i < n_c; ++i) {{
+        real_t ln_new = r_max(lam_old[i] + dlam[i], R(0.0));
+        real_t dn = ln_new - lam_old[i];
+        if (dn != R(0.0)) {{
+            cb->lam[i * 3 + 0] = ln_new;
+            int ibase = i * FS_CONDIM * FS_NV_RAW;
+            for (int k = 0; k < FS_NV_RAW; ++k) {{
+                qd_cur[k] += dn * ws_Z[(ibase + k) * wsB + tid];
+            }}
+        }}
+    }}
+    return true;
+}}
+#endif
+
+#if FS_HAS_BEAMS
+__device__ __noinline__ void fs_add_contact(
+#else
 __device__ __forceinline__ void fs_add_contact(
+#endif
     FsContactBuf* cb,
     int body_id, int foot_id, int site_id,
+    int cid, int sub_id, int mat_id,
     const real_t p_con[3], const real_t n_w[3],
-    real_t pen, real_t mu_eff, real_t rest_c,
-    real_t erp, real_t cfm, real_t inv_h, real_t max_bvel,
+    real_t pen, real_t muc, real_t rest_c,
+    real_t erp, real_t cfm, real_t h_step, real_t inv_h, real_t max_bvel,
+    const real_t* __restrict__ mat_mu_table,
+    const real_t* __restrict__ mat_props_table,
     const real_t p_w[FS_NB * 3],
     const real_t R_w[FS_NB * 9],
     const real_t E_rel[FS_NB * 9],
@@ -1304,8 +2103,13 @@ __device__ __forceinline__ void fs_add_contact(
     }} else {{
         cb->n_c = slot + 1;
     }}
+
     real_t t1[3], t2[3];
+#if FS_HAS_MAT_PROPS
+    fs_contact_tangent_basis_aniso(n_w, R_w + body_id * 9, t1, t2);
+#else
     fs_contact_tangent_basis(n_w, t1, t2);
+#endif
     real_t J0[FS_NV], J1[FS_NV], J2[FS_NV];
     fs_point_contact_jacobian(body_id, p_con, n_w, t1, t2, p_w, R_w, E_rel, r_rel, J0, J1, J2);
     real_t Z0[FS_NV], Z1[FS_NV], Z2[FS_NV];
@@ -1327,7 +2131,7 @@ __device__ __forceinline__ void fs_add_contact(
                 cb->n + prev * 3, cb->t1 + prev * 3, cb->t2 + prev * 3,
                 p_w, R_w, E_rel, r_rel, pJ0, pJ1, pJ2
             );
-            int pbase = prev * 3 * FS_NV_RAW;
+            int pbase = prev * FS_CONDIM * FS_NV_RAW;
             for (int k = 0; k < FS_NV_RAW; ++k) {{
                 ws_J[(pbase + 0 * FS_NV_RAW + k) * wsB + tid] = pJ0[k];
                 ws_J[(pbase + 1 * FS_NV_RAW + k) * wsB + tid] = pJ1[k];
@@ -1372,7 +2176,7 @@ __device__ __forceinline__ void fs_add_contact(
         cb->W_fast[tri_idx(r0 + 2, r0 + 1)] = w12;
         cb->W_fast[tri_idx(r0 + 2, r0 + 2)] = w22;
         for (int prev = 0; prev < slot; ++prev) {{
-            int pbase = prev * 3 * FS_NV_RAW;
+            int pbase = prev * FS_CONDIM * FS_NV_RAW;
             int c0 = prev * 3;
             real_t b00=R(0.0), b01=R(0.0), b02=R(0.0);
             real_t b10=R(0.0), b11=R(0.0), b12=R(0.0);
@@ -1404,10 +2208,10 @@ __device__ __forceinline__ void fs_add_contact(
             ws_Z[(base + 3 * FS_NV_RAW + k) * wsB + tid] = va[k];
             wss += ws_J[(base + 3 * FS_NV_RAW + k) * wsB + tid] * va[k];
         }}
-        cb->W_ang[slot * 4 + 0] = wss + cfm;
-        cb->W_ang[slot * 4 + 1] = cfm;
+        cb->W_ang[slot * 4 + 0] = wss;
+        cb->W_ang[slot * 4 + 1] = R(0.0);
         cb->W_ang[slot * 4 + 2] = R(0.0);
-        cb->W_ang[slot * 4 + 3] = cfm;
+        cb->W_ang[slot * 4 + 3] = R(0.0);
         cb->lam_ang[slot * 3 + 0] = R(0.0);
         cb->lam_ang[slot * 3 + 1] = R(0.0);
         cb->lam_ang[slot * 3 + 2] = R(0.0);
@@ -1433,18 +2237,95 @@ __device__ __forceinline__ void fs_add_contact(
             wr12 += j1k * va[k];
             wr22 += j2k * va[k];
         }}
-        cb->W_ang[slot * 4 + 1] = wr11 + cfm;
+        cb->W_ang[slot * 4 + 1] = wr11;
         cb->W_ang[slot * 4 + 2] = wr12;
-        cb->W_ang[slot * 4 + 3] = wr22 + cfm;
+        cb->W_ang[slot * 4 + 3] = wr22;
     }}
 #endif
 
+    real_t rest_eff = rest_c;
+    real_t mu_eff = muc;
+#if FS_HAS_MAT_PROPS
+    int mid = (mat_id < 0) ? 0 : ((mat_id >= FS_NMATS) ? (FS_NMATS - 1) : mat_id);
+    const real_t* mp = mat_props_table + mid * 6;
+    mu_eff = muc * mp[0];
+    real_t mu_rev_eff = muc * mp[1];
+    real_t mu_lat_eff = muc * mp[2];
+    real_t mat_sr0 = mp[3];
+    real_t mat_sr1 = mp[4];
+    rest_eff = r_max(rest_c, r_max(mp[5], R(0.0)));
+#else
+    mu_eff = muc * fs_mat_mu(mat_mu_table, mat_id);
+#endif
+
 #if FS_SPLIT_IMPULSE
-    real_t v_rest = (rest_c > R(0.0) && vn_pre < R(-0.05) && (pen > vn_pre / inv_h)) ? (-rest_c * vn_pre) : R(0.0);
+    real_t v_rest = (rest_eff > R(0.0) && vn_pre < R(-0.05) && (pen > vn_pre / inv_h)) ? (-rest_eff * vn_pre) : R(0.0);
+#else
+    real_t v_rest = (rest_eff > R(0.0) && vn_pre < R(-0.5) && (pen > vn_pre * h_step)) ? (-rest_eff * vn_pre) : R(0.0);
+#endif
+
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+    real_t sr0_c = FS_SOLREF_0, sr1_c = FS_SOLREF_1;
+    bool use_sr_c = (FS_USE_SOLREF != 0);
+#if FS_HAS_MAT_PROPS
+    if (mat_sr0 != R(0.0)) {{
+        sr0_c = mat_sr0;
+        sr1_c = (mat_sr1 != R(0.0)) ? mat_sr1 : R(1.0);
+        use_sr_c = true;
+    }}
+#endif
+    real_t r_reg_c = cfm;
+    real_t bias = R(0.0);
+    if (use_sr_c && pen >= R(0.0)) {{
+        real_t d_min = FS_SOLIMP_DMIN, d_max = FS_SOLIMP_DMAX;
+        real_t x_imp = (FS_SOLIMP_WIDTH > R(1e-9)) ? r_clamp(pen / FS_SOLIMP_WIDTH, R(0.0), R(1.0)) : R(1.0);
+        real_t p_imp = FS_SOLIMP_POW;
+        real_t m_imp = r_clamp(FS_SOLIMP_MID, R(1e-4), R(1.0) - R(1e-4));
+        real_t y_imp;
+        if (r_abs(p_imp - R(1.0)) < R(1e-6)) {{
+            y_imp = x_imp;
+        }} else if (x_imp <= R(0.0)) {{
+            y_imp = R(0.0);
+        }} else if (x_imp >= R(1.0)) {{
+            y_imp = R(1.0);
+        }} else if (x_imp <= m_imp) {{
+            y_imp = r_pow(x_imp, p_imp) / r_max(r_pow(m_imp, p_imp - R(1.0)), R(1e-12));
+        }} else {{
+            y_imp = R(1.0) - r_pow(R(1.0) - x_imp, p_imp) / r_max(r_pow(R(1.0) - m_imp, p_imp - R(1.0)), R(1e-12));
+        }}
+        real_t d_val = r_clamp(d_min + y_imp * (d_max - d_min), R(1e-4), R(1.0) - R(1e-4));
+        real_t k_imp = R(0.0), b_imp = R(0.0);
+        if (sr0_c > R(0.0) && sr1_c > R(0.0)) {{
+            b_imp = R(2.0) / (d_max * sr0_c);
+            k_imp = R(1.0) / (d_max * d_max * sr0_c * sr0_c * sr1_c * sr1_c);
+        }} else {{
+            k_imp = (sr0_c < R(0.0)) ? (-sr0_c / (d_max * d_max)) : R(0.0);
+            b_imp = (sr1_c < R(0.0)) ? (-sr1_c / d_max) : R(0.0);
+        }}
+        r_reg_c = ((R(1.0) - d_val) / d_val) * r_max(w00, R(1e-9)) + cfm;
+#if FS_SPLIT_IMPULSE
+        bias = v_rest;
+#else
+        real_t v_sd = (vn_pre + h_step * k_imp * pen) / (R(1.0) + h_step * b_imp + h_step * h_step * k_imp);
+        bias = r_min(v_sd, max_bvel);
+        if (v_rest > R(0.0)) bias = r_max(bias, v_rest);
+#endif
+    }} else {{
+#if FS_SPLIT_IMPULSE
+        bias = (pen >= R(0.0)) ? r_max(R(0.0), v_rest) : r_max(pen * inv_h, v_rest);
+#else
+        bias = (pen > R(0.0)) ? r_max(r_min(erp * pen * inv_h, max_bvel), v_rest) : ((v_rest > R(0.0)) ? v_rest : (pen * inv_h));
+#endif
+    }}
+    cb->r_reg[slot] = r_reg_c;
+    cb->use_sr[slot] = (use_sr_c && pen >= R(0.0)) ? 1 : 0;
+#else
+    real_t r_reg_c = cfm;
+#if FS_SPLIT_IMPULSE
     real_t bias = (pen >= R(0.0)) ? r_max(R(0.0), v_rest) : r_max(pen * inv_h, v_rest);
 #else
-    real_t v_rest = (rest_c > R(0.0) && vn_pre < R(-0.5)) ? (-rest_c * vn_pre) : R(0.0);
-    real_t bias = (pen > R(0.0)) ? r_max(r_min(erp * pen * inv_h, max_bvel), v_rest) : (pen * inv_h);
+    real_t bias = (pen > R(0.0)) ? r_max(r_min(erp * pen * inv_h, max_bvel), v_rest) : ((v_rest > R(0.0)) ? v_rest : (pen * inv_h));
+#endif
 #endif
 
     cb->body[slot] = body_id;
@@ -1454,16 +2335,82 @@ __device__ __forceinline__ void fs_add_contact(
     cb->t1[slot*3+0] = t1[0]; cb->t1[slot*3+1] = t1[1]; cb->t1[slot*3+2] = t1[2];
     cb->t2[slot*3+0] = t2[0]; cb->t2[slot*3+1] = t2[1]; cb->t2[slot*3+2] = t2[2];
     cb->mu[slot] = mu_eff;
+#if FS_HAS_MAT_PROPS
+    cb->mu_rev[slot] = mu_rev_eff;
+    cb->mu_lat[slot] = mu_lat_eff;
+#endif
+#if FS_WARM_ENABLED
+    cb->key[slot] = fs_pack_warm_key(body_id, cid, sub_id, mat_id, p_con);
+#endif
     cb->pen[slot] = pen;
     cb->bias[slot] = bias;
-    cb->W[slot*4+0] = w00 + cfm;
-    cb->W[slot*4+1] = w11 + cfm;
+    cb->W[slot*4+0] = w00 + r_reg_c;
+    cb->W[slot*4+1] = w11;
     cb->W[slot*4+2] = w12;
-    cb->W[slot*4+3] = w22 + cfm;
+    cb->W[slot*4+3] = w22;
     cb->lam[slot*3+0] = R(0.0);
     cb->lam[slot*3+1] = R(0.0);
     cb->lam[slot*3+2] = R(0.0);
 }}
+
+#if FS_GOLDEN_ITERS > 0
+#if FS_HAS_BEAMS
+__device__ __noinline__ void fs_capsule_golden_refine(
+#else
+__device__ __forceinline__ void fs_capsule_golden_refine(
+#endif
+    const real_t pa_w[3], const real_t pb_w[3], real_t best_u,
+    const real_t* __restrict__ sdf_buf,
+    SdfHit* best_h_inout, real_t best_pt_inout[3]
+) {{
+    SdfHit best_h = *best_h_inout;
+    real_t best_pt[3] = {{best_pt_inout[0], best_pt_inout[1], best_pt_inout[2]}};
+    real_t u_lo = r_max(R(0.0), best_u - R(0.25));
+    real_t u_hi = r_min(R(1.0), best_u + R(0.25));
+    const real_t gr = R(0.6180339887498949);
+    real_t u1 = u_hi - gr * (u_hi - u_lo);
+    real_t u2 = u_lo + gr * (u_hi - u_lo);
+    real_t p1[3] = {{
+        (R(1.0) - u1)*pa_w[0] + u1*pb_w[0],
+        (R(1.0) - u1)*pa_w[1] + u1*pb_w[1],
+        (R(1.0) - u1)*pa_w[2] + u1*pb_w[2],
+    }};
+    real_t p2[3] = {{
+        (R(1.0) - u2)*pa_w[0] + u2*pb_w[0],
+        (R(1.0) - u2)*pa_w[1] + u2*pb_w[1],
+        (R(1.0) - u2)*pa_w[2] + u2*pb_w[2],
+    }};
+    SdfHit h1 = sdf_world_query(p1[0], p1[1], p1[2], sdf_buf);
+    SdfHit h2 = sdf_world_query(p2[0], p2[1], p2[2], sdf_buf);
+    if (h1.phi < best_h.phi) {{ best_h = h1; best_pt[0] = p1[0]; best_pt[1] = p1[1]; best_pt[2] = p1[2]; }}
+    if (h2.phi < best_h.phi) {{ best_h = h2; best_pt[0] = p2[0]; best_pt[1] = p2[1]; best_pt[2] = p2[2]; }}
+    #pragma unroll 1
+    for (int gi = 0; gi < FS_GOLDEN_ITERS; ++gi) {{
+        bool go_left = (h1.phi < h2.phi);
+        if (go_left) {{
+            u_hi = u2; u2 = u1; h2 = h1;
+            u1 = u_hi - gr * (u_hi - u_lo);
+        }} else {{
+            u_lo = u1; u1 = u2; h1 = h2;
+            u2 = u_lo + gr * (u_hi - u_lo);
+        }}
+        real_t ux = go_left ? u1 : u2;
+        real_t px[3] = {{
+            (R(1.0) - ux)*pa_w[0] + ux*pb_w[0],
+            (R(1.0) - ux)*pa_w[1] + ux*pb_w[1],
+            (R(1.0) - ux)*pa_w[2] + ux*pb_w[2],
+        }};
+        SdfHit hx = sdf_world_query(px[0], px[1], px[2], sdf_buf);
+        if (hx.phi < best_h.phi) {{ best_h = hx; best_pt[0] = px[0]; best_pt[1] = px[1]; best_pt[2] = px[2]; }}
+        if (go_left) h1 = hx;
+        else h2 = hx;
+    }}
+    *best_h_inout = best_h;
+    best_pt_inout[0] = best_pt[0];
+    best_pt_inout[1] = best_pt[1];
+    best_pt_inout[2] = best_pt[2];
+}}
+#endif
 #endif
 
 __device__ __forceinline__ void fs_write_world_xv(
@@ -1515,7 +2462,7 @@ __device__ __forceinline__ void fs_write_world_xv(
 // ---------------------------------------------------------------------------
 // Kernel 1: Selective / Full GPU Reset (Zero Host Sync)
 // ---------------------------------------------------------------------------
-extern "C" __global__ void featherstone_reset_kernel(
+extern "C" __global__ __launch_bounds__(FS_BLOCK_THREADS) void featherstone_reset_kernel(
     int B, int S,
     const uint8_t* __restrict__ mask,
     const real_t* __restrict__ beam_rest_int,
@@ -1532,7 +2479,9 @@ extern "C" __global__ void featherstone_reset_kernel(
     real_t* __restrict__ body_f_soa,
     real_t* __restrict__ body_col_f_soa,
     real_t* __restrict__ site_norm_soa,
-    uint8_t* __restrict__ failed_mask
+    uint8_t* __restrict__ failed_mask,
+    int64_t* __restrict__ warm_key,
+    real_t* __restrict__ warm_lam
 ) {{
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= B) return;
@@ -1568,9 +2517,9 @@ extern "C" __global__ void featherstone_reset_kernel(
     }}
     for (int m = 0; m < FS_NSITES; ++m) site_norm_soa[m * S + e] = R(0.0);
 
-    real_t p_w[FS_NB * 3], q_w[FS_NB * 4], R_w[FS_NB * 9], E_rel[FS_NB * 9], r_rel[FS_NB * 3], v_b[FS_NB * 6];
-    fs_fk<true>(q, qd, p_w, q_w, R_w, E_rel, r_rel, v_b);
-    fs_write_world_xv(e, S, p_w, q_w, R_w, v_b, x_soa, v_soa);
+    FsFkBuf fkb;
+    fs_fk<true>(q, qd, fkb.p_w, fkb.q_w, fkb.R_w, fkb.E_rel, fkb.r_rel, fkb.v_b);
+    fs_write_world_xv(e, S, fkb.p_w, fkb.q_w, fkb.R_w, fkb.v_b, x_soa, v_soa);
 
 #if FS_HAS_BEAMS && FS_NINT > 0
     for (int ii = 0; ii < FS_NINT; ++ii) {{
@@ -1579,13 +2528,23 @@ extern "C" __global__ void featherstone_reset_kernel(
         for (int c = 0; c < 6; ++c) v_soa[(d * 6 + c) * S + e] = R(0.0);
     }}
 #endif
+#if FS_WARM_ENABLED
+    if (warm_key != nullptr && warm_lam != nullptr) {{
+        for (int c = 0; c < FS_MAX_C; ++c) {{
+            warm_key[c * S + e] = 0;
+            warm_lam[(c * 3 + 0) * S + e] = R(0.0);
+            warm_lam[(c * 3 + 1) * S + e] = R(0.0);
+            warm_lam[(c * 3 + 2) * S + e] = R(0.0);
+        }}
+    }}
+#endif
     failed_mask[e] = 0;
 }}
 
 // ---------------------------------------------------------------------------
 // Kernel 2: Fast FK Sync Kernel (after direct q/qd mutation)
 // ---------------------------------------------------------------------------
-extern "C" __global__ void featherstone_fk_kernel(
+extern "C" __global__ __launch_bounds__(FS_BLOCK_THREADS) void featherstone_fk_kernel(
     int B, int S,
     const real_t* __restrict__ q_soa,
     const real_t* __restrict__ qd_soa,
@@ -1599,9 +2558,9 @@ extern "C" __global__ void featherstone_fk_kernel(
     real_t q[FS_NQ], qd[FS_NV];
     for (int k = 0; k < FS_NQ_RAW; ++k) q[k] = q_soa[k * S + e];
     for (int k = 0; k < FS_NV_RAW; ++k) qd[k] = qd_soa[k * S + e];
-    real_t p_w[FS_NB * 3], q_w[FS_NB * 4], R_w[FS_NB * 9], E_rel[FS_NB * 9], r_rel[FS_NB * 3], v_b[FS_NB * 6];
-    fs_fk<true>(q, qd, p_w, q_w, R_w, E_rel, r_rel, v_b);
-    fs_write_world_xv(e, S, p_w, q_w, R_w, v_b, x_soa, v_soa);
+    FsFkBuf fkb;
+    fs_fk<true>(q, qd, fkb.p_w, fkb.q_w, fkb.R_w, fkb.E_rel, fkb.r_rel, fkb.v_b);
+    fs_write_world_xv(e, S, fkb.p_w, fkb.q_w, fkb.R_w, fkb.v_b, x_soa, v_soa);
     for (int a = 0; a < FS_NACT; ++a) {{
         int qa = FS_Q_OF_ACT[a];
         int va = FS_V_OF_ACT[a];
@@ -1613,7 +2572,7 @@ extern "C" __global__ void featherstone_fk_kernel(
 // ---------------------------------------------------------------------------
 // Kernel 3: Exact FP64/FP32 Diagnostics Kernel (FK, RNEA, CRBA, Sparse LTDL)
 // ---------------------------------------------------------------------------
-extern "C" __global__ void featherstone_diagnostics_kernel(
+extern "C" __global__ __launch_bounds__(FS_BLOCK_THREADS) void featherstone_diagnostics_kernel(
     int B, int S,
     const real_t* __restrict__ q_soa,
     const real_t* __restrict__ qd_soa,
@@ -1633,16 +2592,16 @@ extern "C" __global__ void featherstone_diagnostics_kernel(
     for (int k = 0; k < FS_NV_RAW; ++k) qd[k] = qd_soa[k * S + e];
     real_t m_sc = dr_mass_scale[e];
 
-    real_t p_w[FS_NB * 3], q_w[FS_NB * 4], R_w[FS_NB * 9], E_rel[FS_NB * 9], r_rel[FS_NB * 3], v_b[FS_NB * 6];
-    fs_fk<true>(q, qd, p_w, q_w, R_w, E_rel, r_rel, v_b);
-    fs_write_world_xv(e, B, p_w, q_w, R_w, v_b, out_x, out_v);
+    FsFkBuf fkb;
+    fs_fk<true>(q, qd, fkb.p_w, fkb.q_w, fkb.R_w, fkb.E_rel, fkb.r_rel, fkb.v_b);
+    fs_write_world_xv(e, B, fkb.p_w, fkb.q_w, fkb.R_w, fkb.v_b, out_x, out_v);
 
     real_t c_bias[FS_NV];
-    fs_rnea(qd, R_w, E_rel, r_rel, v_b, m_sc, c_bias);
+    fs_rnea(qd, fkb.R_w, fkb.E_rel, fkb.r_rel, fkb.v_b, m_sc, c_bias);
     for (int k = 0; k < FS_NV_RAW; ++k) out_c_bias[e * FS_NV_RAW + k] = c_bias[k];
 
     real_t D_vec[FS_NV], L_vals[FS_NNZ_L];
-    fs_crba_sparse(E_rel, r_rel, m_sc, ws_Ic, e, B, D_vec, L_vals);
+    fs_crba_sparse(fkb.E_rel, fkb.r_rel, m_sc, ws_Ic, e, B, D_vec, L_vals);
 
     real_t* M_out = out_M_dense + e * (FS_NV_RAW * FS_NV_RAW);
     for (int k = 0; k < FS_NV_RAW * FS_NV_RAW; ++k) M_out[k] = R(0.0);
@@ -1670,10 +2629,15 @@ extern "C" __global__ void featherstone_diagnostics_kernel(
 // ---------------------------------------------------------------------------
 // Kernel 4: Fused Multi-Substep Hybrid Featherstone + Delassus PGS Kernel
 // ---------------------------------------------------------------------------
-extern "C" __global__ void featherstone_step_kernel(
-    int B, int S, int env_offset, int wsB, int steps, real_t h, real_t baked_dt,
+#if !FG_USE_FP64 && !FS_HAS_BEAMS && (FS_CONTACT_SOLVER != FS_SOLVER_NEWTON)
+extern "C" __global__ __launch_bounds__(FS_BLOCK_THREADS, 12) void featherstone_step_kernel(
+#else
+extern "C" __global__ __launch_bounds__(FS_BLOCK_THREADS) void featherstone_step_kernel(
+#endif
+    int B, int S, int env_offset, int wsB, int steps, real_t h_macro, real_t baked_dt,
     const real_t* __restrict__ sdf_buf,
     const real_t* __restrict__ mat_mu_table,
+    const real_t* __restrict__ mat_props_table,
     const int* __restrict__ beam_meta_i,
     const real_t* __restrict__ beam_static_f,
     const real_t* __restrict__ elem_static_f,
@@ -1700,7 +2664,11 @@ extern "C" __global__ void featherstone_step_kernel(
     real_t* __restrict__ ws_Ic,
     real_t* __restrict__ ws_J,
     real_t* __restrict__ ws_Z,
-    real_t* __restrict__ ws_beam_z
+    real_t* __restrict__ ws_beam_z,
+    real_t* __restrict__ ws_A,
+    real_t* __restrict__ ws_L,
+    int64_t* __restrict__ warm_key,
+    real_t* __restrict__ warm_lam
 ) {{
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= wsB) return;
@@ -1721,21 +2689,44 @@ extern "C" __global__ void featherstone_step_kernel(
     for (int k = 0; k < FS_NV_RAW; ++k) qd[k] = qd_soa[k * S + e];
     for (int a = 0; a < FS_NACT; ++a) q_tgt[a] = q_tgt_soa[a * S + e];
 
-    real_t p_w[FS_NB * 3], q_w[FS_NB * 4], R_w[FS_NB * 9], E_rel[FS_NB * 9], r_rel[FS_NB * 3], v_b[FS_NB * 6];
+    FsFkBuf fkb;
+    real_t* p_w = fkb.p_w;
+    real_t* q_w = fkb.q_w;
+    real_t* R_w = fkb.R_w;
+    real_t* E_rel = fkb.E_rel;
+    real_t* r_rel = fkb.r_rel;
+    real_t* v_b = fkb.v_b;
     real_t last_foot_f[FS_NFEET_ALLOC * 3];
     real_t last_body_f[FS_NB * 3];
     real_t last_body_col_f[FS_NB * 3];
+    real_t last_site_norm[FS_NSITES_ALLOC];
     real_t last_jtrq[FS_NACT_ALLOC];
+    for (int fi = 0; fi < FS_NFEET; ++fi) {{
+        last_foot_f[fi*3+0] = R(0.0); last_foot_f[fi*3+1] = R(0.0); last_foot_f[fi*3+2] = R(0.0);
+    }}
+    for (int b = 0; b < FS_NB; ++b) {{
+        for (int c = 0; c < 3; ++c) {{
+            last_body_f[b*3+c] = R(0.0);
+            last_body_col_f[b*3+c] = R(0.0);
+        }}
+    }}
+    for (int m = 0; m < FS_NSITES; ++m) last_site_norm[m] = R(0.0);
+    for (int a = 0; a < FS_NACT; ++a) last_jtrq[a] = R(0.0);
 
     const real_t erp = R({erp:.17g});
     const real_t cfm = R({cfm:.17g});
     const real_t margin = R({speculative_margin:.17g});
     const real_t max_bvel = R({max_baumgarte_vel:.17g});
+    const int n_tgs = (FS_CONTACT_SOLVER == FS_SOLVER_TGS) ? FS_TGS_SUBSTEPS : 1;
+    const int total_substeps = steps * n_tgs;
+    const real_t h = h_macro / (real_t)n_tgs;
     const real_t inv_h = R(1.0) / h;
+    const real_t macro_inv_tgs = R(1.0) / (real_t)n_tgs;
+    const int macro_tail_start = (steps - 1) * n_tgs;
 
     bool env_failed = false;
 
-    for (int step_i = 0; step_i < steps; ++step_i) {{
+    for (int step_i = 0; step_i < total_substeps; ++step_i) {{
         // 1. Forward Kinematics (skip quaternion computation unless hybrid beams need it)
         fs_fk<(FS_HAS_BEAMS != 0)>(q, qd, p_w, q_w, R_w, E_rel, r_rel, v_b);
 
@@ -1768,13 +2759,43 @@ extern "C" __global__ void featherstone_step_kernel(
         FsContactBuf cbuf;
         cbuf.n_c = 0;
         cbuf.n_lim = 0;
-        cbuf.fast_ok = (FS_CONDIM == 3 && !FS_HAS_FRICLOSS && !FS_SPLIT_IMPULSE);
+        cbuf.fast_ok = (FS_CONDIM == 3 && !FS_HAS_FRICLOSS && !FS_SPLIT_IMPULSE && !FS_HAS_MAT_PROPS && FS_CONTACT_SOLVER != FS_SOLVER_NEWTON);
 #if FS_HAS_FRICLOSS
         cbuf.n_fric = 0;
 #endif
         for (int b = 0; b < FS_NB; ++b) {{
             cbuf.j_unsat[b] = 0;
             cbuf.j_tau_sat[b] = R(0.0);
+#if FS_HAS_SPHERICAL
+            if (FS_JTYPE[b] == FS_J_SPH) {{
+                int vo = FS_V_OFF[b];
+                int qo = FS_Q_OFF[b];
+                real_t kd = FS_KD[b] * kd_sc;
+                real_t kp = FS_KP[b] * kp_sc;
+                real_t diag_add = h * kd + h * h * kp;
+                D_vec[vo + 0] += diag_add;
+                D_vec[vo + 1] += diag_add;
+                D_vec[vo + 2] += diag_add;
+                if (kp > R(0.0)) {{
+                    real_t q_raw[4] = {{q[qo+0], q[qo+1], q[qo+2], q[qo+3]}};
+                    real_t qc[4], qr[4], qci[4], qe[4];
+                    unit4(q_raw, qc);
+                    real_t qr_raw[4] = {{FS_Q_DEFAULT[qo+0], FS_Q_DEFAULT[qo+1], FS_Q_DEFAULT[qo+2], FS_Q_DEFAULT[qo+3]}};
+                    unit4(qr_raw, qr);
+                    qconj(qc, qci);
+                    qmul(qci, qr, qe);
+                    if (qe[3] < R(0.0)) {{ qe[0] = -qe[0]; qe[1] = -qe[1]; qe[2] = -qe[2]; qe[3] = -qe[3]; }}
+                    real_t vn = r_sqrt(qe[0]*qe[0] + qe[1]*qe[1] + qe[2]*qe[2]);
+                    if (vn > R(1e-12)) {{
+                        real_t sc = R(2.0) * r_atan2(vn, qe[3]) / vn;
+                        rhs[vo + 0] += h * kp * qe[0] * sc;
+                        rhs[vo + 1] += h * kp * qe[1] * sc;
+                        rhs[vo + 2] += h * kp * qe[2] * sc;
+                    }}
+                }}
+                continue;
+            }}
+#endif
             if (FS_NV_BODY[b] != 1) continue;
             int vo = FS_V_OFF[b];
             int qo = FS_Q_OFF[b];
@@ -1980,9 +3001,10 @@ extern "C" __global__ void featherstone_step_kernel(
                 if (gap < margin) {{
                     real_t p_con[3] = {{pa_w[0] - rc * h0.normal[0], pa_w[1] - rc * h0.normal[1], pa_w[2] - rc * h0.normal[2]}};
                     fs_add_contact(
-                        &cbuf, b, fi, si, p_con, h0.normal, -gap,
-                        muc * fs_mat_mu(mat_mu_table, h0.mat_id), restc,
-                        erp, cfm, inv_h, max_bvel,
+                        &cbuf, b, fi, si, cid, 0, h0.mat_id,
+                        p_con, h0.normal, -gap,
+                        muc, restc, erp, cfm, h, inv_h, max_bvel,
+                        mat_mu_table, mat_props_table,
                         p_w, R_w, E_rel, r_rel, L_vals, D_vec, qd, qd_cur,
                         ws_J, ws_Z, tid, wsB
                     );
@@ -2006,9 +3028,10 @@ extern "C" __global__ void featherstone_step_kernel(
                 if (ha.phi - rc < margin) {{
                     real_t p_con[3] = {{pa_w[0] - rc*ha.normal[0], pa_w[1] - rc*ha.normal[1], pa_w[2] - rc*ha.normal[2]}};
                     fs_add_contact(
-                        &cbuf, b, fi, si, p_con, ha.normal, rc - ha.phi,
-                        muc * fs_mat_mu(mat_mu_table, ha.mat_id), restc,
-                        erp, cfm, inv_h, max_bvel,
+                        &cbuf, b, fi, si, cid, 0, ha.mat_id,
+                        p_con, ha.normal, rc - ha.phi,
+                        muc, restc, erp, cfm, h, inv_h, max_bvel,
+                        mat_mu_table, mat_props_table,
                         p_w, R_w, E_rel, r_rel, L_vals, D_vec, qd, qd_cur,
                         ws_J, ws_Z, tid, wsB
                     );
@@ -2016,9 +3039,10 @@ extern "C" __global__ void featherstone_step_kernel(
                 if (hb.phi - rc < margin) {{
                     real_t p_con[3] = {{pb_w[0] - rc*hb.normal[0], pb_w[1] - rc*hb.normal[1], pb_w[2] - rc*hb.normal[2]}};
                     fs_add_contact(
-                        &cbuf, b, fi, si, p_con, hb.normal, rc - hb.phi,
-                        muc * fs_mat_mu(mat_mu_table, hb.mat_id), restc,
-                        erp, cfm, inv_h, max_bvel,
+                        &cbuf, b, fi, si, cid, 1, hb.mat_id,
+                        p_con, hb.normal, rc - hb.phi,
+                        muc, restc, erp, cfm, h, inv_h, max_bvel,
+                        mat_mu_table, mat_props_table,
                         p_w, R_w, E_rel, r_rel, L_vals, D_vec, qd, qd_cur,
                         ws_J, ws_Z, tid, wsB
                     );
@@ -2026,6 +3050,7 @@ extern "C" __global__ void featherstone_step_kernel(
 
                 SdfHit best_h = hm;
                 real_t best_pt[3] = {{mid_w[0], mid_w[1], mid_w[2]}};
+                real_t best_u = R(0.5);
                 const real_t u_s[2] = {{R(0.25), R(0.75)}};
                 for (int ui = 0; ui < 2; ++ui) {{
                     real_t u = u_s[ui];
@@ -2038,8 +3063,16 @@ extern "C" __global__ void featherstone_step_kernel(
                     if (hs.phi < best_h.phi) {{
                         best_h = hs;
                         best_pt[0] = pt[0]; best_pt[1] = pt[1]; best_pt[2] = pt[2];
+                        best_u = u;
                     }}
                 }}
+#if FS_GOLDEN_ITERS > 0
+                if ((best_h.phi < r_min(ha.phi, hb.phi) - R(1e-4))
+                    || dot3(ha.normal, hb.normal) < R(0.998)
+                    || dot3(best_h.normal, ha.normal) < R(0.998)) {{
+                    fs_capsule_golden_refine(pa_w, pb_w, best_u, sdf_buf, &best_h, best_pt);
+                }}
+#endif
                 if (best_h.phi - rc < margin) {{
                     real_t end_min = r_min(ha.phi, hb.phi);
                     real_t nda = dot3(best_h.normal, ha.normal);
@@ -2051,9 +3084,10 @@ extern "C" __global__ void featherstone_step_kernel(
                             best_pt[2] - rc*best_h.normal[2],
                         }};
                         fs_add_contact(
-                            &cbuf, b, fi, si, p_con, best_h.normal, rc - best_h.phi,
-                            muc * fs_mat_mu(mat_mu_table, best_h.mat_id), restc,
-                            erp, cfm, inv_h, max_bvel,
+                            &cbuf, b, fi, si, cid, 2, best_h.mat_id,
+                            p_con, best_h.normal, rc - best_h.phi,
+                            muc, restc, erp, cfm, h, inv_h, max_bvel,
+                            mat_mu_table, mat_props_table,
                             p_w, R_w, E_rel, r_rel, L_vals, D_vec, qd, qd_cur,
                             ws_J, ws_Z, tid, wsB
                         );
@@ -2065,33 +3099,65 @@ extern "C" __global__ void featherstone_step_kernel(
 
         // 8. Active Unilateral Joint Limits (stored inside cbuf to prevent sm_120 stack-slot aliasing)
         for (int b = 0; b < FS_NB; ++b) {{
-            if (FS_NV_BODY[b] != 1 || FS_HAS_LIM[b] == 0) continue;
+            if (FS_HAS_LIM[b] == 0) continue;
             int qo = FS_Q_OFF[b];
             int vo = FS_V_OFF[b];
-            real_t qk = q[qo];
-            real_t q_pred = qk + h * qd_cur[vo];
-            if (qk < FS_Q_MIN[b] || q_pred < FS_Q_MIN[b]) {{
-                if (cbuf.n_lim < FS_MAX_LIM) {{
-                    int li = cbuf.n_lim;
-                    real_t pen = FS_Q_MIN[b] - qk;
-                    real_t v_tgt = (pen > R(0.0)) ? r_min(erp * pen * inv_h, max_bvel) : (pen * inv_h);
-                    cbuf.lim_dof[li] = vo;
-                    cbuf.lim_sgn[li] = R(1.0);
-                    cbuf.lim_bias[li] = v_tgt;
-                    cbuf.lim_lam[li] = R(0.0);
-                    cbuf.n_lim = li + 1;
+            if (FS_NV_BODY[b] == 1) {{
+                real_t qk = q[qo];
+                real_t q_pred = qk + h * qd_cur[vo];
+                if (qk < FS_Q_MIN[b] || q_pred < FS_Q_MIN[b]) {{
+                    if (cbuf.n_lim < FS_MAX_LIM) {{
+                        int li = cbuf.n_lim;
+                        real_t pen = FS_Q_MIN[b] - qk;
+                        real_t v_tgt = (pen > R(0.0)) ? r_min(erp * pen * inv_h, max_bvel) : (pen * inv_h);
+                        cbuf.lim_dof[li] = vo;
+                        cbuf.lim_sgn[li] = R(1.0);
+                        cbuf.lim_bias[li] = v_tgt;
+                        cbuf.lim_lam[li] = R(0.0);
+                        cbuf.n_lim = li + 1;
+                    }}
+                }} else if (qk > FS_Q_MAX[b] || q_pred > FS_Q_MAX[b]) {{
+                    if (cbuf.n_lim < FS_MAX_LIM) {{
+                        int li = cbuf.n_lim;
+                        real_t pen = qk - FS_Q_MAX[b];
+                        real_t v_tgt = (pen > R(0.0)) ? r_min(erp * pen * inv_h, max_bvel) : (pen * inv_h);
+                        cbuf.lim_dof[li] = vo;
+                        cbuf.lim_sgn[li] = R(-1.0);
+                        cbuf.lim_bias[li] = v_tgt;
+                        cbuf.lim_lam[li] = R(0.0);
+                        cbuf.n_lim = li + 1;
+                    }}
                 }}
-            }} else if (qk > FS_Q_MAX[b] || q_pred > FS_Q_MAX[b]) {{
-                if (cbuf.n_lim < FS_MAX_LIM) {{
-                    int li = cbuf.n_lim;
-                    real_t pen = qk - FS_Q_MAX[b];
-                    real_t v_tgt = (pen > R(0.0)) ? r_min(erp * pen * inv_h, max_bvel) : (pen * inv_h);
-                    cbuf.lim_dof[li] = vo;
-                    cbuf.lim_sgn[li] = R(-1.0);
-                    cbuf.lim_bias[li] = v_tgt;
-                    cbuf.lim_lam[li] = R(0.0);
-                    cbuf.n_lim = li + 1;
+#if FS_HAS_SPHERICAL
+            }} else if (FS_JTYPE[b] == FS_J_SPH && FS_Q_MAX[b] < R(1e8)) {{
+                real_t q_raw[4] = {{q[qo+0], q[qo+1], q[qo+2], q[qo+3]}};
+                real_t qr_raw[4] = {{FS_Q_DEFAULT[qo+0], FS_Q_DEFAULT[qo+1], FS_Q_DEFAULT[qo+2], FS_Q_DEFAULT[qo+3]}};
+                real_t qc[4], qr[4], qri[4], qrel[4];
+                unit4(q_raw, qc);
+                unit4(qr_raw, qr);
+                qconj(qr, qri);
+                qmul(qri, qc, qrel);
+                if (qrel[3] < R(0.0)) {{ qrel[0] = -qrel[0]; qrel[1] = -qrel[1]; qrel[2] = -qrel[2]; qrel[3] = -qrel[3]; }}
+                real_t vn = norm3(qrel);
+                if (vn > R(1e-8)) {{
+                    real_t theta = R(2.0) * r_atan2(vn, qrel[3]);
+                    real_t u[3] = {{qrel[0] / vn, qrel[1] / vn, qrel[2] / vn}};
+                    real_t theta_pred = theta + h * (u[0]*qd_cur[vo+0] + u[1]*qd_cur[vo+1] + u[2]*qd_cur[vo+2]);
+                    if ((theta > FS_Q_MAX[b] || theta_pred > FS_Q_MAX[b]) && cbuf.n_lim < FS_MAX_LIM) {{
+                        int li = cbuf.n_lim;
+                        real_t pen = theta - FS_Q_MAX[b];
+                        real_t v_tgt = (pen > R(0.0)) ? r_min(erp * pen * inv_h, max_bvel) : (pen * inv_h);
+                        cbuf.lim_dof[li] = vo;
+                        cbuf.lim_sgn[li] = R(0.0);
+                        cbuf.lim_axis[li * 3 + 0] = -u[0];
+                        cbuf.lim_axis[li * 3 + 1] = -u[1];
+                        cbuf.lim_axis[li * 3 + 2] = -u[2];
+                        cbuf.lim_bias[li] = v_tgt;
+                        cbuf.lim_lam[li] = R(0.0);
+                        cbuf.n_lim = li + 1;
+                    }}
                 }}
+#endif
             }}
         }}
 
@@ -2100,21 +3166,77 @@ extern "C" __global__ void featherstone_step_kernel(
         const int n_lim = cbuf.n_lim;
 #if FS_HAS_FRICLOSS
         for (int b = 0; b < FS_NB; ++b) {{
-            if (FS_NV_BODY[b] != 1) continue;
+            int nvb = FS_NV_BODY[b];
+            if (nvb != 1 && nvb != 3) continue;
             int vo = FS_V_OFF[b];
-            real_t fl = FS_FRICLOSS[vo];
-            if (fl > R(0.0) && cbuf.n_fric < FS_N_FRIC) {{
-                int fi = cbuf.n_fric++;
-                cbuf.fric_dof[fi] = vo;
-                cbuf.fric_cap[fi] = h * fl;
-                cbuf.fric_lam[fi] = R(0.0);
+            for (int d = 0; d < nvb; ++d) {{
+                real_t fl = FS_FRICLOSS[vo + d];
+                if (fl > R(0.0) && cbuf.n_fric < FS_N_FRIC) {{
+                    int fi = cbuf.n_fric++;
+                    cbuf.fric_dof[fi] = vo + d;
+                    cbuf.fric_cap[fi] = h * fl;
+                    cbuf.fric_lam[fi] = R(0.0);
+                }}
             }}
         }}
         const int n_fric = cbuf.n_fric;
 #else
         const int n_fric = 0;
 #endif
-        if (n_c > 0 && n_lim == 0 && n_fric == 0 && cbuf.fast_ok) {{
+        const bool will_use_fast = (n_c > 0 && n_lim == 0 && n_fric == 0 && cbuf.fast_ok);
+#if FS_WARM_ENABLED && FS_NCOL > 0
+        if (n_c > 0 && FS_WARM_FACTOR > R(0.0) && warm_key != nullptr && warm_lam != nullptr) {{
+            uint64_t used_w = 0;
+            for (int ci = 0; ci < n_c; ++ci) {{
+                if (cbuf.pen[ci] < R(-5e-4)) continue;
+                int64_t ck = cbuf.key[ci];
+                if (ck == 0) continue;
+                int match_wi = -1;
+                for (int wi = 0; wi < FS_MAX_C; ++wi) {{
+                    if (wi < 64 && ((used_w >> wi) & 1ULL)) continue;
+                    if (warm_key[wi * S + e] == ck) {{
+                        match_wi = wi;
+                        if (wi < 64) used_w |= (1ULL << wi);
+                        break;
+                    }}
+                }}
+                if (match_wi < 0) continue;
+                real_t px = warm_lam[(match_wi * 3 + 0) * S + e] * FS_WARM_FACTOR;
+                real_t py = warm_lam[(match_wi * 3 + 1) * S + e] * FS_WARM_FACTOR;
+                real_t pz = warm_lam[(match_wi * 3 + 2) * S + e] * FS_WARM_FACTOR;
+                if (!r_isfinite(px) || !r_isfinite(py) || !r_isfinite(pz)) continue;
+                const real_t* nc = cbuf.n + ci * 3;
+                const real_t* t1c = cbuf.t1 + ci * 3;
+                const real_t* t2c = cbuf.t2 + ci * 3;
+                real_t ln = px * nc[0] + py * nc[1] + pz * nc[2];
+                if (ln <= R(0.0)) continue;
+                real_t lt1 = px * t1c[0] + py * t1c[1] + pz * t1c[2];
+                real_t lt2 = px * t2c[0] + py * t2c[1] + pz * t2c[2];
+#if FS_HAS_MAT_PROPS
+                fs_project_2d_aniso(
+                    lt1, lt2,
+                    cbuf.mu[ci] * ln, cbuf.mu_rev[ci] * ln, cbuf.mu_lat[ci] * ln,
+                    &lt1, &lt2
+                );
+#else
+                fs_project_2d_iso(lt1, lt2, cbuf.mu[ci] * ln, &lt1, &lt2);
+#endif
+                cbuf.lam[ci * 3 + 0] = ln;
+                cbuf.lam[ci * 3 + 1] = lt1;
+                cbuf.lam[ci * 3 + 2] = lt2;
+                if (!will_use_fast) {{
+                    int base = ci * FS_CONDIM * FS_NV_RAW;
+                    for (int k = 0; k < FS_NV_RAW; ++k) {{
+                        qd_cur[k] += ln  * ws_Z[(base + 0 * FS_NV_RAW + k) * wsB + tid]
+                                   + lt1 * ws_Z[(base + 1 * FS_NV_RAW + k) * wsB + tid]
+                                   + lt2 * ws_Z[(base + 2 * FS_NV_RAW + k) * wsB + tid];
+                    }}
+                }}
+            }}
+        }}
+#endif
+#if FS_NCOL > 0
+        if (will_use_fast) {{
             // ULTRA-FAST IN-REGISTER 12x12 DELASSUS PGS (ZERO global loads in all PGS iterations!)
             const int n_rows = n_c * 3;
             for (int it = 0; it < FS_PGS_ITERS; ++it) {{
@@ -2122,8 +3244,14 @@ extern "C" __global__ void featherstone_step_kernel(
                     int r0 = ci * 3;
                     real_t vn = cbuf.v_free_fast[r0];
                     for (int col = 0; col < n_rows; ++col) vn += fs_w_fast_get(cbuf.W_fast, r0, col) * cbuf.lam[col];
+                    real_t lam_n_old = cbuf.lam[r0];
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+                    real_t r_c = (cbuf.use_sr[ci] != 0) ? cbuf.r_reg[ci] : R(0.0);
+                    real_t dlam_n = (cbuf.bias[ci] - vn - r_c * lam_n_old) / cbuf.W[ci * 4 + 0];
+#else
                     real_t dlam_n = (cbuf.bias[ci] - vn) / cbuf.W[ci * 4 + 0];
-                    real_t lam_n_new = r_max(cbuf.lam[r0] + dlam_n, R(0.0));
+#endif
+                    real_t lam_n_new = r_max(lam_n_old + dlam_n, R(0.0));
                     cbuf.lam[r0] = lam_n_new;
 
                     real_t cap = cbuf.mu[ci] * lam_n_new;
@@ -2135,9 +3263,9 @@ extern "C" __global__ void featherstone_step_kernel(
                             vt1 += fs_w_fast_get(cbuf.W_fast, r0 + 1, col) * lc;
                             vt2 += fs_w_fast_get(cbuf.W_fast, r0 + 2, col) * lc;
                         }}
-                        real_t w11 = cbuf.W[ci * 4 + 1];
+                        real_t w11 = cbuf.W[ci * 4 + 1] + cfm;
                         real_t w12 = cbuf.W[ci * 4 + 2];
-                        real_t w22 = cbuf.W[ci * 4 + 3];
+                        real_t w22 = cbuf.W[ci * 4 + 3] + cfm;
                         real_t inv_det = R(1.0) / r_max(w11 * w22 - w12 * w12, EPS_PIVOT);
                         real_t dl1 = (-w22 * vt1 + w12 * vt2) * inv_det;
                         real_t dl2 = ( w12 * vt1 - w11 * vt2) * inv_det;
@@ -2158,6 +3286,37 @@ extern "C" __global__ void featherstone_step_kernel(
                     }}
                 }}
             }}
+#if FS_NOSLIP_ITERS > 0
+            for (int it = 0; it < FS_NOSLIP_ITERS; ++it) {{
+                real_t max_d = R(0.0);
+                for (int ci = 0; ci < n_c; ++ci) {{
+                    int r0 = ci * 3;
+                    real_t lam_n_cur = cbuf.lam[r0];
+                    real_t l1_old = cbuf.lam[r0 + 1], l2_old = cbuf.lam[r0 + 2];
+                    real_t cap = cbuf.mu[ci] * lam_n_cur;
+                    real_t t1n = R(0.0), t2n = R(0.0);
+                    if (cap > EPS_NORM) {{
+                        real_t vt1 = cbuf.v_free_fast[r0 + 1];
+                        real_t vt2 = cbuf.v_free_fast[r0 + 2];
+                        for (int col = 0; col < n_rows; ++col) {{
+                            real_t lc = cbuf.lam[col];
+                            vt1 += fs_w_fast_get(cbuf.W_fast, r0 + 1, col) * lc;
+                            vt2 += fs_w_fast_get(cbuf.W_fast, r0 + 2, col) * lc;
+                        }}
+                        real_t a1 = R(0.0), a2 = R(0.0);
+                        fs_solve_2x2_unconstrained(
+                            cbuf.W[ci * 4 + 1], cbuf.W[ci * 4 + 2], cbuf.W[ci * 4 + 3],
+                            vt1, vt2, l1_old, l2_old, &a1, &a2
+                        );
+                        fs_project_2d_iso(a1, a2, cap, &t1n, &t2n);
+                    }}
+                    max_d = r_max(max_d, r_max(r_abs(t1n - l1_old), r_abs(t2n - l2_old)));
+                    cbuf.lam[r0 + 1] = t1n;
+                    cbuf.lam[r0 + 2] = t2n;
+                }}
+                if (max_d < FS_NOSLIP_TOL) break;
+            }}
+#endif
             // Apply final contact impulse via ONE sparse solve (ZERO ws_Z global reads!):
             // tau_imp = sum_c J_c^T * lam_c, then dq = M_eff^-1 * tau_imp
             real_t tau_imp[FS_NV];
@@ -2189,6 +3348,10 @@ extern "C" __global__ void featherstone_step_kernel(
                         const real_t* ax = FS_AXIS + j * 3;
                         int off = (jtj == FS_J_REV) ? 0 : 3;
                         tau_imp[vo] += ax[0]*w6[off+0] + ax[1]*w6[off+1] + ax[2]*w6[off+2];
+#if FS_HAS_SPHERICAL
+                    }} else if (nvj == 3) {{
+                        for (int c = 0; c < 3; ++c) tau_imp[vo + c] += w6[c];
+#endif
                     }}
                     int par = FS_PARENT[j];
                     if (par < 0) break;
@@ -2202,7 +3365,7 @@ extern "C" __global__ void featherstone_step_kernel(
             fs_ltdl_solve(L_vals, D_vec, tau_imp, dqd);
             for (int k = 0; k < FS_NV_RAW; ++k) qd_cur[k] += dqd[k];
         }} else if (n_c > 0 || n_lim > 0 || n_fric > 0) {{
-            // General primal-velocity-cached PGS (supports n_c > 4, condim 3/4/6, limits & frictionloss)
+            // General primal-velocity-cached solver (supports n_c > 4, condim 3/4/6, limits, frictionloss, aniso, elliptic, newton)
             if (cbuf.fast_ok && n_c > 0) {{
                 for (int prev = 0; prev < n_c; ++prev) {{
                     real_t pJ0[FS_NV], pJ1[FS_NV], pJ2[FS_NV];
@@ -2219,15 +3382,35 @@ extern "C" __global__ void featherstone_step_kernel(
                     }}
                 }}
             }}
+#else
+        if (n_lim > 0 || n_fric > 0) {{
+#endif
             const int lim_z_base = FS_MAX_C * FS_CONDIM * FS_NV_RAW;
             for (int li = 0; li < n_lim; ++li) {{
                 real_t erow[FS_NV], zl[FS_NV];
                 #pragma unroll
                 for (int k = 0; k < FS_NV_RAW; ++k) erow[k] = R(0.0);
                 int dof_i = cbuf.lim_dof[li];
-                erow[dof_i] = cbuf.lim_sgn[li];
+                real_t sgn_i = cbuf.lim_sgn[li];
+#if FS_HAS_SPHERICAL
+                if (sgn_i == R(0.0)) {{
+                    for (int c = 0; c < 3; ++c) erow[dof_i + c] = cbuf.lim_axis[li * 3 + c];
+                    fs_ltdl_solve(L_vals, D_vec, erow, zl);
+                    cbuf.lim_W[li] = (
+                        cbuf.lim_axis[li * 3 + 0] * zl[dof_i + 0]
+                        + cbuf.lim_axis[li * 3 + 1] * zl[dof_i + 1]
+                        + cbuf.lim_axis[li * 3 + 2] * zl[dof_i + 2]
+                    ) + cfm;
+                }} else {{
+                    erow[dof_i] = sgn_i;
+                    fs_ltdl_solve(L_vals, D_vec, erow, zl);
+                    cbuf.lim_W[li] = sgn_i * zl[dof_i] + cfm;
+                }}
+#else
+                erow[dof_i] = sgn_i;
                 fs_ltdl_solve(L_vals, D_vec, erow, zl);
-                cbuf.lim_W[li] = cbuf.lim_sgn[li] * zl[dof_i] + cfm;
+                cbuf.lim_W[li] = sgn_i * zl[dof_i] + cfm;
+#endif
                 for (int k = 0; k < FS_NV_RAW; ++k) {{
                     ws_Z[(lim_z_base + li * FS_NV_RAW + k) * wsB + tid] = zl[k];
                 }}
@@ -2241,121 +3424,84 @@ extern "C" __global__ void featherstone_step_kernel(
                 int dof_i = cbuf.fric_dof[fi];
                 zf[dof_i] = R(1.0);
                 fs_ltdl_solve(L_vals, D_vec, zf, zf);
-                cbuf.fric_W[fi] = zf[dof_i] + cfm;
+                cbuf.fric_W[fi] = zf[dof_i];
                 for (int k = 0; k < FS_NV_RAW; ++k) {{
                     ws_Z[(fric_z_base + fi * FS_NV_RAW + k) * wsB + tid] = zf[k];
                 }}
             }}
 #endif
-            for (int it = 0; it < FS_PGS_ITERS; ++it) {{
-                for (int ci = 0; ci < n_c; ++ci) {{
-                    int base = ci * FS_CONDIM * FS_NV_RAW;
-                    real_t vn = R(0.0);
-                    for (int k = 0; k < FS_NV_RAW; ++k) {{
-                        vn += ws_J[(base + k) * wsB + tid] * qd_cur[k];
-                    }}
-                    real_t dlam_n = (cbuf.bias[ci] - vn) / cbuf.W[ci * 4 + 0];
-                    real_t lam_n_old = cbuf.lam[ci * 3 + 0];
-                    real_t lam_n_new = r_max(lam_n_old + dlam_n, R(0.0));
-                    real_t dn = lam_n_new - lam_n_old;
-                    if (dn != R(0.0)) {{
-                        cbuf.lam[ci * 3 + 0] = lam_n_new;
-                        for (int k = 0; k < FS_NV_RAW; ++k) {{
-                            qd_cur[k] += dn * ws_Z[(base + k) * wsB + tid];
+#if FS_CONTACT_SOLVER == FS_SOLVER_NEWTON
+#if FS_NCOL > 0
+            if (n_c > 0 && ws_A != nullptr && ws_L != nullptr) {{
+                for (int i = 0; i < n_c; ++i) {{
+                    int ibase = i * FS_CONDIM * FS_NV_RAW;
+                    int bi = cbuf.body[i];
+                    int st_i = FS_BODY_ANC_START[bi];
+                    int cnt_i = FS_BODY_ANC_CNT[bi];
+                    for (int j = 0; j <= i; ++j) {{
+                        int jbase = j * FS_CONDIM * FS_NV_RAW;
+                        real_t aij = R(0.0);
+                        for (int p = 0; p < cnt_i; ++p) {{
+                            int k = FS_BODY_ANC_DOFS[st_i + p];
+                            aij += ws_J[(ibase + k) * wsB + tid] * ws_Z[(jbase + k) * wsB + tid];
                         }}
-                    }}
-                    real_t cap = cbuf.mu[ci] * lam_n_new;
-                    real_t t1_new = R(0.0), t2_new = R(0.0);
-                    if (cap > EPS_NORM) {{
-                        real_t vt1 = R(0.0), vt2 = R(0.0);
-                        for (int k = 0; k < FS_NV_RAW; ++k) {{
-                            vt1 += ws_J[(base + FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
-                            vt2 += ws_J[(base + 2 * FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
-                        }}
-                        real_t w11 = cbuf.W[ci * 4 + 1];
-                        real_t w12 = cbuf.W[ci * 4 + 2];
-                        real_t w22 = cbuf.W[ci * 4 + 3];
-                        real_t inv_det = R(1.0) / r_max(w11 * w22 - w12 * w12, EPS_PIVOT);
-                        real_t dl1 = (-w22 * vt1 + w12 * vt2) * inv_det;
-                        real_t dl2 = ( w12 * vt1 - w11 * vt2) * inv_det;
-                        real_t try1 = cbuf.lam[ci * 3 + 1] + dl1;
-                        real_t try2 = cbuf.lam[ci * 3 + 2] + dl2;
-                        real_t rt = r_hypot(try1, try2);
-                        if (rt > cap) {{
-                            real_t sc = cap / rt;
-                            t1_new = try1 * sc;
-                            t2_new = try2 * sc;
-                        }} else {{
-                            t1_new = try1;
-                            t2_new = try2;
-                        }}
-                    }}
-                    real_t dt1 = t1_new - cbuf.lam[ci * 3 + 1];
-                    real_t dt2 = t2_new - cbuf.lam[ci * 3 + 2];
-                    if (dt1 != R(0.0) || dt2 != R(0.0)) {{
-                        cbuf.lam[ci * 3 + 1] = t1_new;
-                        cbuf.lam[ci * 3 + 2] = t2_new;
-                        for (int k = 0; k < FS_NV_RAW; ++k) {{
-                            qd_cur[k] += dt1 * ws_Z[(base + FS_NV_RAW + k) * wsB + tid]
-                                       + dt2 * ws_Z[(base + 2 * FS_NV_RAW + k) * wsB + tid];
-                        }}
-                    }}
-#if FS_CONDIM >= 4
-                    {{
-                        real_t cap_s = FS_TORSIONAL_MU * lam_n_new;
-                        real_t ls_old = cbuf.lam_ang[ci * 3 + 0];
-                        real_t ls_new = R(0.0);
-                        if (cap_s > EPS_NORM) {{
-                            real_t ws = R(0.0);
-                            for (int k = 0; k < FS_NV_RAW; ++k) {{
-                                ws += ws_J[(base + 3 * FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
-                            }}
-                            ls_new = r_clamp(ls_old - ws / cbuf.W_ang[ci * 4 + 0], -cap_s, cap_s);
-                        }}
-                        real_t dls = ls_new - ls_old;
-                        if (dls != R(0.0)) {{
-                            cbuf.lam_ang[ci * 3 + 0] = ls_new;
-                            for (int k = 0; k < FS_NV_RAW; ++k) {{
-                                qd_cur[k] += dls * ws_Z[(base + 3 * FS_NV_RAW + k) * wsB + tid];
-                            }}
-                        }}
-                    }}
+                        if (i == j) {{
+                            real_t r_diag = cfm;
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+                            r_diag = r_max(cbuf.r_reg[i], cfm);
 #endif
-#if FS_CONDIM >= 6
-                    {{
-                        real_t cap_r = FS_ROLLING_MU * lam_n_new;
-                        real_t r1_old = cbuf.lam_ang[ci * 3 + 1], r2_old = cbuf.lam_ang[ci * 3 + 2];
-                        real_t r1_new = R(0.0), r2_new = R(0.0);
-                        if (cap_r > EPS_NORM) {{
-                            real_t wr1 = R(0.0), wr2 = R(0.0);
-                            for (int k = 0; k < FS_NV_RAW; ++k) {{
-                                wr1 += ws_J[(base + 4 * FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
-                                wr2 += ws_J[(base + 5 * FS_NV_RAW + k) * wsB + tid] * qd_cur[k];
-                            }}
-                            real_t w44 = cbuf.W_ang[ci * 4 + 1];
-                            real_t w45 = cbuf.W_ang[ci * 4 + 2];
-                            real_t w55 = cbuf.W_ang[ci * 4 + 3];
-                            real_t inv_det_r = R(1.0) / r_max(w44 * w55 - w45 * w45, EPS_PIVOT);
-                            real_t try1 = r1_old + (-w55 * wr1 + w45 * wr2) * inv_det_r;
-                            real_t try2 = r2_old + ( w45 * wr1 - w44 * wr2) * inv_det_r;
-                            real_t rr = r_hypot(try1, try2);
-                            if (rr > cap_r) {{ real_t sc = cap_r / rr; r1_new = try1 * sc; r2_new = try2 * sc; }}
-                            else {{ r1_new = try1; r2_new = try2; }}
+                            aij += r_diag;
                         }}
-                        real_t dr1 = r1_new - r1_old, dr2 = r2_new - r2_old;
-                        if (dr1 != R(0.0) || dr2 != R(0.0)) {{
-                            cbuf.lam_ang[ci * 3 + 1] = r1_new;
-                            cbuf.lam_ang[ci * 3 + 2] = r2_new;
-                            for (int k = 0; k < FS_NV_RAW; ++k) {{
-                                qd_cur[k] += dr1 * ws_Z[(base + 4 * FS_NV_RAW + k) * wsB + tid]
-                                           + dr2 * ws_Z[(base + 5 * FS_NV_RAW + k) * wsB + tid];
-                            }}
-                        }}
+                        ws_A[(i * FS_MAX_C + j) * wsB + tid] = aij;
+                        if (j != i) ws_A[(j * FS_MAX_C + i) * wsB + tid] = aij;
                     }}
-#endif
                 }}
+            }}
+#endif
+            const int n_outer = (FS_PGS_ITERS > 8) ? FS_PGS_ITERS : 8;
+            for (int it = 0; it < n_outer; ++it) {{
+#if FS_NCOL > 0
+                if (n_c > 0) {{
+                    bool ok_n = false;
+                    if (ws_A != nullptr && ws_L != nullptr) {{
+                        ok_n = fs_newton_normal_solve(&cbuf, n_c, qd_cur, ws_J, ws_Z, ws_A, ws_L, wsB, tid);
+                    }}
+                    if (!ok_n) {{
+                        for (int ci = 0; ci < n_c; ++ci) {{
+                            int base = ci * FS_CONDIM * FS_NV_RAW;
+                            real_t vn = fs_row_anc_dot(cbuf.body[ci], base, wsB, tid, ws_J, qd_cur);
+                            real_t lam_n_old = cbuf.lam[ci * 3 + 0];
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+                            real_t r_c = (cbuf.use_sr[ci] != 0) ? cbuf.r_reg[ci] : R(0.0);
+                            real_t dlam_n = (cbuf.bias[ci] - vn - r_c * lam_n_old) / cbuf.W[ci * 4 + 0];
+#else
+                            real_t dlam_n = (cbuf.bias[ci] - vn) / cbuf.W[ci * 4 + 0];
+#endif
+                            real_t lam_n_new = r_max(lam_n_old + dlam_n, R(0.0));
+                            real_t dn = lam_n_new - lam_n_old;
+                            if (dn != R(0.0)) {{
+                                cbuf.lam[ci * 3 + 0] = lam_n_new;
+                                for (int k = 0; k < FS_NV_RAW; ++k) qd_cur[k] += dn * ws_Z[(base + k) * wsB + tid];
+                            }}
+                        }}
+                    }}
+                    for (int ci = 0; ci < n_c; ++ci) {{
+                        (void)fs_general_friction_step(&cbuf, ci, cfm, qd_cur, ws_J, ws_Z, tid, wsB);
+                    }}
+                }}
+#endif
                 for (int li = 0; li < n_lim; ++li) {{
-                    real_t vl = cbuf.lim_sgn[li] * qd_cur[cbuf.lim_dof[li]];
+                    int dof_i = cbuf.lim_dof[li];
+                    real_t sgn_i = cbuf.lim_sgn[li];
+#if FS_HAS_SPHERICAL
+                    real_t vl = (sgn_i != R(0.0))
+                        ? (sgn_i * qd_cur[dof_i])
+                        : (cbuf.lim_axis[li * 3 + 0] * qd_cur[dof_i + 0]
+                           + cbuf.lim_axis[li * 3 + 1] * qd_cur[dof_i + 1]
+                           + cbuf.lim_axis[li * 3 + 2] * qd_cur[dof_i + 2]);
+#else
+                    real_t vl = sgn_i * qd_cur[dof_i];
+#endif
                     real_t dlam = (cbuf.lim_bias[li] - vl) / cbuf.lim_W[li];
                     real_t l_new = r_max(cbuf.lim_lam[li] + dlam, R(0.0));
                     real_t dl = l_new - cbuf.lim_lam[li];
@@ -2371,7 +3517,7 @@ extern "C" __global__ void featherstone_step_kernel(
                     real_t vf = qd_cur[cbuf.fric_dof[fi]];
                     real_t l_old = cbuf.fric_lam[fi];
                     real_t cap_f = cbuf.fric_cap[fi];
-                    real_t l_new = r_clamp(l_old - vf / cbuf.fric_W[fi], -cap_f, cap_f);
+                    real_t l_new = r_clamp(l_old - vf / (cbuf.fric_W[fi] + cfm), -cap_f, cap_f);
                     real_t dl = l_new - l_old;
                     if (dl != R(0.0)) {{
                         cbuf.fric_lam[fi] = l_new;
@@ -2382,10 +3528,129 @@ extern "C" __global__ void featherstone_step_kernel(
                 }}
 #endif
             }}
+#else
+            for (int it = 0; it < FS_PGS_ITERS; ++it) {{
+#if FS_NCOL > 0
+                for (int ci = 0; ci < n_c; ++ci) {{
+                    int base = ci * FS_CONDIM * FS_NV_RAW;
+                    real_t vn = fs_row_anc_dot(cbuf.body[ci], base, wsB, tid, ws_J, qd_cur);
+                    real_t lam_n_old = cbuf.lam[ci * 3 + 0];
+#if FS_USE_SOLREF || FS_HAS_MAT_PROPS
+                    real_t r_c = (cbuf.use_sr[ci] != 0) ? cbuf.r_reg[ci] : R(0.0);
+                    real_t dlam_n = (cbuf.bias[ci] - vn - r_c * lam_n_old) / cbuf.W[ci * 4 + 0];
+#else
+                    real_t dlam_n = (cbuf.bias[ci] - vn) / cbuf.W[ci * 4 + 0];
+#endif
+                    real_t lam_n_new = r_max(lam_n_old + dlam_n, R(0.0));
+                    real_t dn = lam_n_new - lam_n_old;
+                    if (dn != R(0.0)) {{
+                        cbuf.lam[ci * 3 + 0] = lam_n_new;
+                        for (int k = 0; k < FS_NV_RAW; ++k) {{
+                            qd_cur[k] += dn * ws_Z[(base + k) * wsB + tid];
+                        }}
+                    }}
+                    (void)fs_general_friction_step(&cbuf, ci, cfm, qd_cur, ws_J, ws_Z, tid, wsB);
+                }}
+#endif
+                for (int li = 0; li < n_lim; ++li) {{
+                    int dof_i = cbuf.lim_dof[li];
+                    real_t sgn_i = cbuf.lim_sgn[li];
+#if FS_HAS_SPHERICAL
+                    real_t vl = (sgn_i != R(0.0))
+                        ? (sgn_i * qd_cur[dof_i])
+                        : (cbuf.lim_axis[li * 3 + 0] * qd_cur[dof_i + 0]
+                           + cbuf.lim_axis[li * 3 + 1] * qd_cur[dof_i + 1]
+                           + cbuf.lim_axis[li * 3 + 2] * qd_cur[dof_i + 2]);
+#else
+                    real_t vl = sgn_i * qd_cur[dof_i];
+#endif
+                    real_t dlam = (cbuf.lim_bias[li] - vl) / cbuf.lim_W[li];
+                    real_t l_new = r_max(cbuf.lim_lam[li] + dlam, R(0.0));
+                    real_t dl = l_new - cbuf.lim_lam[li];
+                    if (dl != R(0.0)) {{
+                        cbuf.lim_lam[li] = l_new;
+                        for (int k = 0; k < FS_NV_RAW; ++k) {{
+                            qd_cur[k] += dl * ws_Z[(lim_z_base + li * FS_NV_RAW + k) * wsB + tid];
+                        }}
+                    }}
+                }}
+#if FS_HAS_FRICLOSS
+                for (int fi = 0; fi < n_fric; ++fi) {{
+                    real_t vf = qd_cur[cbuf.fric_dof[fi]];
+                    real_t l_old = cbuf.fric_lam[fi];
+                    real_t cap_f = cbuf.fric_cap[fi];
+                    real_t l_new = r_clamp(l_old - vf / (cbuf.fric_W[fi] + cfm), -cap_f, cap_f);
+                    real_t dl = l_new - l_old;
+                    if (dl != R(0.0)) {{
+                        cbuf.fric_lam[fi] = l_new;
+                        for (int k = 0; k < FS_NV_RAW; ++k) {{
+                            qd_cur[k] += dl * ws_Z[(fric_z_base + fi * FS_NV_RAW + k) * wsB + tid];
+                        }}
+                    }}
+                }}
+#endif
+            }}
+#endif
+#if FS_NOSLIP_ITERS > 0
+            for (int it = 0; it < FS_NOSLIP_ITERS; ++it) {{
+                real_t max_d = R(0.0);
+#if FS_NCOL > 0
+                for (int ci = 0; ci < n_c; ++ci) {{
+                    int c_ord = (it & 1) ? (n_c - 1 - ci) : ci;
+                    real_t dm = fs_general_friction_step(&cbuf, c_ord, R(0.0), qd_cur, ws_J, ws_Z, tid, wsB);
+                    max_d = r_max(max_d, dm);
+                }}
+#endif
+#if FS_HAS_FRICLOSS
+                for (int fi = 0; fi < n_fric; ++fi) {{
+                    real_t vf = qd_cur[cbuf.fric_dof[fi]];
+                    real_t l_old = cbuf.fric_lam[fi];
+                    real_t cap_f = cbuf.fric_cap[fi];
+                    real_t wff = r_max(cbuf.fric_W[fi], EPS_PIVOT);
+                    real_t l_new = r_clamp(l_old - vf / wff, -cap_f, cap_f);
+                    real_t dl = l_new - l_old;
+                    if (dl != R(0.0)) {{
+                        max_d = r_max(max_d, r_abs(dl));
+                        cbuf.fric_lam[fi] = l_new;
+                        for (int k = 0; k < FS_NV_RAW; ++k) {{
+                            qd_cur[k] += dl * ws_Z[(fric_z_base + fi * FS_NV_RAW + k) * wsB + tid];
+                        }}
+                    }}
+                }}
+#endif
+                if (max_d < FS_NOSLIP_TOL) break;
+            }}
+#endif
         }}
+#if FS_WARM_ENABLED && FS_NCOL > 0
+        if (warm_key != nullptr && warm_lam != nullptr) {{
+            int wi = 0;
+            for (int ci = 0; ci < n_c; ++ci) {{
+                real_t l0 = cbuf.lam[ci * 3 + 0];
+                if (l0 <= R(0.0) || !r_isfinite(l0)) continue;
+                real_t l1 = cbuf.lam[ci * 3 + 1], l2 = cbuf.lam[ci * 3 + 2];
+                if (!r_isfinite(l1) || !r_isfinite(l2)) continue;
+                const real_t* nc = cbuf.n + ci * 3;
+                const real_t* t1c = cbuf.t1 + ci * 3;
+                const real_t* t2c = cbuf.t2 + ci * 3;
+                warm_key[wi * S + e] = cbuf.key[ci];
+                warm_lam[(wi * 3 + 0) * S + e] = l0 * nc[0] + l1 * t1c[0] + l2 * t2c[0];
+                warm_lam[(wi * 3 + 1) * S + e] = l0 * nc[1] + l1 * t1c[1] + l2 * t2c[1];
+                warm_lam[(wi * 3 + 2) * S + e] = l0 * nc[2] + l1 * t1c[2] + l2 * t2c[2];
+                wi += 1;
+            }}
+            for (; wi < FS_MAX_C; ++wi) {{
+                warm_key[wi * S + e] = 0;
+                warm_lam[(wi * 3 + 0) * S + e] = R(0.0);
+                warm_lam[(wi * 3 + 1) * S + e] = R(0.0);
+                warm_lam[(wi * 3 + 2) * S + e] = R(0.0);
+            }}
+        }}
+#endif
 
 #if FS_SPLIT_IMPULSE
         for (int k = 0; k < FS_NV_RAW; ++k) cbuf.qd_p[k] = qd_cur[k];
+#if FS_NCOL > 0
         if (n_c > 0) {{
             bool any_pen = false;
             for (int ci = 0; ci < n_c; ++ci) {{
@@ -2400,8 +3665,7 @@ extern "C" __global__ void featherstone_step_kernel(
                     for (int ci = 0; ci < n_c; ++ci) {{
                         if (cbuf.pen[ci] <= R(0.0)) continue;
                         int base = ci * FS_CONDIM * FS_NV_RAW;
-                        real_t vn_p = R(0.0);
-                        for (int k = 0; k < FS_NV_RAW; ++k) vn_p += ws_J[(base + k) * wsB + tid] * qdp_only[k];
+                        real_t vn_p = fs_row_anc_dot(cbuf.body[ci], base, wsB, tid, ws_J, qdp_only);
                         real_t bp = r_min(erp * cbuf.pen[ci] * inv_h, max_bvel);
                         real_t lp_new = r_max(cbuf.lam_p[ci] + (bp - vn_p) / cbuf.W[ci * 4 + 0], R(0.0));
                         real_t dlp = lp_new - cbuf.lam_p[ci];
@@ -2414,6 +3678,7 @@ extern "C" __global__ void featherstone_step_kernel(
                 for (int k = 0; k < FS_NV_RAW; ++k) cbuf.qd_p[k] = qd_cur[k] + qdp_only[k];
             }}
         }}
+#endif
         const real_t* qd_int = cbuf.qd_p;
 #else
         const real_t* qd_int = qd_cur;
@@ -2445,6 +3710,15 @@ extern "C" __global__ void featherstone_step_kernel(
                 q_next[qo+3] = q_upd[0]; q_next[qo+4] = q_upd[1]; q_next[qo+5] = q_upd[2]; q_next[qo+6] = q_upd[3];
             }} else if (jt == FS_J_REV || jt == FS_J_PRIS) {{
                 q_next[qo] = q[qo] + h * qd_int[vo];
+#if FS_HAS_SPHERICAL
+            }} else if (jt == FS_J_SPH) {{
+                real_t q_old[4] = {{q[qo+0], q[qo+1], q[qo+2], q[qo+3]}};
+                real_t qu[4], w_p[3], q_upd[4];
+                unit4(q_old, qu);
+                qrot(qu, qd_int + vo, w_p);
+                qexp_step(qu, w_p, h, q_upd);
+                q_next[qo+0] = q_upd[0]; q_next[qo+1] = q_upd[1]; q_next[qo+2] = q_upd[2]; q_next[qo+3] = q_upd[3];
+#endif
             }}
         }}
         for (int k = 0; k < FS_NQ_RAW; ++k) {{
@@ -2523,22 +3797,13 @@ extern "C" __global__ void featherstone_step_kernel(
         for (int k = 0; k < FS_NQ_RAW; ++k) q[k] = q_next[k];
         for (int k = 0; k < FS_NV_RAW; ++k) qd[k] = qd_cur[k];
 
-        // Record telemetry on final substep
-        if (step_i == steps - 1) {{
-            for (int fi = 0; fi < FS_NFEET; ++fi) {{
-                last_foot_f[fi*3+0] = R(0.0); last_foot_f[fi*3+1] = R(0.0); last_foot_f[fi*3+2] = R(0.0);
-            }}
-            for (int b = 0; b < FS_NB; ++b) {{
-                for (int c = 0; c < 3; ++c) {{
-                    last_body_f[b*3+c] = R(0.0);
-                    last_body_col_f[b*3+c] = R(0.0);
-                }}
-            }}
-            for (int m = 0; m < FS_NSITES; ++m) site_norm_soa[m * S + e] = R(0.0);
+        // Record telemetry on final macro step (averaged over TGS substeps)
+        if (step_i >= macro_tail_start) {{
+            const real_t scale_f = inv_h * macro_inv_tgs;
             for (int ci = 0; ci < n_c; ++ci) {{
-                real_t ln = cbuf.lam[ci*3+0] * inv_h;
-                real_t lt1 = cbuf.lam[ci*3+1] * inv_h;
-                real_t lt2 = cbuf.lam[ci*3+2] * inv_h;
+                real_t ln = cbuf.lam[ci*3+0] * scale_f;
+                real_t lt1 = cbuf.lam[ci*3+1] * scale_f;
+                real_t lt2 = cbuf.lam[ci*3+2] * scale_f;
                 real_t fx = ln*cbuf.n[ci*3+0] + lt1*cbuf.t1[ci*3+0] + lt2*cbuf.t2[ci*3+0];
                 real_t fy = ln*cbuf.n[ci*3+1] + lt1*cbuf.t1[ci*3+1] + lt2*cbuf.t2[ci*3+1];
                 real_t fz = ln*cbuf.n[ci*3+2] + lt1*cbuf.t1[ci*3+2] + lt2*cbuf.t2[ci*3+2];
@@ -2549,12 +3814,13 @@ extern "C" __global__ void featherstone_step_kernel(
                     last_foot_f[fi*3+0] += fx; last_foot_f[fi*3+1] += fy; last_foot_f[fi*3+2] += fz;
                 }}
                 if (cbuf.site[ci] >= 0 && cbuf.site[ci] < FS_NSITES) {{
-                    site_norm_soa[cbuf.site[ci] * S + e] += ln;
+                    last_site_norm[cbuf.site[ci]] += ln;
                 }} else {{
                     last_body_col_f[gb*3+0] += fx; last_body_col_f[gb*3+1] += fy; last_body_col_f[gb*3+2] += fz;
                 }}
             }}
-            for (int a = 0; a < FS_NACT; ++a) last_jtrq[a] = R(0.0);
+        }}
+        if (step_i == total_substeps - 1) {{
             for (int b = 0; b < FS_NB; ++b) {{
                 int aid = FS_ACT_OF_BODY[b];
                 if (aid < 0) continue;
@@ -2601,6 +3867,7 @@ extern "C" __global__ void featherstone_step_kernel(
             body_col_f_soa[(b * 3 + c) * S + e] = last_body_col_f[b * 3 + c];
         }}
     }}
+    for (int m = 0; m < FS_NSITES; ++m) site_norm_soa[m * S + e] = last_site_norm[m];
 
     fs_fk<true>(q, qd, p_w, q_w, R_w, E_rel, r_rel, v_b);
     fs_write_world_xv(e, S, p_w, q_w, R_w, v_b, x_soa, v_soa);
@@ -2645,6 +3912,17 @@ class FeatherstoneGpuSolver:
         rolling_mu: float = 0.0,
         split_impulse: bool = False,
         frictionloss: float | Sequence[float] | dict[str, float] | None = None,
+        solref: tuple[float, float] | None = None,
+        solimp: tuple[float, float, float, float, float] = (0.9, 0.95, 0.001, 0.5, 2.0),
+        noslip_iters: int = 0,
+        noslip_tol: float = 1e-6,
+        coupled_elliptic_cone: bool = False,
+        warm_start_factor: float = 0.0,
+        contact_solver: str = 'pgs',
+        tgs_substeps: int = 4,
+        mat_props: Sequence[tuple[float, ...]] | None = None,
+        fast_math: bool = False,
+        capsule_golden_iters: int | None = None,
         use_cuda_graph: bool = False,
         bvh: Any = None,
         **_ignored_compat_kwargs: Any,
@@ -2653,6 +3931,18 @@ class FeatherstoneGpuSolver:
             raise RuntimeError('CUDA GPU + bundled NVRTC runtime required for FeatherstoneGpuSolver')
         if int(condim) not in (3, 4, 6):
             raise ValueError(f'condim must be 3, 4, or 6, got {condim}')
+        cs_norm = str(contact_solver).lower()
+        if cs_norm not in ('pgs', 'tgs', 'newton'):
+            raise ValueError(f"contact_solver must be 'pgs', 'tgs', or 'newton', got {contact_solver!r}")
+        if solref is not None:
+            if len(solref) != 2:
+                raise ValueError(f'solref must have 2 elements (tc, dr), got {solref!r}')
+            solref_clean: tuple[float, float] | None = (float(solref[0]), float(solref[1]))
+        else:
+            solref_clean = None
+        solimp_clean = tuple(float(v) for v in solimp)
+        if len(solimp_clean) != 5:
+            raise ValueError(f'solimp must have 5 elements (dmin, dmax, width, midpoint, power), got {solimp!r}')
         dev = torch.device(device)
         if dev.type != 'cuda':
             dev = torch.device('cuda')
@@ -2686,6 +3976,40 @@ class FeatherstoneGpuSolver:
         self.rolling_mu: float = max(float(rolling_mu), 0.0)
         self.split_impulse: bool = bool(split_impulse)
         self.frictionloss: list[float] = resolve_frictionloss_for_tree(self.tree, frictionloss)
+        self.solref: tuple[float, float] | None = solref_clean
+        self.solimp: tuple[float, float, float, float, float] = solimp_clean  # type: ignore[assignment]
+        self.noslip_iters: int = max(int(noslip_iters), 0)
+        self.noslip_tol: float = max(float(noslip_tol), 0.0)
+        self.coupled_elliptic_cone: bool = bool(coupled_elliptic_cone)
+        self.warm_start_factor: float = max(float(warm_start_factor), 0.0)
+        self.contact_solver: str = cs_norm
+        self.tgs_substeps: int = max(int(tgs_substeps), 1)
+        self.fast_math: bool = bool(fast_math)
+        self._mat_props_rows: list[tuple[float, float, float, float, float, float]] | None = None
+        if mat_props is not None:
+            rows: list[tuple[float, float, float, float, float, float]] = []
+            for row in mat_props:
+                vals = [float(x) for x in row]
+                if len(vals) < 6:
+                    defaults = [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+                    vals = vals + defaults[len(vals):]
+                rows.append((vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]))
+            if not rows:
+                rows = [(1.0, 1.0, 1.0, 0.0, 0.0, 0.0)]
+            self._mat_props_rows = rows
+        if capsule_golden_iters is None:
+            legacy_fp64_default = (
+                dtype == torch.float64
+                and self.contact_solver == 'pgs'
+                and self.solref is None
+                and self.noslip_iters == 0
+                and not self.coupled_elliptic_cone
+                and self.warm_start_factor <= 0.0
+                and self._mat_props_rows is None
+            )
+            self.capsule_golden_iters: int = 0 if legacy_fp64_default else 4
+        else:
+            self.capsule_golden_iters = max(int(capsule_golden_iters), 0)
         self.use_cuda_graph: bool = bool(use_cuda_graph)
         self._cuda_graphs: dict[tuple[Any, ...], torch.cuda.CUDAGraph] = {}
         self._const_uid: int = next(_NEXT_SOLVER_UID)
@@ -2727,7 +4051,17 @@ class FeatherstoneGpuSolver:
         self._sdf_buf = torch.tensor(sdf_vals, device=dev, dtype=dt_t)
         mats = self.world.materials
         mat_mu_vals = [float(m.mu_scale) for m in mats] if mats else [1.0]
+        n_mats_eff = max(len(mat_mu_vals), len(self._mat_props_rows) if self._mat_props_rows is not None else 0, 1)
+        if len(mat_mu_vals) < n_mats_eff:
+            mat_mu_vals = mat_mu_vals + [1.0] * (n_mats_eff - len(mat_mu_vals))
         self._mat_mu_table = torch.tensor(mat_mu_vals, device=dev, dtype=dt_t)
+        if self._mat_props_rows is not None:
+            mp_rows = list(self._mat_props_rows)
+            if len(mp_rows) < n_mats_eff:
+                mp_rows = mp_rows + [(1.0, 1.0, 1.0, 0.0, 0.0, 0.0)] * (n_mats_eff - len(mp_rows))
+            self._mat_props = torch.tensor(mp_rows, device=dev, dtype=dt_t).contiguous()
+        else:
+            self._mat_props = torch.zeros((0,), device=dev, dtype=dt_t)
 
         beam_meta_i: list[int] = []
         beam_static_f: list[float] = []
@@ -2776,7 +4110,7 @@ class FeatherstoneGpuSolver:
             use_fp64=use_fp64,
             n_sites=self.n_sites,
             n_joints_graph=self.n_joints,
-            n_mats=len(mat_mu_vals),
+            n_mats=n_mats_eff,
             max_contacts=self.max_contacts,
             pgs_iters=self.pgs_iters,
             erp=self.erp,
@@ -2790,17 +4124,28 @@ class FeatherstoneGpuSolver:
             rolling_mu=self.rolling_mu,
             split_impulse=self.split_impulse,
             frictionloss=self.frictionloss,
+            solref=self.solref,
+            solimp=self.solimp,
+            noslip_iters=self.noslip_iters,
+            noslip_tol=self.noslip_tol,
+            coupled_elliptic_cone=self.coupled_elliptic_cone,
+            warm_start_factor=self.warm_start_factor,
+            contact_solver=self.contact_solver,
+            tgs_substeps=self.tgs_substeps,
+            has_mat_props=(self._mat_props_rows is not None),
+            golden_iters=self.capsule_golden_iters,
         )
         src_hash = hashlib.sha256(src.encode('utf-8')).hexdigest()[:14]
         stiff_fp32_guard = (not use_fp64) and (max_e_pa >= 1e10)
-        prec_tag = 'fp64' if use_fp64 else ('fp32_exact' if stiff_fp32_guard else 'fp32')
-        mod_key = f'fs_nvrtc_v8_{prec_tag}_{src_hash}'
+        use_fast_math = bool(self.fast_math) and (not use_fp64) and (not stiff_fp32_guard)
+        prec_tag = 'fp64' if use_fp64 else ('fp32_fm' if use_fast_math else ('fp32_exact' if stiff_fp32_guard else 'fp32'))
+        mod_key = f'fs_nvrtc_v9_{prec_tag}_{src_hash}'
         with torch.cuda.device(dev):
             dev_idx = dev.index if dev.index is not None else int(torch.cuda.current_device())
             cache_key = (mod_key, dev_idx)
             mod = _MODULE_CACHE.get(cache_key)
             if mod is None:
-                opts: tuple[str, ...] = () if (use_fp64 or stiff_fp32_guard) else ('--use_fast_math',)
+                opts: tuple[str, ...] = ('--use_fast_math',) if use_fast_math else ()
                 mod = NvrtcModule(src, mod_key, extra_opts=opts, use_cache=True)
                 mod.func('featherstone_reset_kernel')
                 mod.func('featherstone_fk_kernel')
@@ -2808,7 +4153,7 @@ class FeatherstoneGpuSolver:
                 mod.func('featherstone_step_kernel')
                 _MODULE_CACHE[cache_key] = mod
         self._mod = mod
-        self.topology_hash: str = src_hash
+        self.topology_hash: str = f'{prec_tag}_{src_hash}' if use_fast_math else src_hash
 
         # Persistent 128-byte coalesced SoA state
         self.q_default = torch.tensor(tree.q_default, device=dev, dtype=dt_t)
@@ -2869,14 +4214,18 @@ class FeatherstoneGpuSolver:
         n_internal = max(len({p for p in tree.parent if p >= 0}), 1)
         elem_bytes = 8 if use_fp64 else 4
         max_lim = max(sum(1 for flg in tree.has_limits if flg), 1)
-        n_fric_raw = sum(1 for b in range(self.P) if tree.n_v_body[b] == 1 and self.frictionloss[tree.v_offset[b]] > 0.0)
+        n_fric_raw = sum(
+            1 for b in range(self.P) if tree.n_v_body[b] in (1, 3) for d in range(tree.n_v_body[b]) if self.frictionloss[tree.v_offset[b] + d] > 0.0
+        )
         n_fric = max(n_fric_raw, 1) if n_fric_raw > 0 else 0
         nv_eff = max(self.n_v, 1)
         ic_reals = n_internal * 10
         j_reals = self.max_contacts * self.condim * nv_eff
         z_reals = (self.max_contacts * self.condim + max_lim + n_fric) * nv_eff
         bm_reals = max(self.n_int * 78, 1) if tree.has_beams else 1
-        per_env_bytes = max((ic_reals + j_reals + z_reals + bm_reals) * elem_bytes, 1)
+        a_reals = (self.max_contacts * self.max_contacts) if self.contact_solver == 'newton' else 0
+        l_reals = a_reals
+        per_env_bytes = max((ic_reals + j_reals + z_reals + bm_reals + a_reals + l_reals) * elem_bytes, 1)
         raw_chunk = max(self.BLOCK_THREADS, self.MAX_WS_BYTES // per_env_bytes)
         aligned_chunk = max(self.BLOCK_THREADS, (raw_chunk // self.BLOCK_THREADS) * self.BLOCK_THREADS)
         if aligned_chunk > 16384:
@@ -2889,10 +4238,24 @@ class FeatherstoneGpuSolver:
         self._ws_J = torch.empty((j_reals, wsB), device=dev, dtype=dt_t)
         self._ws_Z = torch.empty((z_reals, wsB), device=dev, dtype=dt_t)
         self._ws_beam_z = torch.empty((bm_reals, wsB), device=dev, dtype=dt_t)
+        if self.contact_solver == 'newton':
+            self._ws_A = torch.empty((a_reals, wsB), device=dev, dtype=dt_t)
+            self._ws_L = torch.empty((l_reals, wsB), device=dev, dtype=dt_t)
+        else:
+            self._ws_A = torch.empty((0,), device=dev, dtype=dt_t)
+            self._ws_L = torch.empty((0,), device=dev, dtype=dt_t)
+
+        if self.warm_start_factor > 0.0:
+            self._warm_key = torch.zeros((self.max_contacts, S), device=dev, dtype=torch.int64)
+            self._warm_lam = torch.zeros((self.max_contacts * 3, S), device=dev, dtype=dt_t)
+        else:
+            self._warm_key = torch.zeros((0,), device=dev, dtype=torch.int64)
+            self._warm_lam = torch.zeros((0,), device=dev, dtype=dt_t)
 
         self._step_static_ptrs = [
             _ptr(self._sdf_buf),
             _ptr(self._mat_mu_table),
+            _ptr(self._mat_props),
             _ptr(self._beam_meta_i),
             _ptr(self._beam_static_f),
             _ptr(self._elem_static_f),
@@ -2920,6 +4283,10 @@ class FeatherstoneGpuSolver:
             _ptr(self._ws_J),
             _ptr(self._ws_Z),
             _ptr(self._ws_beam_z),
+            _ptr(self._ws_A),
+            _ptr(self._ws_L),
+            _ptr(self._warm_key),
+            _ptr(self._warm_lam),
         ]
 
         self.rest = torch.zeros((B, self.D, 7), device=dev, dtype=dt_t)
@@ -2947,6 +4314,8 @@ class FeatherstoneGpuSolver:
             _ptr(self._body_col_f_soa),
             _ptr(self._site_norm_soa),
             _ptr(self._failed_mask_u8),
+            _ptr(self._warm_key),
+            _ptr(self._warm_lam),
         ]
         self._mod.launch('featherstone_reset_kernel', (blocks, 1, 1), (self.BLOCK_THREADS, 1, 1), args)
 
@@ -3217,7 +4586,7 @@ class FeatherstoneGpuSolver:
         cg_key = (self._const_uid, n_steps, self.dt)
         graph = self._cuda_graphs.get(cg_key)
         if graph is None:
-            mutable = (
+            mutable = [
                 self.st_q_soa,
                 self.st_qd_soa,
                 self.st_x_soa,
@@ -3232,7 +4601,9 @@ class FeatherstoneGpuSolver:
                 self._site_norm_soa,
                 self._failed_mask_u8,
                 self._failed_any_u8,
-            )
+            ]
+            if self.warm_start_factor > 0.0:
+                mutable.extend([self._warm_key, self._warm_lam])
             saved = [t.clone() for t in mutable]
             try:
                 warmup_stream = torch.cuda.Stream(device=self.device)

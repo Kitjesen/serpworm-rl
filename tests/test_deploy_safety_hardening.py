@@ -189,10 +189,44 @@ def test_pyproject_includes_flexgraph_csrc_headers() -> None:
     assert 'flexgraph' in pkg_data
     assert 'csrc/*.cuh' in pkg_data['flexgraph']
     assert 'csrc/*.cu' in pkg_data['flexgraph']
+    assert 'kernels/*.cuh' in pkg_data['flexgraph']
+    assert 'kernels/*.cu' in pkg_data['flexgraph']
 
-    cuh_path = REPO_ROOT / 'src' / 'flexgraph' / 'csrc' / 'flexgraph_common.cuh'
-    assert cuh_path.exists(), f'Missing CUDA header: {cuh_path}'
-    assert cuh_path.stat().st_size > 0
+    from flexgraph.shared_kernels import (
+        get_kernel_inventory,
+        get_kernel_normalized_sha256,
+        get_kernel_path,
+        get_kernel_raw_sha256,
+        list_shared_kernels,
+        load_common_cuh,
+        load_kernel_source,
+        normalize_kernel_source,
+    )
+
+    cuh_path = get_kernel_path('flexgraph_common.cuh')
+    assert cuh_path.exists(), f'Missing canonical CUDA header: {cuh_path}'
+    cuh_src = load_common_cuh()
+    assert len(cuh_src) > 0
+    assert '\r' not in normalize_kernel_source(cuh_src)
+
+    # Raw-file SHA-256 and LF-normalized source SHA-256 are exposed separately.
+    inv = get_kernel_inventory()
+    kernels = list_shared_kernels()
+    assert 'flexgraph_common.cuh' in kernels and 'wave_terramech.cu' in kernels
+    for name in kernels:
+        src = load_kernel_source(name)
+        assert len(src) > 0
+        entry = inv[name]
+        assert entry['raw_file_sha256'] == get_kernel_raw_sha256(name)
+        assert entry['normalized_source_sha256'] == get_kernel_normalized_sha256(name)
+        assert entry['sha256'] == entry['raw_file_sha256']
+
+    legacy_cuh = REPO_ROOT / 'src' / 'flexgraph' / 'csrc' / 'flexgraph_common.cuh'
+    if legacy_cuh.exists():
+        import hashlib
+        legacy_norm = normalize_kernel_source(legacy_cuh.read_text(encoding='utf-8'))
+        legacy_sha = hashlib.sha256(legacy_norm.encode('utf-8')).hexdigest()
+        assert legacy_sha == get_kernel_normalized_sha256('flexgraph_common.cuh')
 
 
 # ---------------------------------------------------------------------------

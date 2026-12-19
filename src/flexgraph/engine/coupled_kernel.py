@@ -46,6 +46,7 @@ from flexgraph.featherstone.tree import (
     JOINT_FREE,
     JOINT_PRISMATIC,
     JOINT_REVOLUTE,
+    JOINT_SPHERICAL,
     _quat_conj_np,
     _quat_mul_np,
     _quat_rotate_np,
@@ -323,6 +324,13 @@ class CompiledUnifiedScene:
     beam_contact_mu: float = 0.5
     beam_int_owner: list[int] = field(default_factory=list)
     beam_int_radii: list[float] = field(default_factory=list)
+    body_anc_start: list[int] = field(default_factory=list)
+    body_anc_cnt: list[int] = field(default_factory=list)
+    body_anc_dofs: list[int] = field(default_factory=list)
+    body_comp_start: list[int] = field(default_factory=list)
+    body_comp_cnt: list[int] = field(default_factory=list)
+    body_comp_dofs: list[int] = field(default_factory=list)
+    dof_body: list[int] = field(default_factory=list)
 
 
 _TENDON_MODE_MAP: dict[str, int] = {'crank': 0, 'legacy_wrap': 1, 'capstan': 2, 'linear': 3}
@@ -381,6 +389,81 @@ def _apply_root_pose(
             if quat is not None and b == first_root:
                 xt_quat[b] = quat
     return q_def, xt_pos, xt_quat
+
+
+def _compute_body_sparsity_tables(
+    nb_raw: int,
+    nv_raw: int,
+    parent: Sequence[int],
+    v_offset: Sequence[int],
+    n_v_body: Sequence[int],
+    ltdl_row_ptr: Sequence[int],
+    ltdl_col_idx: Sequence[int],
+) -> tuple[list[int], list[int], list[int], list[int], list[int], list[int], list[int]]:
+    """Precompute per-body sorted kinematic ancestor DoFs and M^-1 connected-component DoFs."""
+    body_anc_start: list[int] = []
+    body_anc_cnt: list[int] = []
+    body_anc_dofs: list[int] = []
+    for b in range(nb_raw):
+        anc: list[int] = []
+        cur = b
+        while cur >= 0:
+            vo = int(v_offset[cur])
+            nvb = int(n_v_body[cur])
+            for k in range(vo, vo + nvb):
+                anc.append(k)
+            cur = int(parent[cur])
+        anc.sort()
+        body_anc_start.append(len(body_anc_dofs))
+        body_anc_cnt.append(len(anc))
+        body_anc_dofs.extend(anc)
+
+    dsu = list(range(nv_raw))
+
+    def _find(x: int) -> int:
+        while dsu[x] != x:
+            dsu[x] = dsu[dsu[x]]
+            x = dsu[x]
+        return x
+
+    for k in range(nv_raw):
+        rk = _find(k)
+        for idx in range(int(ltdl_row_ptr[k]), int(ltdl_row_ptr[k + 1])):
+            ri = _find(int(ltdl_col_idx[idx]))
+            if rk != ri:
+                dsu[ri] = rk
+
+    comp_groups: dict[int, list[int]] = {}
+    for k in range(nv_raw):
+        comp_groups.setdefault(_find(k), []).append(k)
+
+    body_comp_start: list[int] = []
+    body_comp_cnt: list[int] = []
+    body_comp_dofs: list[int] = []
+    for b in range(nb_raw):
+        st_a = body_anc_start[b]
+        cn_a = body_anc_cnt[b]
+        roots = {_find(body_anc_dofs[st_a + m]) for m in range(cn_a)}
+        comp = sorted(d for r in roots for d in comp_groups[r])
+        body_comp_start.append(len(body_comp_dofs))
+        body_comp_cnt.append(len(comp))
+        body_comp_dofs.extend(comp)
+
+    dof_body = [0] * nv_raw
+    for b in range(nb_raw):
+        vo = int(v_offset[b])
+        for k in range(vo, vo + int(n_v_body[b])):
+            dof_body[k] = b
+
+    return (
+        body_anc_start,
+        body_anc_cnt,
+        body_anc_dofs,
+        body_comp_start,
+        body_comp_cnt,
+        body_comp_dofs,
+        dof_body,
+    )
 
 
 def _tree_distance(parent: Sequence[int], a: int, b: int) -> int:
@@ -603,6 +686,12 @@ def compile_unified_scene(
                             elif jt_b == JOINT_PRISMATIC:
                                 ax = np.array(tree.axis_local[bb], dtype=np.float64)
                                 rr = rr + q_def_r[tree.q_offset[bb]] * _quat_rotate_np(qt, ax)
+                            elif jt_b == JOINT_SPHERICAL:
+                                qo_b = tree.q_offset[bb]
+                                qj_b = np.array(q_def_r[qo_b : qo_b + 4], dtype=np.float64)
+                                qj_b = qj_b / max(float(np.linalg.norm(qj_b)), 1e-15)
+                                qrel = _quat_mul_np(qt, qj_b)
+                                qrel = qrel / max(float(np.linalg.norm(qrel)), 1e-15)
                             pw_b = p_w_r_new[par_b] + R_w_r_new[par_b] @ rr
                             qw_b = _quat_mul_np(q_w_r_new[par_b], qrel)
                             qw_b = qw_b / max(float(np.linalg.norm(qw_b)), 1e-15)
@@ -719,7 +808,30 @@ def compile_unified_scene(
                 )
         col_count_r = len(rcols) - col_start_r
 
-        # Self-collision pairs for this robot
+        # Self-collision pairs for this robot (+ MuJoCo <contact><exclude> filtering)
+        g_bnames = [b.name for b in graph.bodies] if graph is not None else list(tree.body_names)
+
+        def _resolve_local_tb(ref_b: int | str) -> int:
+            if isinstance(ref_b, str):
+                if ref_b in tree.body_names:
+                    return tree.body_names.index(ref_b)
+                if ref_b in g_bnames:
+                    return int(tree.graph_to_tree_body[g_bnames.index(ref_b)])
+                raise KeyError(f'Unknown self_collision body {ref_b!r}')
+            idx_b = int(ref_b)
+            if 0 <= idx_b < nb_r:
+                return int(tree.graph_to_tree_body[idx_b])
+            raise IndexError(f'self_collision body index {idx_b} out of range [0, {nb_r})')
+
+        excluded_tb_pairs: set[tuple[int, int]] = set()
+        for ba_ex, bb_ex in (getattr(entry, 'contact_excludes', None) or ()):
+            try:
+                tba_ex = _resolve_local_tb(ba_ex)
+                tbb_ex = _resolve_local_tb(bb_ex)
+            except (KeyError, IndexError):
+                continue
+            excluded_tb_pairs.add((min(tba_ex, tbb_ex), max(tba_ex, tbb_ex)))
+
         sc_spec = entry.self_collision
         if sc_spec is True:
             # Auto-generate all non-adjacent link collider pairs (tree dist >= 2) separated in default pose
@@ -732,34 +844,23 @@ def compile_unified_scene(
                     tbb = cb.body_id - nb_off
                     if tba == tbb or _tree_distance(tree.parent, tba, tbb) < 2:
                         continue
+                    if (min(tba, tbb), max(tba, tbb)) in excluded_tb_pairs:
+                        continue
                     pb_w = p_w_r[tbb] + R_w_r[tbb] @ np.asarray(cb.local_pos, dtype=np.float64)
                     # Skip pairs already deeply intersecting at default pose
                     if float(np.linalg.norm(pa_w - pb_w)) < 0.8 * (ca.radius + cb.radius):
                         continue
                     self_pairs.append((i_c, j_c))
         elif sc_spec:
-            g_bnames = [b.name for b in graph.bodies] if graph is not None else list(tree.body_names)
             cols_by_tb: dict[int, list[int]] = {}
             for ic in range(col_start_r, col_start_r + col_count_r):
                 cols_by_tb.setdefault(rcols[ic].body_id - nb_off, []).append(ic)
-
-            def _resolve_local_tb(ref_b: int | str) -> int:
-                if isinstance(ref_b, str):
-                    if ref_b in tree.body_names:
-                        return tree.body_names.index(ref_b)
-                    if ref_b in g_bnames:
-                        return int(tree.graph_to_tree_body[g_bnames.index(ref_b)])
-                    raise KeyError(f'Unknown self_collision body {ref_b!r}')
-                idx_b = int(ref_b)
-                if 0 <= idx_b < nb_r:
-                    return int(tree.graph_to_tree_body[idx_b])
-                raise IndexError(f'self_collision body index {idx_b} out of range [0, {nb_r})')
 
             seen_sp: set[tuple[int, int]] = set()
             for ba_ref, bb_ref in sc_spec:
                 tba = _resolve_local_tb(ba_ref)
                 tbb = _resolve_local_tb(bb_ref)
-                if tba == tbb:
+                if tba == tbb or (min(tba, tbb), max(tba, tbb)) in excluded_tb_pairs:
                     continue
                 for ic in cols_by_tb.get(tba, ()):
                     for jc in cols_by_tb.get(tbb, ()):
@@ -976,6 +1077,18 @@ def compile_unified_scene(
             ltdl_lut[i * nv_tot + k] = idx
         ltdl_row_ptr.append(len(ltdl_col_idx))
 
+    (
+        body_anc_start,
+        body_anc_cnt,
+        body_anc_dofs,
+        body_comp_start,
+        body_comp_cnt,
+        body_comp_dofs,
+        dof_body,
+    ) = _compute_body_sparsity_tables(
+        nb_off, nv_tot, parent, v_offset, n_v_body, ltdl_row_ptr, ltdl_col_idx
+    )
+
     # Free rigid objects
     compiled_objs: list[CompiledFreeObject] = []
     for o_i, spec in enumerate(object_specs):
@@ -1094,6 +1207,13 @@ def compile_unified_scene(
         beam_contact_mu=float(beam_contact_mu),
         beam_int_owner=beam_int_owner,
         beam_int_radii=beam_int_radii,
+        body_anc_start=body_anc_start,
+        body_anc_cnt=body_anc_cnt,
+        body_anc_dofs=body_anc_dofs,
+        body_comp_start=body_comp_start,
+        body_comp_cnt=body_comp_cnt,
+        body_comp_dofs=body_comp_dofs,
+        dof_body=dof_body,
     )
 
 
@@ -1129,7 +1249,7 @@ struct UfWs {
 #define ULO(l, f) (UF_OFF_LIM + (l) * 6 + (f))
 #define UFRO(f, k) (UF_OFF_FRIC + (f) * 4 + (k))
 
-// Contact record fields (50 reals per contact)
+// Contact record fields (51 reals per contact)
 #define UC_EA_TYPE 0
 #define UC_EA_ID   1
 #define UC_EB_TYPE 2
@@ -1154,6 +1274,7 @@ struct UfWs {
 #define UC_LAMANG  43
 #define UC_LAMP    46
 #define UC_PLOCB   47
+#define UC_R       50
 
 #define ENT_STATIC 0
 #define ENT_ROBOT  1
@@ -1286,6 +1407,7 @@ __device__ __forceinline__ void uf_tangents(const real_t n[3], real_t t1[3], rea
     cross3(n, t1, t2);
 }
 
+#if UF_NEED_NARROWPHASE
 __device__ __forceinline__ Pose uf_pose_from_Rp(const real_t R_m[9], const real_t p[3]) {
     Pose T;
     T.p = mk3((float)p[0], (float)p[1], (float)p[2]);
@@ -1303,6 +1425,19 @@ __device__ __forceinline__ Pose uf_col_world_pose(
     real_t pw[3] = {pb[0] + off[0], pb[1] + off[1], pb[2] + off[2]};
     return uf_pose_from_Rp(Rw, pw);
 }
+#else
+struct HullTabs {
+    int _unused;
+};
+__device__ __forceinline__ HullTabs make_hull_tabs(
+    const int*, const float*, const float*, const int*, const int*,
+    const int*, const float*, const int*, const float*
+) {
+    HullTabs H;
+    H._unused = 0;
+    return H;
+}
+#endif
 
 // ===========================================================================
 // Articulated Forest Plucker Featherstone Primitives
@@ -1457,6 +1592,17 @@ __device__ __noinline__ void uf_fk(UfWs w, const real_t* q, const real_t* qd) {
                     uf_S(b, S);
                     for (int k = 0; k < 6; ++k) vj[k] = S[k] * qd[vo];
                 }
+#if UF_HAS_SPHERICAL
+            } else if (jt == UF_J_SPH) {
+                real_t q_raw[4] = {q[qo+0], q[qo+1], q[qo+2], q[qo+3]};
+                real_t qj[4], tq[4];
+                unit4(q_raw, qj);
+                qmul(qt, qj, tq);
+                unit4(tq, qrel);
+                if (qd != nullptr) {
+                    vj[0] = qd[vo+0]; vj[1] = qd[vo+1]; vj[2] = qd[vo+2];
+                }
+#endif
             }
             real_t Rrel[9];
             qto_mat(qrel, Rrel);
@@ -1517,6 +1663,14 @@ __device__ __noinline__ void uf_rnea(UfWs w, const real_t* qd, real_t* out) {
                 for (int k = 0; k < 6; ++k) Sq[k] = S[k] * qdv;
                 uf_crm(vb, Sq, cr);
                 for (int k = 0; k < 6; ++k) a[k] += cr[k];
+#if UF_HAS_SPHERICAL
+            } else if (jt == UF_J_SPH) {
+                int vo_b = UF_VOFF[b];
+                real_t Sq[6] = {qd[vo_b+0], qd[vo_b+1], qd[vo_b+2], R(0.0), R(0.0), R(0.0)};
+                real_t cr[6];
+                uf_crm(vb, Sq, cr);
+                for (int k = 0; k < 6; ++k) a[k] += cr[k];
+#endif
             }
         }
         real_t I10[10];
@@ -1541,6 +1695,12 @@ __device__ __noinline__ void uf_rnea(UfWs w, const real_t* qd, real_t* out) {
             real_t S[6];
             uf_S(b, S);
             out[vo] = uf_dot6(S, f);
+#if UF_HAS_SPHERICAL
+        } else if (jt == UF_J_SPH) {
+            out[vo + 0] = f[0];
+            out[vo + 1] = f[1];
+            out[vo + 2] = f[2];
+#endif
         }
         int par = UF_PARENT[b];
         if (par >= 0) {
@@ -1594,7 +1754,7 @@ __device__ __noinline__ void uf_crba_sparse(UfWs w, real_t D_vec[UF_NV], real_t 
                 int idx = UF_LTDL_LUT[(vo + pr[pi]) * UF_NV + (vo + pc[pi])];
                 if (idx >= 0) L_vals[idx] = pv[pi];
             }
-        } else {
+        } else if (nvb == 1) {
             real_t S[6], F[6];
             uf_S(b, S);
             uf_rb_mul(Ic, S, F);
@@ -1615,6 +1775,13 @@ __device__ __noinline__ void uf_crba_sparse(UfWs w, real_t D_vec[UF_NV], real_t 
                     real_t val = uf_dot6(Sj, F);
                     int idx = UF_LTDL_LUT[vo * UF_NV + vj];
                     if (idx >= 0) L_vals[idx] = val;
+#if UF_HAS_SPHERICAL
+                } else if (nvj == 3) {
+                    for (int k = 0; k < 3; ++k) {
+                        int idx = UF_LTDL_LUT[vo * UF_NV + (vj + k)];
+                        if (idx >= 0) L_vals[idx] = F[k];
+                    }
+#endif
                 } else if (nvj == 6) {
                     for (int k = 0; k < 6; ++k) {
                         int idx = UF_LTDL_LUT[vo * UF_NV + (vj + k)];
@@ -1622,6 +1789,55 @@ __device__ __noinline__ void uf_crba_sparse(UfWs w, real_t D_vec[UF_NV], real_t 
                     }
                 }
             }
+#if UF_HAS_SPHERICAL
+        } else if (nvb == 3) {
+            D_vec[vo + 0] = Ic[0];
+            D_vec[vo + 1] = Ic[2];
+            D_vec[vo + 2] = Ic[5];
+            const int spr[3] = {1, 2, 2};
+            const int spc[3] = {0, 0, 1};
+            const real_t spv[3] = {Ic[1], Ic[3], Ic[4]};
+            for (int pi = 0; pi < 3; ++pi) {
+                int idx = UF_LTDL_LUT[(vo + spr[pi]) * UF_NV + (vo + spc[pi])];
+                if (idx >= 0) L_vals[idx] = spv[pi];
+            }
+            for (int dc = 0; dc < 3; ++dc) {
+                real_t F[6];
+                F[0] = (dc == 0) ? Ic[0] : ((dc == 1) ? Ic[1] : Ic[3]);
+                F[1] = (dc == 0) ? Ic[1] : ((dc == 1) ? Ic[2] : Ic[4]);
+                F[2] = (dc == 0) ? Ic[3] : ((dc == 1) ? Ic[4] : Ic[5]);
+                F[3] = (dc == 1) ? Ic[8] : ((dc == 2) ? -Ic[7] : R(0.0));
+                F[4] = (dc == 0) ? -Ic[8] : ((dc == 2) ? Ic[6] : R(0.0));
+                F[5] = (dc == 0) ? Ic[7] : ((dc == 1) ? -Ic[6] : R(0.0));
+                int j = b;
+                while (UF_PARENT[j] >= 0) {
+                    real_t E[9], rr[3], Fn[6];
+                    uf_ld(w, UKO(j, UK_E), 9, E);
+                    uf_ld(w, UKO(j, UK_RR), 3, rr);
+                    uf_xf(E, rr, F, Fn);
+                    for (int k = 0; k < 6; ++k) F[k] = Fn[k];
+                    j = UF_PARENT[j];
+                    int nvj = UF_NVB[j];
+                    int vj = UF_VOFF[j];
+                    if (nvj == 1) {
+                        real_t Sj[6];
+                        uf_S(j, Sj);
+                        int idx = UF_LTDL_LUT[(vo + dc) * UF_NV + vj];
+                        if (idx >= 0) L_vals[idx] = uf_dot6(Sj, F);
+                    } else if (nvj == 3) {
+                        for (int k = 0; k < 3; ++k) {
+                            int idx = UF_LTDL_LUT[(vo + dc) * UF_NV + (vj + k)];
+                            if (idx >= 0) L_vals[idx] = F[k];
+                        }
+                    } else if (nvj == 6) {
+                        for (int k = 0; k < 6; ++k) {
+                            int idx = UF_LTDL_LUT[(vo + dc) * UF_NV + (vj + k)];
+                            if (idx >= 0) L_vals[idx] = F[k];
+                        }
+                    }
+                }
+            }
+#endif
         }
     }
 }
@@ -1691,6 +1907,149 @@ __device__ __noinline__ void uf_make_z(UfWs w, int r, const real_t* L_vals, cons
     for (int k = 0; k < UF_NV_RAW; ++k) UWA(w, UZO(r, k)) = x[k];
 }
 
+#if UF_NV_RAW > 0
+__device__ __forceinline__ real_t uf_row_dot_sparse(UfWs w, int r, const real_t* v, int b_idx) {
+    const int as = UF_BODY_ANC_START[b_idx];
+    const int an = UF_BODY_ANC_CNT[b_idx];
+    real_t s = R(0.0);
+    for (int m = 0; m < an; ++m) {
+        int k = UF_BODY_ANC_DOFS[as + m];
+        s += UWA(w, UJO(r, k)) * v[k];
+    }
+    return s;
+}
+__device__ __forceinline__ void uf_zero_row_sparse(UfWs w, int r, int b_idx) {
+    const int as = UF_BODY_ANC_START[b_idx];
+    const int an = UF_BODY_ANC_CNT[b_idx];
+    for (int m = 0; m < an; ++m) {
+        UWA(w, UJO(r, UF_BODY_ANC_DOFS[as + m])) = R(0.0);
+    }
+}
+__device__ __forceinline__ void uf_add_row_scaled_sparse(
+    UfWs w, int r, real_t scale, real_t* qdc, int b_idx
+) {
+    const int cn = UF_BODY_COMP_CNT[b_idx];
+    if (cn == UF_NV_RAW) {
+        for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += scale * UWA(w, UZO(r, k));
+    } else {
+        const int cs = UF_BODY_COMP_START[b_idx];
+        for (int m = 0; m < cn; ++m) {
+            int k = UF_BODY_COMP_DOFS[cs + m];
+            qdc[k] += scale * UWA(w, UZO(r, k));
+        }
+    }
+}
+__device__ __forceinline__ void uf_add_row2_scaled_sparse(
+    UfWs w, int r1, int r2, real_t s1, real_t s2, real_t* qdc, int b_idx
+) {
+    const int cn = UF_BODY_COMP_CNT[b_idx];
+    if (cn == UF_NV_RAW) {
+        for (int k = 0; k < UF_NV_RAW; ++k) {
+            qdc[k] += s1 * UWA(w, UZO(r1, k)) + s2 * UWA(w, UZO(r2, k));
+        }
+    } else {
+        const int cs = UF_BODY_COMP_START[b_idx];
+        for (int m = 0; m < cn; ++m) {
+            int k = UF_BODY_COMP_DOFS[cs + m];
+            qdc[k] += s1 * UWA(w, UZO(r1, k)) + s2 * UWA(w, UZO(r2, k));
+        }
+    }
+}
+__device__ __forceinline__ void uf_add_row3_scaled_sparse(
+    UfWs w, int r1, int r2, int r3, real_t s1, real_t s2, real_t s3, real_t* qdc, int b_idx
+) {
+    const int cn = UF_BODY_COMP_CNT[b_idx];
+    if (cn == UF_NV_RAW) {
+        for (int k = 0; k < UF_NV_RAW; ++k) {
+            qdc[k] += s1 * UWA(w, UZO(r1, k)) + s2 * UWA(w, UZO(r2, k)) + s3 * UWA(w, UZO(r3, k));
+        }
+    } else {
+        const int cs = UF_BODY_COMP_START[b_idx];
+        for (int m = 0; m < cn; ++m) {
+            int k = UF_BODY_COMP_DOFS[cs + m];
+            qdc[k] += s1 * UWA(w, UZO(r1, k)) + s2 * UWA(w, UZO(r2, k)) + s3 * UWA(w, UZO(r3, k));
+        }
+    }
+}
+__device__ __noinline__ void uf_make_z_sparse(
+    UfWs w, int r, int b_idx, const real_t* L_vals, const real_t* D_vec
+) {
+    const int cn = UF_BODY_COMP_CNT[b_idx];
+    if (cn <= 0) return;
+    const int as = UF_BODY_ANC_START[b_idx];
+    const int an = UF_BODY_ANC_CNT[b_idx];
+    real_t x[UF_NV];
+    if (cn == UF_NV_RAW) {
+        for (int k = 0; k < UF_NV_RAW; ++k) x[k] = R(0.0);
+        for (int m = 0; m < an; ++m) {
+            int k = UF_BODY_ANC_DOFS[as + m];
+            x[k] = UWA(w, UJO(r, k));
+        }
+        uf_ltdl_solve_inplace(L_vals, D_vec, x);
+        for (int k = 0; k < UF_NV_RAW; ++k) UWA(w, UZO(r, k)) = x[k];
+    } else {
+        const int cs = UF_BODY_COMP_START[b_idx];
+        for (int m = 0; m < cn; ++m) x[UF_BODY_COMP_DOFS[cs + m]] = R(0.0);
+        for (int m = 0; m < an; ++m) {
+            int k = UF_BODY_ANC_DOFS[as + m];
+            x[k] = UWA(w, UJO(r, k));
+        }
+        for (int m = cn - 1; m >= 0; --m) {
+            int k = UF_BODY_COMP_DOFS[cs + m];
+            real_t xk = x[k];
+            if (xk == R(0.0)) continue;
+            int rs = UF_LTDL_ROW_PTR[k];
+            int re = UF_LTDL_ROW_PTR[k + 1];
+            for (int idx = rs; idx < re; ++idx) x[UF_LTDL_COL_IDX[idx]] -= L_vals[idx] * xk;
+        }
+        for (int m = 0; m < cn; ++m) {
+            int k = UF_BODY_COMP_DOFS[cs + m];
+            x[k] /= D_vec[k];
+        }
+        for (int m = 0; m < cn; ++m) {
+            int k = UF_BODY_COMP_DOFS[cs + m];
+            real_t acc = x[k];
+            int rs = UF_LTDL_ROW_PTR[k];
+            int re = UF_LTDL_ROW_PTR[k + 1];
+            for (int idx = rs; idx < re; ++idx) acc -= L_vals[idx] * x[UF_LTDL_COL_IDX[idx]];
+            x[k] = acc;
+            UWA(w, UZO(r, k)) = acc;
+        }
+    }
+}
+__device__ __forceinline__ void uf_accum_contact_delassus_col(
+    UfWs w, int r0, int k, const real_t* qd_pre, const real_t* qdc_free,
+    real_t W6[6], real_t Wang[4], real_t& vn_pre, real_t& vn_free
+) {
+    real_t j0 = UWA(w, UJO(r0 + 0, k));
+    real_t j1 = UWA(w, UJO(r0 + 1, k));
+    real_t j2 = UWA(w, UJO(r0 + 2, k));
+    real_t z0 = UWA(w, UZO(r0 + 0, k));
+    real_t z1 = UWA(w, UZO(r0 + 1, k));
+    real_t z2 = UWA(w, UZO(r0 + 2, k));
+    W6[0] += j0 * z0;
+    W6[1] += j0 * z1;
+    W6[2] += j0 * z2;
+    W6[3] += j1 * z1;
+    W6[4] += j1 * z2;
+    W6[5] += j2 * z2;
+    vn_pre  += j0 * qd_pre[k];
+    vn_free += j0 * qdc_free[k];
+#if UF_CONDIM >= 4
+    Wang[0] += UWA(w, UJO(r0 + 3, k)) * UWA(w, UZO(r0 + 3, k));
+#endif
+#if UF_CONDIM >= 6
+    real_t j4 = UWA(w, UJO(r0 + 4, k));
+    real_t j5 = UWA(w, UJO(r0 + 5, k));
+    real_t z4 = UWA(w, UZO(r0 + 4, k));
+    real_t z5 = UWA(w, UZO(r0 + 5, k));
+    Wang[1] += j4 * z4;
+    Wang[2] += j4 * z5;
+    Wang[3] += j5 * z5;
+#endif
+}
+#endif
+
 __device__ __noinline__ void uf_walk_row(UfWs w, int tb, const real_t W_in[6], real_t sgn, int r) {
     real_t W[6];
     for (int k = 0; k < 6; ++k) W[k] = W_in[k];
@@ -1704,6 +2063,10 @@ __device__ __noinline__ void uf_walk_row(UfWs w, int tb, const real_t W_in[6], r
             real_t S[6];
             uf_S(j, S);
             UWA(w, UJO(r, vo)) += sgn * uf_dot6(S, W);
+#if UF_HAS_SPHERICAL
+        } else if (nvj == 3) {
+            for (int k = 0; k < 3; ++k) UWA(w, UJO(r, vo + k)) += sgn * W[k];
+#endif
         }
         int par = UF_PARENT[j];
         if (par < 0) break;
@@ -1770,6 +2133,15 @@ __device__ __forceinline__ void uf_integrate_robot(real_t* q, const real_t* v, r
             q[qo+3] = qo4[0]; q[qo+4] = qo4[1]; q[qo+5] = qo4[2]; q[qo+6] = qo4[3];
         } else if (jt == UF_J_REV || jt == UF_J_PRIS) {
             q[qo] += h * v[vo];
+#if UF_HAS_SPHERICAL
+        } else if (jt == UF_J_SPH) {
+            real_t q_raw[4] = {q[qo+0], q[qo+1], q[qo+2], q[qo+3]};
+            real_t qn[4], wb[3] = {v[vo+0], v[vo+1], v[vo+2]}, wp[3], qo4[4];
+            unit4(q_raw, qn);
+            qrot(qn, wb, wp);
+            qexp_step(qn, wp, h, qo4);
+            q[qo+0] = qo4[0]; q[qo+1] = qo4[1]; q[qo+2] = qo4[2]; q[qo+3] = qo4[3];
+#endif
         }
     }
 }
@@ -1799,6 +2171,10 @@ __device__ __noinline__ void uf_point_walk_add(
             real_t S[6];
             uf_S(j, S);
             out[vo] += sgn * uf_dot6(S, W);
+#if UF_HAS_SPHERICAL
+        } else if (nvj == 3) {
+            for (int k = 0; k < 3; ++k) out[vo + k] += sgn * W[k];
+#endif
         }
         int par = UF_PARENT[j];
         if (par < 0) break;
@@ -2080,6 +2456,11 @@ __device__ __noinline__ void uf_body_world_jacobian(UfWs w, int tb, real_t J6[6 
             real_t S[6];
             uf_S(j, S);
             for (int r = 0; r < 6; ++r) J6[r * UF_NV + vo] = uf_dot6(S, W[r]);
+#if UF_HAS_SPHERICAL
+        } else if (nvj == 3) {
+            for (int r = 0; r < 6; ++r)
+                for (int c = 0; c < 3; ++c) J6[r * UF_NV + (vo + c)] = W[r][c];
+#endif
         }
         int par = UF_PARENT[j];
         if (par < 0) break;
@@ -2339,6 +2720,7 @@ __device__ __forceinline__ int uf_pack_key(int ea_t, int ea_i, int eb_t, int eb_
          | (sub_tag & 3);
 }
 
+#if UF_HAS_MESH || UF_NOBJ_RAW > 0
 __device__ __forceinline__ bool uf_aabb_overlap(
     const real_t lo_a[3], const real_t hi_a[3],
     const real_t lo_b[3], const real_t hi_b[3]
@@ -2347,7 +2729,9 @@ __device__ __forceinline__ bool uf_aabb_overlap(
              hi_a[1] < lo_b[1] || lo_a[1] > hi_b[1] ||
              hi_a[2] < lo_b[2] || lo_a[2] > hi_b[2]);
 }
+#endif
 
+#if UF_NOBJ_RAW > 0
 __device__ __forceinline__ void uf_compute_obj_aabb(
     int o, real_t h, real_t margin, bool swept, UfObjState& ost
 ) {
@@ -2469,6 +2853,7 @@ __device__ __forceinline__ void uf_obj_apply_pseudo_impulse(
     ost.wp[obj_id * 3 + 2] += dw[2];
 }
 #endif
+#endif // UF_NOBJ_RAW > 0
 
 __device__ __forceinline__ real_t uf_mat_mu(const real_t* mat_mu, int mid) {
     int m = mid < 0 ? 0 : (mid >= UF_NMATS ? UF_NMATS - 1 : mid);
@@ -2551,7 +2936,13 @@ __device__ __noinline__ void uf_add_contact(
 #if UF_NV_RAW > 0
     if (has_robot && rslot >= 0) {
         int r0 = UF_MEQ + UF_CONDIM * rslot;
-        for (int dr = 0; dr < UF_CONDIM; ++dr) uf_zero_row(w, r0 + dr);
+        const bool single_rob = (ea_type == ENT_ROBOT) != (eb_type == ENT_ROBOT);
+        const int rob_b = (eb_type == ENT_ROBOT) ? eb_id : ea_id;
+        if (single_rob) {
+            for (int dr = 0; dr < UF_CONDIM; ++dr) uf_zero_row_sparse(w, r0 + dr, rob_b);
+        } else {
+            for (int dr = 0; dr < UF_CONDIM; ++dr) uf_zero_row(w, r0 + dr);
+        }
         if (eb_type == ENT_ROBOT) {
             uf_point_row(w, eb_id, p, n, R(1.0), r0 + 0);
             uf_point_row(w, eb_id, p, t1, R(1.0), r0 + 1);
@@ -2576,34 +2967,20 @@ __device__ __noinline__ void uf_add_contact(
             uf_ang_row(w, ea_id, t2, R(-1.0), r0 + 5);
 #endif
         }
-        for (int dr = 0; dr < UF_CONDIM; ++dr) uf_make_z(w, r0 + dr, L_vals, D_vec);
-        for (int k = 0; k < UF_NV_RAW; ++k) {
-            real_t j0 = UWA(w, UJO(r0 + 0, k));
-            real_t j1 = UWA(w, UJO(r0 + 1, k));
-            real_t j2 = UWA(w, UJO(r0 + 2, k));
-            real_t z0 = UWA(w, UZO(r0 + 0, k));
-            real_t z1 = UWA(w, UZO(r0 + 1, k));
-            real_t z2 = UWA(w, UZO(r0 + 2, k));
-            W6[0] += j0 * z0;
-            W6[1] += j0 * z1;
-            W6[2] += j0 * z2;
-            W6[3] += j1 * z1;
-            W6[4] += j1 * z2;
-            W6[5] += j2 * z2;
-            vn_pre  += j0 * qd_pre[k];
-            vn_free += j0 * qdc_free[k];
-#if UF_CONDIM >= 4
-            Wang[0] += UWA(w, UJO(r0 + 3, k)) * UWA(w, UZO(r0 + 3, k));
-#endif
-#if UF_CONDIM >= 6
-            real_t j4 = UWA(w, UJO(r0 + 4, k));
-            real_t j5 = UWA(w, UJO(r0 + 5, k));
-            real_t z4 = UWA(w, UZO(r0 + 4, k));
-            real_t z5 = UWA(w, UZO(r0 + 5, k));
-            Wang[1] += j4 * z4;
-            Wang[2] += j4 * z5;
-            Wang[3] += j5 * z5;
-#endif
+        if (single_rob) {
+            for (int dr = 0; dr < UF_CONDIM; ++dr) uf_make_z_sparse(w, r0 + dr, rob_b, L_vals, D_vec);
+            const int as = UF_BODY_ANC_START[rob_b];
+            const int an = UF_BODY_ANC_CNT[rob_b];
+            for (int m = 0; m < an; ++m) {
+                uf_accum_contact_delassus_col(
+                    w, r0, UF_BODY_ANC_DOFS[as + m], qd_pre, qdc_free, W6, Wang, vn_pre, vn_free
+                );
+            }
+        } else {
+            for (int dr = 0; dr < UF_CONDIM; ++dr) uf_make_z(w, r0 + dr, L_vals, D_vec);
+            for (int k = 0; k < UF_NV_RAW; ++k) {
+                uf_accum_contact_delassus_col(w, r0, k, qd_pre, qdc_free, W6, Wang, vn_pre, vn_free);
+            }
         }
     }
 #endif
@@ -2665,7 +3042,43 @@ __device__ __noinline__ void uf_add_contact(
     }
     real_t v_rest = (rest > R(0.0) && vn_imp < R(-0.15) && (pen >= R(0.0) || pen >= vn_free * h))
                     ? (-rest * vn_imp) : R(0.0);
-#if UF_SPLIT_IMPULSE
+    real_t r_reg = UF_CFM;
+#if UF_USE_SOLREF
+    real_t bias;
+    if (pen >= R(0.0)) {
+        real_t d_min = UF_SOLIMP_DMIN, d_max = UF_SOLIMP_DMAX;
+        real_t x_imp = (UF_SOLIMP_WIDTH > R(1e-9)) ? r_clamp(pen / UF_SOLIMP_WIDTH, R(0.0), R(1.0)) : R(1.0);
+        real_t p_imp = UF_SOLIMP_POW;
+        real_t m_imp = r_clamp(UF_SOLIMP_MID, R(1e-4), R(1.0) - R(1e-4));
+        real_t y_imp;
+        if (r_abs(p_imp - R(1.0)) < R(1e-6)) {
+            y_imp = x_imp;
+        } else if (x_imp <= m_imp) {
+            y_imp = r_pow(x_imp, p_imp) / r_max(r_pow(m_imp, p_imp - R(1.0)), R(1e-12));
+        } else {
+            y_imp = R(1.0) - r_pow(R(1.0) - x_imp, p_imp) / r_max(r_pow(R(1.0) - m_imp, p_imp - R(1.0)), R(1e-12));
+        }
+        real_t d_val = r_clamp(d_min + y_imp * (d_max - d_min), R(1e-4), R(1.0) - R(1e-4));
+        real_t k_imp = R(0.0), b_imp = R(0.0);
+        if (UF_SOLREF_0 > R(0.0) && UF_SOLREF_1 > R(0.0)) {
+            b_imp = R(2.0) / (d_max * UF_SOLREF_0);
+            k_imp = R(1.0) / (d_max * d_max * UF_SOLREF_0 * UF_SOLREF_0 * UF_SOLREF_1 * UF_SOLREF_1);
+        } else {
+            k_imp = (UF_SOLREF_0 < R(0.0)) ? (-UF_SOLREF_0 / (d_max * d_max)) : R(0.0);
+            b_imp = (UF_SOLREF_1 < R(0.0)) ? (-UF_SOLREF_1 / d_max) : R(0.0);
+        }
+        r_reg = ((R(1.0) - d_val) / d_val) * r_max(W6[0], R(1e-9)) + UF_CFM;
+#if UF_SPLIT_IMPULSE && !UF_USE_SOLREF
+        bias = v_rest;
+#else
+        real_t v_sd = (vn_pre + h * k_imp * pen) / (R(1.0) + h * b_imp + h * h * k_imp);
+        bias = r_min(v_sd, UF_MAX_BAUM);
+        if (v_rest > R(0.0)) bias = r_max(bias, v_rest);
+#endif
+    } else {
+        bias = (v_rest > R(0.0)) ? v_rest : (pen * inv_h);
+    }
+#elif UF_SPLIT_IMPULSE
     real_t bias = (pen >= R(0.0)) ? v_rest : ((v_rest > R(0.0)) ? v_rest : (pen * inv_h));
 #else
     real_t bias = (pen > R(0.0))
@@ -2703,6 +3116,7 @@ __device__ __noinline__ void uf_add_contact(
     UWA(w, UCO(slot, UC_LAMANG + 1)) = R(0.0);
     UWA(w, UCO(slot, UC_LAMANG + 2)) = R(0.0);
     UWA(w, UCO(slot, UC_LAMP)) = R(0.0);
+    UWA(w, UCO(slot, UC_R))    = r_reg;
 }
 
 // ===========================================================================
@@ -2855,15 +3269,74 @@ __device__ __noinline__ void uf_detect_all_contacts(
                                mu0 * uf_mat_mu(mat_mu, hb.mat_id), tmu, rmu, rest,
                                h, inv_h, qd_pre, qdc_free, L_vals, D_vec, ost);
             }
-            SdfHit best = hm;
-            real_t best_pt[3] = {mid[0], mid[1], mid[2]};
-            for (int s = 0; s < 2; ++s) {
-                real_t u = (s == 0) ? R(0.25) : R(0.75);
-                real_t pt[3] = {(R(1.0)-u)*pa_w[0]+u*pb_w[0], (R(1.0)-u)*pa_w[1]+u*pb_w[1], (R(1.0)-u)*pa_w[2]+u*pb_w[2]};
-                SdfHit hs = sdf_world_query(pt[0], pt[1], pt[2], sdf_buf);
-                if (hs.phi < best.phi) { best = hs; best_pt[0] = pt[0]; best_pt[1] = pt[1]; best_pt[2] = pt[2]; }
+            real_t p25[3] = {R(0.75)*pa_w[0]+R(0.25)*pb_w[0], R(0.75)*pa_w[1]+R(0.25)*pb_w[1], R(0.75)*pa_w[2]+R(0.25)*pb_w[2]};
+            real_t p75[3] = {R(0.25)*pa_w[0]+R(0.75)*pb_w[0], R(0.25)*pa_w[1]+R(0.75)*pb_w[1], R(0.25)*pa_w[2]+R(0.75)*pb_w[2]};
+            SdfHit h25 = sdf_world_query(p25[0], p25[1], p25[2], sdf_buf);
+            SdfHit h75 = sdf_world_query(p75[0], p75[1], p75[2], sdf_buf);
+            real_t u_s[5] = {R(0.0), R(0.25), R(0.5), R(0.75), R(1.0)};
+            real_t p_s[5] = {ha.phi, h25.phi, hm.phi, h75.phi, hb.phi};
+            int i_min = 2;
+            for (int k = 0; k < 5; ++k) { if (p_s[k] < p_s[i_min]) i_min = k; }
+            int i_int = (h25.phi < hm.phi && h25.phi <= h75.phi) ? 1 : ((h75.phi < hm.phi && h75.phi < h25.phi) ? 3 : 2);
+            SdfHit best = (i_int == 1) ? h25 : ((i_int == 3) ? h75 : hm);
+            real_t best_u = u_s[i_int];
+            real_t best_pt[3] = {
+                (R(1.0) - best_u) * pa_w[0] + best_u * pb_w[0],
+                (R(1.0) - best_u) * pa_w[1] + best_u * pb_w[1],
+                (R(1.0) - best_u) * pa_w[2] + best_u * pb_w[2]
+            };
+
+            bool is_affine = (dot3(ha.normal, hb.normal) > R(0.9999))
+                          && (dot3(h25.normal, ha.normal) > R(0.9999))
+                          && (dot3(hm.normal, ha.normal) > R(0.9999))
+                          && (dot3(h75.normal, ha.normal) > R(0.9999))
+                          && (r_abs(hm.phi - R(0.5)*(ha.phi + hb.phi)) < R(1e-6))
+                          && (r_abs(h25.phi - R(0.75)*ha.phi - R(0.25)*hb.phi) < R(1e-6))
+                          && (r_abs(h75.phi - R(0.25)*ha.phi - R(0.75)*hb.phi) < R(1e-6));
+            if (!is_affine) {
+                const real_t phi_g = R(0.6180339887498949);
+                real_t u_lo = (i_min == 0) ? R(0.0) : u_s[i_min - 1];
+                real_t u_hi = (i_min == 4) ? R(1.0) : u_s[i_min + 1];
+                if (i_min >= 1 && i_min <= 3) {
+                    real_t u_mid = u_s[i_min];
+                    real_t f_mid = p_s[i_min];
+                    real_t c0 = u_hi - phi_g * (u_hi - u_lo);
+                    real_t d0 = u_lo + phi_g * (u_hi - u_lo);
+                    real_t pc0[3] = {(R(1.0)-c0)*pa_w[0]+c0*pb_w[0], (R(1.0)-c0)*pa_w[1]+c0*pb_w[1], (R(1.0)-c0)*pa_w[2]+c0*pb_w[2]};
+                    real_t pd0[3] = {(R(1.0)-d0)*pa_w[0]+d0*pb_w[0], (R(1.0)-d0)*pa_w[1]+d0*pb_w[1], (R(1.0)-d0)*pa_w[2]+d0*pb_w[2]};
+                    SdfHit hc0 = sdf_world_query(pc0[0], pc0[1], pc0[2], sdf_buf);
+                    SdfHit hd0 = sdf_world_query(pd0[0], pd0[1], pd0[2], sdf_buf);
+                    if (hc0.phi < best.phi) { best = hc0; best_u = c0; best_pt[0] = pc0[0]; best_pt[1] = pc0[1]; best_pt[2] = pc0[2]; }
+                    if (hd0.phi < best.phi) { best = hd0; best_u = d0; best_pt[0] = pd0[0]; best_pt[1] = pd0[1]; best_pt[2] = pd0[2]; }
+                    if (hc0.phi < f_mid && hc0.phi <= hd0.phi) { u_hi = u_mid; }
+                    else if (hd0.phi < f_mid && hd0.phi < hc0.phi) { u_lo = u_mid; }
+                    else { u_lo = c0; u_hi = d0; }
+                }
+                real_t c = u_hi - phi_g * (u_hi - u_lo);
+                real_t d = u_lo + phi_g * (u_hi - u_lo);
+                real_t pc_gs[3] = {(R(1.0)-c)*pa_w[0]+c*pb_w[0], (R(1.0)-c)*pa_w[1]+c*pb_w[1], (R(1.0)-c)*pa_w[2]+c*pb_w[2]};
+                real_t pd_gs[3] = {(R(1.0)-d)*pa_w[0]+d*pb_w[0], (R(1.0)-d)*pa_w[1]+d*pb_w[1], (R(1.0)-d)*pa_w[2]+d*pb_w[2]};
+                SdfHit hc = sdf_world_query(pc_gs[0], pc_gs[1], pc_gs[2], sdf_buf);
+                SdfHit hd = sdf_world_query(pd_gs[0], pd_gs[1], pd_gs[2], sdf_buf);
+                if (hc.phi < best.phi) { best = hc; best_u = c; best_pt[0] = pc_gs[0]; best_pt[1] = pc_gs[1]; best_pt[2] = pc_gs[2]; }
+                if (hd.phi < best.phi) { best = hd; best_u = d; best_pt[0] = pd_gs[0]; best_pt[1] = pd_gs[1]; best_pt[2] = pd_gs[2]; }
+                for (int gi = 0; gi < 4; ++gi) {
+                    if (hc.phi < hd.phi) {
+                        u_hi = d; d = c; hd = hc;
+                        c = u_hi - phi_g * (u_hi - u_lo);
+                        real_t pt[3] = {(R(1.0)-c)*pa_w[0]+c*pb_w[0], (R(1.0)-c)*pa_w[1]+c*pb_w[1], (R(1.0)-c)*pa_w[2]+c*pb_w[2]};
+                        hc = sdf_world_query(pt[0], pt[1], pt[2], sdf_buf);
+                        if (hc.phi < best.phi) { best = hc; best_u = c; best_pt[0] = pt[0]; best_pt[1] = pt[1]; best_pt[2] = pt[2]; }
+                    } else {
+                        u_lo = c; c = d; hc = hd;
+                        d = u_lo + phi_g * (u_hi - u_lo);
+                        real_t pt[3] = {(R(1.0)-d)*pa_w[0]+d*pb_w[0], (R(1.0)-d)*pa_w[1]+d*pb_w[1], (R(1.0)-d)*pa_w[2]+d*pb_w[2]};
+                        hd = sdf_world_query(pt[0], pt[1], pt[2], sdf_buf);
+                        if (hd.phi < best.phi) { best = hd; best_u = d; best_pt[0] = pt[0]; best_pt[1] = pt[1]; best_pt[2] = pt[2]; }
+                    }
+                }
             }
-            if (best.phi - rc < margin) {
+            if (best.phi - rc < margin && best_u > R(1e-3) && best_u < R(1.0) - R(1e-3)) {
                 real_t end_min = r_min(ha.phi, hb.phi);
                 real_t nda = dot3(best.normal, ha.normal);
                 real_t ndb = dot3(best.normal, hb.normal);
@@ -2874,7 +3347,9 @@ __device__ __noinline__ void uf_detect_all_contacts(
                                    h, inv_h, qd_pre, qdc_free, L_vals, D_vec, ost);
                 }
             }
-        } else {
+        }
+#if UF_HAS_BOX_RCOL
+        else {
             real_t lp[3] = {UF_RCOL_LPOS[3*cid], UF_RCOL_LPOS[3*cid+1], UF_RCOL_LPOS[3*cid+2]};
             real_t Rl[9];
             for (int k = 0; k < 9; ++k) Rl[k] = UF_RCOL_LR[9*cid + k];
@@ -2912,6 +3387,7 @@ __device__ __noinline__ void uf_detect_all_contacts(
                 }
             }
         }
+#endif
     }
 #endif
 
@@ -3490,12 +3966,18 @@ __device__ __noinline__ void uf_warm_start_load(
         real_t rB[3] = {UWA(w, UCO(c, UC_RB)), UWA(w, UCO(c, UC_RB+1)), UWA(w, UCO(c, UC_RB+2))};
 
 #if UF_NV_RAW > 0
+        const bool single_rob = (ea_t == ENT_ROBOT) != (eb_t == ENT_ROBOT);
+        const int rob_b = (eb_t == ENT_ROBOT) ? eb_i : ea_i;
         if (rs >= 0) {
             int r0 = UF_MEQ + UF_CONDIM * rs;
-            for (int k = 0; k < UF_NV_RAW; ++k) {
-                qdc[k] += ln * UWA(w, UZO(r0 + 0, k))
-                        + l1 * UWA(w, UZO(r0 + 1, k))
-                        + l2 * UWA(w, UZO(r0 + 2, k));
+            if (single_rob) {
+                uf_add_row3_scaled_sparse(w, r0 + 0, r0 + 1, r0 + 2, ln, l1, l2, qdc, rob_b);
+            } else {
+                for (int k = 0; k < UF_NV_RAW; ++k) {
+                    qdc[k] += ln * UWA(w, UZO(r0 + 0, k))
+                            + l1 * UWA(w, UZO(r0 + 1, k))
+                            + l2 * UWA(w, UZO(r0 + 2, k));
+                }
             }
         }
 #endif
@@ -3529,12 +4011,16 @@ __device__ __noinline__ void uf_warm_start_load(
         if (rs >= 0) {
             int r0 = UF_MEQ + UF_CONDIM * rs;
             if (ls != R(0.0)) {
-                for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += ls * UWA(w, UZO(r0 + 3, k));
+                if (single_rob) uf_add_row_scaled_sparse(w, r0 + 3, ls, qdc, rob_b);
+                else for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += ls * UWA(w, UZO(r0 + 3, k));
             }
 #if UF_CONDIM >= 6
             if (lr1 != R(0.0) || lr2 != R(0.0)) {
-                for (int k = 0; k < UF_NV_RAW; ++k) {
-                    qdc[k] += lr1 * UWA(w, UZO(r0 + 4, k)) + lr2 * UWA(w, UZO(r0 + 5, k));
+                if (single_rob) uf_add_row2_scaled_sparse(w, r0 + 4, r0 + 5, lr1, lr2, qdc, rob_b);
+                else {
+                    for (int k = 0; k < UF_NV_RAW; ++k) {
+                        qdc[k] += lr1 * UWA(w, UZO(r0 + 4, k)) + lr2 * UWA(w, UZO(r0 + 5, k));
+                    }
                 }
             }
 #endif
@@ -3770,7 +4256,15 @@ __device__ __noinline__ void uf_solve_obj_manifold_normal_block(
         tr_sum += A[i * 4 + i];
     }
     real_t rho = r_max(eps_reg, R(1e-4) * (tr_sum / (real_t)m));
+#if UF_USE_SOLREF
+    for (int i = 0; i < m; ++i) {
+        real_t r_diag = r_max(UWA(w, UCO(c0 + i, UC_R)), rho);
+        A[i * 4 + i] += r_diag;
+        if (!pseudo) res[i] -= r_diag * lam_old[i];
+    }
+#else
     for (int i = 0; i < m; ++i) A[i * 4 + i] += rho;
+#endif
 
     bool active[4] = {true, true, true, true};
     real_t dlam[4] = {R(0.0), R(0.0), R(0.0), R(0.0)};
@@ -4081,6 +4575,380 @@ __device__ __noinline__ void uf_solve_obj_manifold_friction_patch(
 }
 #endif
 
+__device__ __noinline__ real_t uf_solve_point_friction_step(
+    UfWs w, int c, bool do_lin, real_t eps_reg, real_t* qdc, UfObjState& ost
+) {
+    int ea_t = (int)UWA(w, UCO(c, UC_EA_TYPE));
+    int ea_i = (int)UWA(w, UCO(c, UC_EA_ID));
+    int eb_t = (int)UWA(w, UCO(c, UC_EB_TYPE));
+    int eb_i = (int)UWA(w, UCO(c, UC_EB_ID));
+    int rs   = (int)UWA(w, UCO(c, UC_RSLOT));
+    real_t n[3]  = {UWA(w, UCO(c, UC_N)),  UWA(w, UCO(c, UC_N+1)),  UWA(w, UCO(c, UC_N+2))};
+    real_t t1[3] = {UWA(w, UCO(c, UC_T1)), UWA(w, UCO(c, UC_T1+1)), UWA(w, UCO(c, UC_T1+2))};
+    real_t t2[3] = {UWA(w, UCO(c, UC_T2)), UWA(w, UCO(c, UC_T2+1)), UWA(w, UCO(c, UC_T2+2))};
+    real_t rA[3] = {UWA(w, UCO(c, UC_RA)), UWA(w, UCO(c, UC_RA+1)), UWA(w, UCO(c, UC_RA+2))};
+    real_t rB[3] = {UWA(w, UCO(c, UC_RB)), UWA(w, UCO(c, UC_RB+1)), UWA(w, UCO(c, UC_RB+2))};
+    real_t ln_new = UWA(w, UCO(c, UC_LAM));
+#if UF_NV_RAW > 0
+    int r0 = UF_MEQ + UF_CONDIM * rs;
+    const bool single_rob = (ea_t == ENT_ROBOT) != (eb_t == ENT_ROBOT);
+    const int rob_b = (eb_t == ENT_ROBOT) ? eb_i : ea_i;
+#endif
+    real_t max_d = R(0.0);
+
+#if UF_ELLIPTIC_CONE && UF_CONDIM >= 4
+    real_t mu_v = UWA(w, UCO(c, UC_MU));
+    real_t tmu_v = UWA(w, UCO(c, UC_TMU));
+    real_t l1_old = UWA(w, UCO(c, UC_LAM + 1));
+    real_t l2_old = UWA(w, UCO(c, UC_LAM + 2));
+    real_t t1n = l1_old, t2n = l2_old;
+    real_t ls_old = UWA(w, UCO(c, UC_LAMANG + 0));
+    real_t ls_new = R(0.0);
+#if UF_CONDIM >= 6
+    real_t rmu_v = UWA(w, UCO(c, UC_RMU));
+    real_t lr1_old = UWA(w, UCO(c, UC_LAMANG + 1));
+    real_t lr2_old = UWA(w, UCO(c, UC_LAMANG + 2));
+    real_t lr1_new = R(0.0), lr2_new = R(0.0);
+#endif
+    if (ln_new > EPS_NORM) {
+        if (do_lin) {
+            t1n = R(0.0); t2n = R(0.0);
+            if (mu_v > EPS_NORM) {
+                real_t vt1 = R(0.0), vt2 = R(0.0);
+#if UF_NV_RAW > 0
+                if (rs >= 0) {
+                    if (single_rob) {
+                        vt1 += uf_row_dot_sparse(w, r0 + 1, qdc, rob_b);
+                        vt2 += uf_row_dot_sparse(w, r0 + 2, qdc, rob_b);
+                    } else {
+                        vt1 += uf_row_dot(w, r0 + 1, qdc);
+                        vt2 += uf_row_dot(w, r0 + 2, qdc);
+                    }
+                }
+#endif
+#if UF_NOBJ_RAW > 0
+                if (eb_t == ENT_OBJ) {
+                    real_t wxr[3]; cross3(ost.w + eb_i * 3, rB, wxr);
+                    real_t vb[3] = {ost.v[eb_i*3+0] + wxr[0], ost.v[eb_i*3+1] + wxr[1], ost.v[eb_i*3+2] + wxr[2]};
+                    vt1 += dot3(vb, t1); vt2 += dot3(vb, t2);
+                }
+                if (ea_t == ENT_OBJ) {
+                    real_t wxr[3]; cross3(ost.w + ea_i * 3, rA, wxr);
+                    real_t va[3] = {ost.v[ea_i*3+0] + wxr[0], ost.v[ea_i*3+1] + wxr[1], ost.v[ea_i*3+2] + wxr[2]};
+                    vt1 -= dot3(va, t1); vt2 -= dot3(va, t2);
+                }
+#endif
+                real_t w11 = UWA(w, UCO(c, UC_W + 3)) + eps_reg;
+                real_t w12 = UWA(w, UCO(c, UC_W + 4));
+                real_t w22 = UWA(w, UCO(c, UC_W + 5)) + eps_reg;
+                uf_solve_2x2_cone(w11, w12, w22, vt1, vt2, l1_old, l2_old, R(1e30), t1n, t2n);
+            }
+        }
+        if (tmu_v > EPS_NORM) {
+            real_t ws_rel = R(0.0);
+#if UF_NV_RAW > 0
+            if (rs >= 0) ws_rel += single_rob ? uf_row_dot_sparse(w, r0 + 3, qdc, rob_b) : uf_row_dot(w, r0 + 3, qdc);
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ) ws_rel += dot3(ost.w + eb_i * 3, n);
+            if (ea_t == ENT_OBJ) ws_rel -= dot3(ost.w + ea_i * 3, n);
+#endif
+            real_t wss = r_max(UWA(w, UCO(c, UC_WANG + 0)) + eps_reg, EPS_PIVOT);
+            ls_new = ls_old - ws_rel / wss;
+        }
+#if UF_CONDIM >= 6
+        if (rmu_v > EPS_NORM) {
+            real_t wr1 = R(0.0), wr2 = R(0.0);
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) {
+                    wr1 += uf_row_dot_sparse(w, r0 + 4, qdc, rob_b);
+                    wr2 += uf_row_dot_sparse(w, r0 + 5, qdc, rob_b);
+                } else {
+                    wr1 += uf_row_dot(w, r0 + 4, qdc);
+                    wr2 += uf_row_dot(w, r0 + 5, qdc);
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ) { wr1 += dot3(ost.w + eb_i * 3, t1); wr2 += dot3(ost.w + eb_i * 3, t2); }
+            if (ea_t == ENT_OBJ) { wr1 -= dot3(ost.w + ea_i * 3, t1); wr2 -= dot3(ost.w + ea_i * 3, t2); }
+#endif
+            real_t w11 = UWA(w, UCO(c, UC_WANG + 1)) + eps_reg;
+            real_t w12 = UWA(w, UCO(c, UC_WANG + 2));
+            real_t w22 = UWA(w, UCO(c, UC_WANG + 3)) + eps_reg;
+            uf_solve_2x2_cone(w11, w12, w22, wr1, wr2, lr1_old, lr2_old, R(1e30), lr1_new, lr2_new);
+        }
+#endif
+        if (do_lin) {
+            real_t q2 = R(0.0);
+            if (mu_v > EPS_NORM)  q2 += (t1n * t1n + t2n * t2n) / (mu_v * mu_v);
+            if (tmu_v > EPS_NORM) q2 += (ls_new * ls_new) / (tmu_v * tmu_v);
+#if UF_CONDIM >= 6
+            if (rmu_v > EPS_NORM) q2 += (lr1_new * lr1_new + lr2_new * lr2_new) / (rmu_v * rmu_v);
+#endif
+            real_t q_ell = r_sqrt(q2);
+            if (q_ell > ln_new && q_ell > EPS_NORM) {
+                real_t sc = ln_new / q_ell;
+                t1n *= sc; t2n *= sc; ls_new *= sc;
+#if UF_CONDIM >= 6
+                lr1_new *= sc; lr2_new *= sc;
+#endif
+            }
+        } else {
+            real_t tan_used = (mu_v > EPS_NORM) ? ((t1n * t1n + t2n * t2n) / (mu_v * mu_v)) : R(0.0);
+            real_t rem_ln = r_sqrt(r_max(ln_new * ln_new - tan_used, R(0.0)));
+            real_t qa2 = R(0.0);
+            if (tmu_v > EPS_NORM) qa2 += (ls_new * ls_new) / (tmu_v * tmu_v);
+#if UF_CONDIM >= 6
+            if (rmu_v > EPS_NORM) qa2 += (lr1_new * lr1_new + lr2_new * lr2_new) / (rmu_v * rmu_v);
+#endif
+            real_t qa_ell = r_sqrt(qa2);
+            if (qa_ell > rem_ln && qa_ell > EPS_NORM) {
+                real_t sc = rem_ln / qa_ell;
+                ls_new *= sc;
+#if UF_CONDIM >= 6
+                lr1_new *= sc; lr2_new *= sc;
+#endif
+            } else if (rem_ln <= EPS_NORM) {
+                ls_new = R(0.0);
+#if UF_CONDIM >= 6
+                lr1_new = R(0.0); lr2_new = R(0.0);
+#endif
+            }
+        }
+    } else if (do_lin) {
+        t1n = R(0.0); t2n = R(0.0);
+    }
+    if (do_lin) {
+        real_t dt1 = t1n - l1_old, dt2 = t2n - l2_old;
+        if (dt1 != R(0.0) || dt2 != R(0.0)) {
+            max_d = r_max(max_d, r_max(r_abs(dt1), r_abs(dt2)));
+            UWA(w, UCO(c, UC_LAM + 1)) = t1n;
+            UWA(w, UCO(c, UC_LAM + 2)) = t2n;
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) uf_add_row2_scaled_sparse(w, r0 + 1, r0 + 2, dt1, dt2, qdc, rob_b);
+                else {
+                    for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dt1 * UWA(w, UZO(r0 + 1, k)) + dt2 * UWA(w, UZO(r0 + 2, k));
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                real_t Pt[3] = {dt1 * t1[0] + dt2 * t2[0], dt1 * t1[1] + dt2 * t2[1], dt1 * t1[2] + dt2 * t2[2]};
+                if (eb_t == ENT_OBJ) uf_obj_apply_impulse(eb_i, rB, Pt, R(1.0), ost);
+                if (ea_t == ENT_OBJ) uf_obj_apply_impulse(ea_i, rA, Pt, R(-1.0), ost);
+            }
+#endif
+        }
+    }
+    {
+        real_t dls = ls_new - ls_old;
+        if (dls != R(0.0)) {
+            max_d = r_max(max_d, r_abs(dls));
+            UWA(w, UCO(c, UC_LAMANG + 0)) = ls_new;
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) uf_add_row_scaled_sparse(w, r0 + 3, dls, qdc, rob_b);
+                else { for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dls * UWA(w, UZO(r0 + 3, k)); }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                real_t Ls[3] = {dls * n[0], dls * n[1], dls * n[2]};
+                if (eb_t == ENT_OBJ) uf_obj_apply_ang_impulse(eb_i, Ls, R(1.0), ost);
+                if (ea_t == ENT_OBJ) uf_obj_apply_ang_impulse(ea_i, Ls, R(-1.0), ost);
+            }
+#endif
+        }
+    }
+#if UF_CONDIM >= 6
+    {
+        real_t dr1 = lr1_new - lr1_old, dr2 = lr2_new - lr2_old;
+        if (dr1 != R(0.0) || dr2 != R(0.0)) {
+            max_d = r_max(max_d, r_max(r_abs(dr1), r_abs(dr2)));
+            UWA(w, UCO(c, UC_LAMANG + 1)) = lr1_new;
+            UWA(w, UCO(c, UC_LAMANG + 2)) = lr2_new;
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) uf_add_row2_scaled_sparse(w, r0 + 4, r0 + 5, dr1, dr2, qdc, rob_b);
+                else {
+                    for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dr1 * UWA(w, UZO(r0 + 4, k)) + dr2 * UWA(w, UZO(r0 + 5, k));
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                real_t Lr[3] = {dr1 * t1[0] + dr2 * t2[0], dr1 * t1[1] + dr2 * t2[1], dr1 * t1[2] + dr2 * t2[2]};
+                if (eb_t == ENT_OBJ) uf_obj_apply_ang_impulse(eb_i, Lr, R(1.0), ost);
+                if (ea_t == ENT_OBJ) uf_obj_apply_ang_impulse(ea_i, Lr, R(-1.0), ost);
+            }
+#endif
+        }
+    }
+#endif
+#else // Standard per-channel friction cone
+    if (do_lin) {
+        real_t cap = UWA(w, UCO(c, UC_MU)) * ln_new;
+        real_t l1 = UWA(w, UCO(c, UC_LAM + 1));
+        real_t l2 = UWA(w, UCO(c, UC_LAM + 2));
+        real_t t1n = R(0.0), t2n = R(0.0);
+        if (cap > EPS_NORM) {
+            real_t vt1 = R(0.0), vt2 = R(0.0);
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) {
+                    vt1 += uf_row_dot_sparse(w, r0 + 1, qdc, rob_b);
+                    vt2 += uf_row_dot_sparse(w, r0 + 2, qdc, rob_b);
+                } else {
+                    vt1 += uf_row_dot(w, r0 + 1, qdc);
+                    vt2 += uf_row_dot(w, r0 + 2, qdc);
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ) {
+                real_t wxr[3]; cross3(ost.w + eb_i * 3, rB, wxr);
+                real_t vb[3] = {ost.v[eb_i*3+0] + wxr[0], ost.v[eb_i*3+1] + wxr[1], ost.v[eb_i*3+2] + wxr[2]};
+                vt1 += dot3(vb, t1); vt2 += dot3(vb, t2);
+            }
+            if (ea_t == ENT_OBJ) {
+                real_t wxr[3]; cross3(ost.w + ea_i * 3, rA, wxr);
+                real_t va[3] = {ost.v[ea_i*3+0] + wxr[0], ost.v[ea_i*3+1] + wxr[1], ost.v[ea_i*3+2] + wxr[2]};
+                vt1 -= dot3(va, t1); vt2 -= dot3(va, t2);
+            }
+#endif
+            real_t w11 = UWA(w, UCO(c, UC_W + 3)) + eps_reg;
+            real_t w12 = UWA(w, UCO(c, UC_W + 4));
+            real_t w22 = UWA(w, UCO(c, UC_W + 5)) + eps_reg;
+            uf_solve_2x2_cone(w11, w12, w22, vt1, vt2, l1, l2, cap, t1n, t2n);
+        }
+        real_t dt1 = t1n - l1, dt2 = t2n - l2;
+        if (dt1 != R(0.0) || dt2 != R(0.0)) {
+            max_d = r_max(max_d, r_max(r_abs(dt1), r_abs(dt2)));
+            UWA(w, UCO(c, UC_LAM + 1)) = t1n;
+            UWA(w, UCO(c, UC_LAM + 2)) = t2n;
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) {
+                    uf_add_row2_scaled_sparse(w, r0 + 1, r0 + 2, dt1, dt2, qdc, rob_b);
+                } else {
+                    for (int k = 0; k < UF_NV_RAW; ++k) {
+                        qdc[k] += dt1 * UWA(w, UZO(r0 + 1, k)) + dt2 * UWA(w, UZO(r0 + 2, k));
+                    }
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                real_t Pt[3] = {dt1 * t1[0] + dt2 * t2[0], dt1 * t1[1] + dt2 * t2[1], dt1 * t1[2] + dt2 * t2[2]};
+                if (eb_t == ENT_OBJ) uf_obj_apply_impulse(eb_i, rB, Pt, R(1.0), ost);
+                if (ea_t == ENT_OBJ) uf_obj_apply_impulse(ea_i, rA, Pt, R(-1.0), ost);
+            }
+#endif
+        }
+    }
+
+#if UF_CONDIM >= 4
+    {
+        real_t cap_s = UWA(w, UCO(c, UC_TMU)) * ln_new;
+        real_t ls_old = UWA(w, UCO(c, UC_LAMANG + 0));
+        real_t ls_new = R(0.0);
+        if (cap_s > EPS_NORM) {
+            real_t ws_rel = R(0.0);
+#if UF_NV_RAW > 0
+            if (rs >= 0) ws_rel += single_rob ? uf_row_dot_sparse(w, r0 + 3, qdc, rob_b) : uf_row_dot(w, r0 + 3, qdc);
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ) ws_rel += dot3(ost.w + eb_i * 3, n);
+            if (ea_t == ENT_OBJ) ws_rel -= dot3(ost.w + ea_i * 3, n);
+#endif
+            real_t wss = r_max(UWA(w, UCO(c, UC_WANG + 0)) + eps_reg, EPS_PIVOT);
+            ls_new = r_clamp(ls_old - ws_rel / wss, -cap_s, cap_s);
+        }
+        real_t dls = ls_new - ls_old;
+        if (dls != R(0.0)) {
+            max_d = r_max(max_d, r_abs(dls));
+            UWA(w, UCO(c, UC_LAMANG + 0)) = ls_new;
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) {
+                    uf_add_row_scaled_sparse(w, r0 + 3, dls, qdc, rob_b);
+                } else {
+                    for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dls * UWA(w, UZO(r0 + 3, k));
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                real_t Ls[3] = {dls * n[0], dls * n[1], dls * n[2]};
+                if (eb_t == ENT_OBJ) uf_obj_apply_ang_impulse(eb_i, Ls, R(1.0), ost);
+                if (ea_t == ENT_OBJ) uf_obj_apply_ang_impulse(ea_i, Ls, R(-1.0), ost);
+            }
+#endif
+        }
+    }
+#endif
+
+#if UF_CONDIM >= 6
+    {
+        real_t cap_r = UWA(w, UCO(c, UC_RMU)) * ln_new;
+        real_t lr1_old = UWA(w, UCO(c, UC_LAMANG + 1));
+        real_t lr2_old = UWA(w, UCO(c, UC_LAMANG + 2));
+        real_t lr1_new = R(0.0), lr2_new = R(0.0);
+        if (cap_r > EPS_NORM) {
+            real_t wr1 = R(0.0), wr2 = R(0.0);
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) {
+                    wr1 += uf_row_dot_sparse(w, r0 + 4, qdc, rob_b);
+                    wr2 += uf_row_dot_sparse(w, r0 + 5, qdc, rob_b);
+                } else {
+                    wr1 += uf_row_dot(w, r0 + 4, qdc);
+                    wr2 += uf_row_dot(w, r0 + 5, qdc);
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ) { wr1 += dot3(ost.w + eb_i * 3, t1); wr2 += dot3(ost.w + eb_i * 3, t2); }
+            if (ea_t == ENT_OBJ) { wr1 -= dot3(ost.w + ea_i * 3, t1); wr2 -= dot3(ost.w + ea_i * 3, t2); }
+#endif
+            real_t w11 = UWA(w, UCO(c, UC_WANG + 1)) + eps_reg;
+            real_t w12 = UWA(w, UCO(c, UC_WANG + 2));
+            real_t w22 = UWA(w, UCO(c, UC_WANG + 3)) + eps_reg;
+            uf_solve_2x2_cone(w11, w12, w22, wr1, wr2, lr1_old, lr2_old, cap_r, lr1_new, lr2_new);
+        }
+        real_t dr1 = lr1_new - lr1_old, dr2 = lr2_new - lr2_old;
+        if (dr1 != R(0.0) || dr2 != R(0.0)) {
+            max_d = r_max(max_d, r_max(r_abs(dr1), r_abs(dr2)));
+            UWA(w, UCO(c, UC_LAMANG + 1)) = lr1_new;
+            UWA(w, UCO(c, UC_LAMANG + 2)) = lr2_new;
+#if UF_NV_RAW > 0
+            if (rs >= 0) {
+                if (single_rob) {
+                    uf_add_row2_scaled_sparse(w, r0 + 4, r0 + 5, dr1, dr2, qdc, rob_b);
+                } else {
+                    for (int k = 0; k < UF_NV_RAW; ++k) {
+                        qdc[k] += dr1 * UWA(w, UZO(r0 + 4, k)) + dr2 * UWA(w, UZO(r0 + 5, k));
+                    }
+                }
+            }
+#endif
+#if UF_NOBJ_RAW > 0
+            if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                real_t Lr[3] = {dr1 * t1[0] + dr2 * t2[0], dr1 * t1[1] + dr2 * t2[1], dr1 * t1[2] + dr2 * t2[2]};
+                if (eb_t == ENT_OBJ) uf_obj_apply_ang_impulse(eb_i, Lr, R(1.0), ost);
+                if (ea_t == ENT_OBJ) uf_obj_apply_ang_impulse(ea_i, Lr, R(-1.0), ost);
+            }
+#endif
+        }
+    }
+#endif
+#endif // UF_ELLIPTIC_CONE
+    return max_d;
+}
+
 __device__ __noinline__ void uf_pgs_solve(
     UfWs w, int nc, int nl, int nf, UfDynState& ds, UfObjState& ost
 ) {
@@ -4118,7 +4986,9 @@ __device__ __noinline__ void uf_pgs_solve(
                 real_t vn = R(0.0);
 #if UF_NV_RAW > 0
                 int r0 = UF_MEQ + UF_CONDIM * rs;
-                if (rs >= 0) vn += uf_row_dot(w, r0, qdc);
+                const bool single_rob = (ea_t == ENT_ROBOT) != (eb_t == ENT_ROBOT);
+                const int rob_b = (eb_t == ENT_ROBOT) ? eb_i : ea_i;
+                if (rs >= 0) vn += single_rob ? uf_row_dot_sparse(w, r0, qdc, rob_b) : uf_row_dot(w, r0, qdc);
 #endif
 #if UF_NOBJ_RAW > 0
                 if (eb_t == ENT_OBJ) {
@@ -4133,14 +5003,23 @@ __device__ __noinline__ void uf_pgs_solve(
                 }
 #endif
                 real_t lam_n = UWA(w, UCO(c, UC_LAM));
-                real_t w00 = UWA(w, UCO(c, UC_W + 0)) + eps_reg;
+                real_t r_c = UWA(w, UCO(c, UC_R));
+                real_t w00 = UWA(w, UCO(c, UC_W + 0)) + r_c;
+#if UF_USE_SOLREF
+                real_t ln_new = r_max(lam_n + (UWA(w, UCO(c, UC_BIAS)) - vn - r_c * lam_n) / w00, R(0.0));
+#else
                 real_t ln_new = r_max(lam_n + (UWA(w, UCO(c, UC_BIAS)) - vn) / w00, R(0.0));
+#endif
                 real_t dn = ln_new - lam_n;
                 if (dn != R(0.0)) {
                     UWA(w, UCO(c, UC_LAM)) = ln_new;
 #if UF_NV_RAW > 0
                     if (rs >= 0) {
-                        for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dn * UWA(w, UZO(r0, k));
+                        if (single_rob) {
+                            uf_add_row_scaled_sparse(w, r0, dn, qdc, rob_b);
+                        } else {
+                            for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dn * UWA(w, UZO(r0, k));
+                        }
                     }
 #endif
 #if UF_NOBJ_RAW > 0
@@ -4155,169 +5034,22 @@ __device__ __noinline__ void uf_pgs_solve(
 
             for (int li = 0; li < m; ++li) {
                 int c = (m >= 2 && (it & 1)) ? (c0 + m - 1 - li) : (c0 + li);
-                int ea_t = (int)UWA(w, UCO(c, UC_EA_TYPE));
-                int ea_i = (int)UWA(w, UCO(c, UC_EA_ID));
-                int eb_t = (int)UWA(w, UCO(c, UC_EB_TYPE));
-                int eb_i = (int)UWA(w, UCO(c, UC_EB_ID));
-                int rs   = (int)UWA(w, UCO(c, UC_RSLOT));
-                real_t n[3]  = {UWA(w, UCO(c, UC_N)),  UWA(w, UCO(c, UC_N+1)),  UWA(w, UCO(c, UC_N+2))};
-                real_t t1[3] = {UWA(w, UCO(c, UC_T1)), UWA(w, UCO(c, UC_T1+1)), UWA(w, UCO(c, UC_T1+2))};
-                real_t t2[3] = {UWA(w, UCO(c, UC_T2)), UWA(w, UCO(c, UC_T2+1)), UWA(w, UCO(c, UC_T2+2))};
-                real_t rA[3] = {UWA(w, UCO(c, UC_RA)), UWA(w, UCO(c, UC_RA+1)), UWA(w, UCO(c, UC_RA+2))};
-                real_t rB[3] = {UWA(w, UCO(c, UC_RB)), UWA(w, UCO(c, UC_RB+1)), UWA(w, UCO(c, UC_RB+2))};
-                real_t ln_new = UWA(w, UCO(c, UC_LAM));
-#if UF_NV_RAW > 0
-                int r0 = UF_MEQ + UF_CONDIM * rs;
-#endif
-
-                // Exact 2x2 Coulomb friction cone projection (per-point when m == 1; patch-solved when m >= 2)
-                if (m < 2) {
-                    real_t cap = UWA(w, UCO(c, UC_MU)) * ln_new;
-                    real_t l1 = UWA(w, UCO(c, UC_LAM + 1));
-                    real_t l2 = UWA(w, UCO(c, UC_LAM + 2));
-                    real_t t1n = R(0.0), t2n = R(0.0);
-                    if (cap > EPS_NORM) {
-                        real_t vt1 = R(0.0), vt2 = R(0.0);
-#if UF_NV_RAW > 0
-                        if (rs >= 0) {
-                            vt1 += uf_row_dot(w, r0 + 1, qdc);
-                            vt2 += uf_row_dot(w, r0 + 2, qdc);
-                        }
-#endif
-#if UF_NOBJ_RAW > 0
-                        if (eb_t == ENT_OBJ) {
-                            real_t wxr[3]; cross3(ost.w + eb_i * 3, rB, wxr);
-                            real_t vb[3] = {ost.v[eb_i*3+0] + wxr[0], ost.v[eb_i*3+1] + wxr[1], ost.v[eb_i*3+2] + wxr[2]};
-                            vt1 += dot3(vb, t1); vt2 += dot3(vb, t2);
-                        }
-                        if (ea_t == ENT_OBJ) {
-                            real_t wxr[3]; cross3(ost.w + ea_i * 3, rA, wxr);
-                            real_t va[3] = {ost.v[ea_i*3+0] + wxr[0], ost.v[ea_i*3+1] + wxr[1], ost.v[ea_i*3+2] + wxr[2]};
-                            vt1 -= dot3(va, t1); vt2 -= dot3(va, t2);
-                        }
-#endif
-                        real_t w11 = UWA(w, UCO(c, UC_W + 3)) + eps_reg;
-                        real_t w12 = UWA(w, UCO(c, UC_W + 4));
-                        real_t w22 = UWA(w, UCO(c, UC_W + 5)) + eps_reg;
-                        uf_solve_2x2_cone(w11, w12, w22, vt1, vt2, l1, l2, cap, t1n, t2n);
-                    }
-                    real_t dt1 = t1n - l1, dt2 = t2n - l2;
-                    if (dt1 != R(0.0) || dt2 != R(0.0)) {
-                        UWA(w, UCO(c, UC_LAM + 1)) = t1n;
-                        UWA(w, UCO(c, UC_LAM + 2)) = t2n;
-#if UF_NV_RAW > 0
-                        if (rs >= 0) {
-                            for (int k = 0; k < UF_NV_RAW; ++k) {
-                                qdc[k] += dt1 * UWA(w, UZO(r0 + 1, k)) + dt2 * UWA(w, UZO(r0 + 2, k));
-                            }
-                        }
-#endif
-#if UF_NOBJ_RAW > 0
-                        if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
-                            real_t Pt[3] = {dt1 * t1[0] + dt2 * t2[0], dt1 * t1[1] + dt2 * t2[1], dt1 * t1[2] + dt2 * t2[2]};
-                            if (eb_t == ENT_OBJ) uf_obj_apply_impulse(eb_i, rB, Pt, R(1.0), ost);
-                            if (ea_t == ENT_OBJ) uf_obj_apply_impulse(ea_i, rA, Pt, R(-1.0), ost);
-                        }
-#endif
-                    }
-                }
-
-                // 4D Torsional Spin Friction Cone (|lam_spin| <= torsional_mu * lam_n)
-#if UF_CONDIM >= 4
-                {
-                    real_t cap_s = UWA(w, UCO(c, UC_TMU)) * ln_new;
-                    real_t ls_old = UWA(w, UCO(c, UC_LAMANG + 0));
-                    real_t ls_new = R(0.0);
-                    if (cap_s > EPS_NORM) {
-                        real_t ws_rel = R(0.0);
-#if UF_NV_RAW > 0
-                        if (rs >= 0) ws_rel += uf_row_dot(w, r0 + 3, qdc);
-#endif
-#if UF_NOBJ_RAW > 0
-                        if (eb_t == ENT_OBJ) ws_rel += dot3(ost.w + eb_i * 3, n);
-                        if (ea_t == ENT_OBJ) ws_rel -= dot3(ost.w + ea_i * 3, n);
-#endif
-                        real_t wss = UWA(w, UCO(c, UC_WANG + 0)) + eps_reg;
-                        ls_new = r_clamp(ls_old - ws_rel / wss, -cap_s, cap_s);
-                    }
-                    real_t dls = ls_new - ls_old;
-                    if (dls != R(0.0)) {
-                        UWA(w, UCO(c, UC_LAMANG + 0)) = ls_new;
-#if UF_NV_RAW > 0
-                        if (rs >= 0) {
-                            for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dls * UWA(w, UZO(r0 + 3, k));
-                        }
-#endif
-#if UF_NOBJ_RAW > 0
-                        if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
-                            real_t Ls[3] = {dls * n[0], dls * n[1], dls * n[2]};
-                            if (eb_t == ENT_OBJ) uf_obj_apply_ang_impulse(eb_i, Ls, R(1.0), ost);
-                            if (ea_t == ENT_OBJ) uf_obj_apply_ang_impulse(ea_i, Ls, R(-1.0), ost);
-                        }
-#endif
-                    }
-                }
-#endif
-
-                // 6D Rolling Friction Cone (||lam_roll|| <= rolling_mu * lam_n)
-#if UF_CONDIM >= 6
-                {
-                    real_t cap_r = UWA(w, UCO(c, UC_RMU)) * ln_new;
-                    real_t lr1_old = UWA(w, UCO(c, UC_LAMANG + 1));
-                    real_t lr2_old = UWA(w, UCO(c, UC_LAMANG + 2));
-                    real_t lr1_new = R(0.0), lr2_new = R(0.0);
-                    if (cap_r > EPS_NORM) {
-                        real_t wr1 = R(0.0), wr2 = R(0.0);
-#if UF_NV_RAW > 0
-                        if (rs >= 0) {
-                            wr1 += uf_row_dot(w, r0 + 4, qdc);
-                            wr2 += uf_row_dot(w, r0 + 5, qdc);
-                        }
-#endif
-#if UF_NOBJ_RAW > 0
-                        if (eb_t == ENT_OBJ) { wr1 += dot3(ost.w + eb_i * 3, t1); wr2 += dot3(ost.w + eb_i * 3, t2); }
-                        if (ea_t == ENT_OBJ) { wr1 -= dot3(ost.w + ea_i * 3, t1); wr2 -= dot3(ost.w + ea_i * 3, t2); }
-#endif
-                        real_t w11 = UWA(w, UCO(c, UC_WANG + 1)) + eps_reg;
-                        real_t w12 = UWA(w, UCO(c, UC_WANG + 2));
-                        real_t w22 = UWA(w, UCO(c, UC_WANG + 3)) + eps_reg;
-                        uf_solve_2x2_cone(w11, w12, w22, wr1, wr2, lr1_old, lr2_old, cap_r, lr1_new, lr2_new);
-                    }
-                    real_t dr1 = lr1_new - lr1_old, dr2 = lr2_new - lr2_old;
-                    if (dr1 != R(0.0) || dr2 != R(0.0)) {
-                        UWA(w, UCO(c, UC_LAMANG + 1)) = lr1_new;
-                        UWA(w, UCO(c, UC_LAMANG + 2)) = lr2_new;
-#if UF_NV_RAW > 0
-                        if (rs >= 0) {
-                            for (int k = 0; k < UF_NV_RAW; ++k) {
-                                qdc[k] += dr1 * UWA(w, UZO(r0 + 4, k)) + dr2 * UWA(w, UZO(r0 + 5, k));
-                            }
-                        }
-#endif
-#if UF_NOBJ_RAW > 0
-                        if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
-                            real_t Lr[3] = {dr1 * t1[0] + dr2 * t2[0], dr1 * t1[1] + dr2 * t2[1], dr1 * t1[2] + dr2 * t2[2]};
-                            if (eb_t == ENT_OBJ) uf_obj_apply_ang_impulse(eb_i, Lr, R(1.0), ost);
-                            if (ea_t == ENT_OBJ) uf_obj_apply_ang_impulse(ea_i, Lr, R(-1.0), ost);
-                        }
-#endif
-                    }
-                }
-#endif
+                (void)uf_solve_point_friction_step(w, c, (m < 2), eps_reg, qdc, ost);
             }
         }
 #if UF_NLIM_RAW > 0 && UF_NV_RAW > 0
         for (int l = 0; l < nl; ++l) {
+            int rl = UF_MEQ + UF_CONDIM * UF_MAX_RC + l;
             int dof = (int)UWA(w, ULO(l, 0));
+            int b_lim = (int)UWA(w, ULO(l, 5));
             real_t sgn = UWA(w, ULO(l, 1));
-            real_t vl = sgn * qdc[dof];
+            real_t vl = (dof >= 0) ? (sgn * qdc[dof]) : uf_row_dot_sparse(w, rl, qdc, b_lim);
             real_t lam = UWA(w, ULO(l, 4));
             real_t ln = r_max(lam + (UWA(w, ULO(l, 2)) - vl) / (UWA(w, ULO(l, 3)) + eps_reg), R(0.0));
             real_t dl = ln - lam;
             if (dl != R(0.0)) {
                 UWA(w, ULO(l, 4)) = ln;
-                int rl = UF_MEQ + UF_CONDIM * UF_MAX_RC + l;
-                for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dl * UWA(w, UZO(rl, k));
+                uf_add_row_scaled_sparse(w, rl, dl, qdc, b_lim);
             }
         }
 #endif
@@ -4332,7 +5064,7 @@ __device__ __noinline__ void uf_pgs_solve(
             if (df != R(0.0)) {
                 UWA(w, UFRO(f, 3)) = ln;
                 int rf = UF_MEQ + UF_CONDIM * UF_MAX_RC + UF_NLIM_ALLOC + f;
-                for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += df * UWA(w, UZO(rf, k));
+                uf_add_row_scaled_sparse(w, rf, df, qdc, UF_DOF_BODY[dof]);
             }
         }
 #endif
@@ -4341,6 +5073,158 @@ __device__ __noinline__ void uf_pgs_solve(
     uf_eq_block(w, qdc);
 #endif
 }
+
+#if UF_NOSLIP_ITERS > 0
+__device__ __noinline__ void uf_noslip_solve(
+    UfWs w, int nc, int nl, int nf, UfDynState& ds, UfObjState& ost
+) {
+    real_t* qdc = ds.qdc;
+    const real_t eps_reg = UF_CFM;
+    int m_start[UF_MAX_C], m_len[UF_MAX_C];
+    int n_man = uf_build_manifolds(w, nc, m_start, m_len);
+    for (int it = 0; it < UF_NOSLIP_ITERS; ++it) {
+        real_t max_d = R(0.0);
+        for (int mi = 0; mi < n_man; ++mi) {
+            int mb = (it & 1) ? (n_man - 1 - mi) : mi;
+            int c0 = m_start[mb];
+            int m = m_len[mb];
+#if UF_NOBJ_RAW > 0
+            if (m >= 2) {
+                real_t o1[4], o2[4];
+                for (int li = 0; li < m; ++li) {
+                    o1[li] = UWA(w, UCO(c0 + li, UC_LAM + 1));
+                    o2[li] = UWA(w, UCO(c0 + li, UC_LAM + 2));
+                }
+                uf_solve_obj_manifold_friction_patch(w, c0, m, R(0.0), ost);
+                for (int li = 0; li < m; ++li) {
+                    max_d = r_max(max_d, r_abs(UWA(w, UCO(c0 + li, UC_LAM + 1)) - o1[li]));
+                    max_d = r_max(max_d, r_abs(UWA(w, UCO(c0 + li, UC_LAM + 2)) - o2[li]));
+                }
+            }
+#endif
+            for (int li = 0; li < m; ++li) {
+                int c = (m >= 2 && (it & 1)) ? (c0 + m - 1 - li) : (c0 + li);
+                real_t dm = uf_solve_point_friction_step(w, c, (m < 2), R(0.0), qdc, ost);
+                max_d = r_max(max_d, dm);
+            }
+            // Re-project normal complementarity (lam_n >= 0) so post-noslip velocities do not penetrate
+#if UF_NOBJ_RAW > 0
+            if (m >= 2) {
+                real_t on[4], bias_v[4] = {R(0.0), R(0.0), R(0.0), R(0.0)};
+                for (int li = 0; li < m; ++li) {
+                    on[li] = UWA(w, UCO(c0 + li, UC_LAM));
+                    bias_v[li] = UWA(w, UCO(c0 + li, UC_BIAS));
+                }
+                uf_solve_obj_manifold_normal_block(w, c0, m, UC_LAM, bias_v, eps_reg, false, ost);
+                for (int li = 0; li < m; ++li) {
+                    max_d = r_max(max_d, r_abs(UWA(w, UCO(c0 + li, UC_LAM)) - on[li]));
+                }
+            } else
+#endif
+            {
+                int c = c0;
+                int ea_t = (int)UWA(w, UCO(c, UC_EA_TYPE));
+                int ea_i = (int)UWA(w, UCO(c, UC_EA_ID));
+                int eb_t = (int)UWA(w, UCO(c, UC_EB_TYPE));
+                int eb_i = (int)UWA(w, UCO(c, UC_EB_ID));
+                int rs   = (int)UWA(w, UCO(c, UC_RSLOT));
+                real_t n[3]  = {UWA(w, UCO(c, UC_N)),  UWA(w, UCO(c, UC_N+1)),  UWA(w, UCO(c, UC_N+2))};
+                real_t rA[3] = {UWA(w, UCO(c, UC_RA)), UWA(w, UCO(c, UC_RA+1)), UWA(w, UCO(c, UC_RA+2))};
+                real_t rB[3] = {UWA(w, UCO(c, UC_RB)), UWA(w, UCO(c, UC_RB+1)), UWA(w, UCO(c, UC_RB+2))};
+
+                real_t vn = R(0.0);
+#if UF_NV_RAW > 0
+                int r0 = UF_MEQ + UF_CONDIM * rs;
+                const bool single_rob = (ea_t == ENT_ROBOT) != (eb_t == ENT_ROBOT);
+                const int rob_b = (eb_t == ENT_ROBOT) ? eb_i : ea_i;
+                if (rs >= 0) vn += single_rob ? uf_row_dot_sparse(w, r0, qdc, rob_b) : uf_row_dot(w, r0, qdc);
+#endif
+#if UF_NOBJ_RAW > 0
+                if (eb_t == ENT_OBJ) {
+                    real_t wxr[3]; cross3(ost.w + eb_i * 3, rB, wxr);
+                    real_t vb[3] = {ost.v[eb_i*3+0] + wxr[0], ost.v[eb_i*3+1] + wxr[1], ost.v[eb_i*3+2] + wxr[2]};
+                    vn += dot3(vb, n);
+                }
+                if (ea_t == ENT_OBJ) {
+                    real_t wxr[3]; cross3(ost.w + ea_i * 3, rA, wxr);
+                    real_t va[3] = {ost.v[ea_i*3+0] + wxr[0], ost.v[ea_i*3+1] + wxr[1], ost.v[ea_i*3+2] + wxr[2]};
+                    vn -= dot3(va, n);
+                }
+#endif
+                real_t lam_n = UWA(w, UCO(c, UC_LAM));
+                real_t r_c = UWA(w, UCO(c, UC_R));
+                real_t w00 = UWA(w, UCO(c, UC_W + 0)) + r_c;
+#if UF_USE_SOLREF
+                real_t ln_new = r_max(lam_n + (UWA(w, UCO(c, UC_BIAS)) - vn - r_c * lam_n) / w00, R(0.0));
+#else
+                real_t ln_new = r_max(lam_n + (UWA(w, UCO(c, UC_BIAS)) - vn) / w00, R(0.0));
+#endif
+                real_t dn = ln_new - lam_n;
+                if (dn != R(0.0)) {
+                    max_d = r_max(max_d, r_abs(dn));
+                    UWA(w, UCO(c, UC_LAM)) = ln_new;
+#if UF_NV_RAW > 0
+                    if (rs >= 0) {
+                        if (single_rob) {
+                            uf_add_row_scaled_sparse(w, r0, dn, qdc, rob_b);
+                        } else {
+                            for (int k = 0; k < UF_NV_RAW; ++k) qdc[k] += dn * UWA(w, UZO(r0, k));
+                        }
+                    }
+#endif
+#if UF_NOBJ_RAW > 0
+                    if (eb_t == ENT_OBJ || ea_t == ENT_OBJ) {
+                        real_t Pn[3] = {dn * n[0], dn * n[1], dn * n[2]};
+                        if (eb_t == ENT_OBJ) uf_obj_apply_impulse(eb_i, rB, Pn, R(1.0), ost);
+                        if (ea_t == ENT_OBJ) uf_obj_apply_impulse(ea_i, rA, Pn, R(-1.0), ost);
+                    }
+#endif
+                }
+            }
+        }
+#if UF_NLIM_RAW > 0 && UF_NV_RAW > 0
+        for (int l = 0; l < nl; ++l) {
+            int rl = UF_MEQ + UF_CONDIM * UF_MAX_RC + l;
+            int dof = (int)UWA(w, ULO(l, 0));
+            int b_lim = (int)UWA(w, ULO(l, 5));
+            real_t sgn = UWA(w, ULO(l, 1));
+            real_t vl = (dof >= 0) ? (sgn * qdc[dof]) : uf_row_dot_sparse(w, rl, qdc, b_lim);
+            real_t lam = UWA(w, ULO(l, 4));
+            real_t ln = r_max(lam + (UWA(w, ULO(l, 2)) - vl) / (UWA(w, ULO(l, 3)) + eps_reg), R(0.0));
+            real_t dl = ln - lam;
+            if (dl != R(0.0)) {
+                max_d = r_max(max_d, r_abs(dl));
+                UWA(w, ULO(l, 4)) = ln;
+                uf_add_row_scaled_sparse(w, rl, dl, qdc, b_lim);
+            }
+        }
+#endif
+#if UF_NFRIC_RAW > 0 && UF_NV_RAW > 0
+        for (int f = 0; f < nf; ++f) {
+            int dof = (int)UWA(w, UFRO(f, 0));
+            real_t cap_f = UWA(w, UFRO(f, 1));
+            real_t wff = r_max(UWA(w, UFRO(f, 2)), EPS_PIVOT);
+            real_t lam = UWA(w, UFRO(f, 3));
+            real_t ln = r_clamp(lam - qdc[dof] / wff, -cap_f, cap_f);
+            real_t df = ln - lam;
+            if (df != R(0.0)) {
+                max_d = r_max(max_d, r_abs(df));
+                UWA(w, UFRO(f, 3)) = ln;
+                int rf = UF_MEQ + UF_CONDIM * UF_MAX_RC + UF_NLIM_ALLOC + f;
+                uf_add_row_scaled_sparse(w, rf, df, qdc, UF_DOF_BODY[dof]);
+            }
+        }
+#endif
+#if UF_MEQ_RAW > 0
+        uf_eq_block(w, qdc);
+#endif
+        if (max_d < UF_NOSLIP_TOL) break;
+    }
+#if UF_MEQ_RAW > 0
+    uf_eq_block(w, qdc);
+#endif
+}
+#endif
 
 #if UF_SPLIT_IMPULSE
 __device__ __noinline__ void uf_split_impulse_solve(
@@ -4406,7 +5290,9 @@ __device__ __noinline__ void uf_split_impulse_solve(
             real_t vnp = R(0.0);
 #if UF_NV_RAW > 0
             int r0 = UF_MEQ + UF_CONDIM * rs;
-            if (rs >= 0) vnp += uf_row_dot(w, r0, ds.qdp);
+            const bool single_rob = (ea_t == ENT_ROBOT) != (eb_t == ENT_ROBOT);
+            const int rob_b = (eb_t == ENT_ROBOT) ? eb_i : ea_i;
+            if (rs >= 0) vnp += single_rob ? uf_row_dot_sparse(w, r0, ds.qdp, rob_b) : uf_row_dot(w, r0, ds.qdp);
 #endif
 #if UF_NOBJ_RAW > 0
             if (eb_t == ENT_OBJ) {
@@ -4421,14 +5307,18 @@ __device__ __noinline__ void uf_split_impulse_solve(
             }
 #endif
             real_t lamp_old = UWA(w, UCO(c, UC_LAMP));
-            real_t w00 = UWA(w, UCO(c, UC_W + 0)) + eps_reg;
+            real_t w00 = UWA(w, UCO(c, UC_W + 0)) + UWA(w, UCO(c, UC_R));
             real_t lamp_new = r_max(lamp_old + (bias_p - vnp) / w00, R(0.0));
             real_t dp = lamp_new - lamp_old;
             if (dp != R(0.0)) {
                 UWA(w, UCO(c, UC_LAMP)) = lamp_new;
 #if UF_NV_RAW > 0
                 if (rs >= 0) {
-                    for (int k = 0; k < UF_NV_RAW; ++k) ds.qdp[k] += dp * UWA(w, UZO(r0, k));
+                    if (single_rob) {
+                        uf_add_row_scaled_sparse(w, r0, dp, ds.qdp, rob_b);
+                    } else {
+                        for (int k = 0; k < UF_NV_RAW; ++k) ds.qdp[k] += dp * UWA(w, UZO(r0, k));
+                    }
                 }
 #endif
 #if UF_NOBJ_RAW > 0
@@ -4928,6 +5818,10 @@ __device__ __noinline__ bool uf_substep(
                     real_t S[6];
                     uf_S(j, S);
                     rhs[vo] += h * uf_dot6(S, W);
+#if UF_HAS_SPHERICAL
+                } else if (nvj == 3) {
+                    for (int k = 0; k < 3; ++k) rhs[vo + k] += h * W[k];
+#endif
                 }
                 int par = UF_PARENT[j];
                 if (par < 0) break;
@@ -4945,6 +5839,36 @@ __device__ __noinline__ bool uf_substep(
     for (int b = 0; b < UF_NB_RAW; ++b) {
         unsat[b] = 0;
         tsat[b] = R(0.0);
+#if UF_HAS_SPHERICAL
+        if (UF_JTYPE[b] == UF_J_SPH) {
+            int vo = UF_VOFF[b];
+            int qo = UF_QOFF[b];
+            real_t kd = UF_KD[b];
+            real_t kp = UF_KP[b];
+            real_t d_add = h * kd + h * h * kp;
+            D_vec[vo + 0] += d_add;
+            D_vec[vo + 1] += d_add;
+            D_vec[vo + 2] += d_add;
+            if (kp > R(0.0)) {
+                real_t q_raw[4] = {q[qo+0], q[qo+1], q[qo+2], q[qo+3]};
+                real_t qr_raw[4] = {UF_Q_DEFAULT[qo+0], UF_Q_DEFAULT[qo+1], UF_Q_DEFAULT[qo+2], UF_Q_DEFAULT[qo+3]};
+                real_t qc[4], qr[4], qci[4], qe[4];
+                unit4(q_raw, qc);
+                unit4(qr_raw, qr);
+                qconj(qc, qci);
+                qmul(qci, qr, qe);
+                if (qe[3] < R(0.0)) { qe[0] = -qe[0]; qe[1] = -qe[1]; qe[2] = -qe[2]; qe[3] = -qe[3]; }
+                real_t vn = norm3(qe);
+                if (vn > R(1e-12)) {
+                    real_t sc = R(2.0) * r_atan2(vn, qe[3]) / vn;
+                    rhs[vo + 0] += h * kp * qe[0] * sc;
+                    rhs[vo + 1] += h * kp * qe[1] * sc;
+                    rhs[vo + 2] += h * kp * qe[2] * sc;
+                }
+            }
+            continue;
+        }
+#endif
         if (UF_NVB[b] != 1) continue;
         int vo = UF_VOFF[b];
         int qo = UF_QOFF[b];
@@ -5131,52 +6055,97 @@ __device__ __noinline__ bool uf_substep(
     int nl = 0;
 #if UF_NLIM_RAW > 0 && UF_NV_RAW > 0
     for (int b = 0; b < UF_NB_RAW; ++b) {
-        if (UF_NVB[b] != 1 || UF_HAS_LIM[b] == 0) continue;
+        if (UF_HAS_LIM[b] == 0) continue;
         int qo = UF_QOFF[b];
         int vo = UF_VOFF[b];
-        real_t qk = q[qo];
-        real_t qpred = qk + h * qdc[vo];
-        real_t sgn = R(0.0), vt = R(0.0);
-        if (qk < UF_QMIN[b] || qpred < UF_QMIN[b]) {
-            real_t pen = UF_QMIN[b] - qk;
-            vt = (pen > R(0.0)) ? (UF_ERP * pen * inv_h) : (pen * inv_h);
-            sgn = R(1.0);
-        } else if (qk > UF_QMAX[b] || qpred > UF_QMAX[b]) {
-            real_t pen = qk - UF_QMAX[b];
-            vt = (pen > R(0.0)) ? (UF_ERP * pen * inv_h) : (pen * inv_h);
-            sgn = R(-1.0);
-        } else {
-            continue;
+        if (UF_NVB[b] == 1) {
+            real_t qk = q[qo];
+            real_t qpred = qk + h * qdc[vo];
+            real_t sgn = R(0.0), vt = R(0.0);
+            if (qk < UF_QMIN[b] || qpred < UF_QMIN[b]) {
+                real_t pen = UF_QMIN[b] - qk;
+                vt = (pen > R(0.0)) ? (UF_ERP * pen * inv_h) : (pen * inv_h);
+                sgn = R(1.0);
+            } else if (qk > UF_QMAX[b] || qpred > UF_QMAX[b]) {
+                real_t pen = qk - UF_QMAX[b];
+                vt = (pen > R(0.0)) ? (UF_ERP * pen * inv_h) : (pen * inv_h);
+                sgn = R(-1.0);
+            } else {
+                continue;
+            }
+            int rl = UF_MEQ + UF_CONDIM * UF_MAX_RC + nl;
+            uf_zero_row_sparse(w, rl, b);
+            UWA(w, UJO(rl, vo)) = sgn;
+            uf_make_z_sparse(w, rl, b, L_vals, D_vec);
+            UWA(w, ULO(nl, 0)) = (real_t)vo;
+            UWA(w, ULO(nl, 1)) = sgn;
+            UWA(w, ULO(nl, 2)) = r_min(vt, UF_MAX_BAUM);
+            UWA(w, ULO(nl, 3)) = sgn * UWA(w, UZO(rl, vo));
+            UWA(w, ULO(nl, 4)) = R(0.0);
+            UWA(w, ULO(nl, 5)) = (real_t)b;
+            nl += 1;
+#if UF_HAS_SPHERICAL
+        } else if (UF_JTYPE[b] == UF_J_SPH && UF_QMAX[b] < R(1e8)) {
+            real_t q_raw[4] = {q[qo+0], q[qo+1], q[qo+2], q[qo+3]};
+            real_t qr_raw[4] = {UF_Q_DEFAULT[qo+0], UF_Q_DEFAULT[qo+1], UF_Q_DEFAULT[qo+2], UF_Q_DEFAULT[qo+3]};
+            real_t qc[4], qr[4], qri[4], qrel[4];
+            unit4(q_raw, qc);
+            unit4(qr_raw, qr);
+            qconj(qr, qri);
+            qmul(qri, qc, qrel);
+            if (qrel[3] < R(0.0)) { qrel[0] = -qrel[0]; qrel[1] = -qrel[1]; qrel[2] = -qrel[2]; qrel[3] = -qrel[3]; }
+            real_t vn = norm3(qrel);
+            if (vn > R(1e-8)) {
+                real_t theta = R(2.0) * r_atan2(vn, qrel[3]);
+                real_t u[3] = {qrel[0] / vn, qrel[1] / vn, qrel[2] / vn};
+                real_t theta_pred = theta + h * (u[0]*qdc[vo+0] + u[1]*qdc[vo+1] + u[2]*qdc[vo+2]);
+                if (theta > UF_QMAX[b] || theta_pred > UF_QMAX[b]) {
+                    real_t pen = theta - UF_QMAX[b];
+                    real_t vt = (pen > R(0.0)) ? (UF_ERP * pen * inv_h) : (pen * inv_h);
+                    int rl = UF_MEQ + UF_CONDIM * UF_MAX_RC + nl;
+                    uf_zero_row_sparse(w, rl, b);
+                    UWA(w, UJO(rl, vo + 0)) = -u[0];
+                    UWA(w, UJO(rl, vo + 1)) = -u[1];
+                    UWA(w, UJO(rl, vo + 2)) = -u[2];
+                    uf_make_z_sparse(w, rl, b, L_vals, D_vec);
+                    UWA(w, ULO(nl, 0)) = R(-1.0);
+                    UWA(w, ULO(nl, 1)) = R(0.0);
+                    UWA(w, ULO(nl, 2)) = r_min(vt, UF_MAX_BAUM);
+                    UWA(w, ULO(nl, 3)) = (
+                        -u[0] * UWA(w, UZO(rl, vo + 0))
+                        - u[1] * UWA(w, UZO(rl, vo + 1))
+                        - u[2] * UWA(w, UZO(rl, vo + 2))
+                    );
+                    UWA(w, ULO(nl, 4)) = R(0.0);
+                    UWA(w, ULO(nl, 5)) = (real_t)b;
+                    nl += 1;
+                }
+            }
+#endif
         }
-        int rl = UF_MEQ + UF_CONDIM * UF_MAX_RC + nl;
-        uf_zero_row(w, rl);
-        UWA(w, UJO(rl, vo)) = sgn;
-        uf_make_z(w, rl, L_vals, D_vec);
-        UWA(w, ULO(nl, 0)) = (real_t)vo;
-        UWA(w, ULO(nl, 1)) = sgn;
-        UWA(w, ULO(nl, 2)) = r_min(vt, UF_MAX_BAUM);
-        UWA(w, ULO(nl, 3)) = sgn * UWA(w, UZO(rl, vo));
-        UWA(w, ULO(nl, 4)) = R(0.0);
-        nl += 1;
     }
 #endif
 
     int nf = 0;
 #if UF_NFRIC_RAW > 0 && UF_NV_RAW > 0
     for (int b = 0; b < UF_NB_RAW; ++b) {
-        if (UF_NVB[b] != 1) continue;
+        int nvb = UF_NVB[b];
+        if (nvb != 1 && nvb != 3) continue;
         int vo = UF_VOFF[b];
-        real_t fl = UF_FRICLOSS[vo];
-        if (fl <= R(0.0)) continue;
-        int rf = UF_MEQ + UF_CONDIM * UF_MAX_RC + UF_NLIM_ALLOC + nf;
-        uf_zero_row(w, rf);
-        UWA(w, UJO(rf, vo)) = R(1.0);
-        uf_make_z(w, rf, L_vals, D_vec);
-        UWA(w, UFRO(nf, 0)) = (real_t)vo;
-        UWA(w, UFRO(nf, 1)) = h * fl;
-        UWA(w, UFRO(nf, 2)) = UWA(w, UZO(rf, vo));
-        UWA(w, UFRO(nf, 3)) = R(0.0);
-        nf += 1;
+        for (int d = 0; d < nvb; ++d) {
+            int vdof = vo + d;
+            real_t fl = UF_FRICLOSS[vdof];
+            if (fl <= R(0.0)) continue;
+            int rf = UF_MEQ + UF_CONDIM * UF_MAX_RC + UF_NLIM_ALLOC + nf;
+            uf_zero_row_sparse(w, rf, b);
+            UWA(w, UJO(rf, vdof)) = R(1.0);
+            uf_make_z_sparse(w, rf, b, L_vals, D_vec);
+            UWA(w, UFRO(nf, 0)) = (real_t)vdof;
+            UWA(w, UFRO(nf, 1)) = h * fl;
+            UWA(w, UFRO(nf, 2)) = UWA(w, UZO(rf, vdof));
+            UWA(w, UFRO(nf, 3)) = R(0.0);
+            nf += 1;
+        }
     }
 #endif
 
@@ -5201,6 +6170,11 @@ __device__ __noinline__ bool uf_substep(
     // ---- 6. Joint Coupled Delassus Symmetric Projected Gauss-Seidel Loop ----
     uf_pgs_solve(w, nc, nl, nf, ds, ost);
 
+    // ---- 6a. MuJoCo-style Post-PGS Zero-Regularization Noslip Friction Pass ----
+#if UF_NOSLIP_ITERS > 0
+    uf_noslip_solve(w, nc, nl, nf, ds, ost);
+#endif
+
     // ---- 6b. Write Back Persistent Contact Warm-Start Cache ----
 #if UF_WARM_ENABLED
     uf_warm_start_store(w, e, nc, con_cache_cnt, con_cache_key, con_cache_data);
@@ -5220,12 +6194,12 @@ __device__ __noinline__ bool uf_substep(
     }
 #endif
 
-#if UF_SPLIT_IMPULSE
+#if UF_SPLIT_IMPULSE && !UF_USE_SOLREF
     uf_split_impulse_solve(w, nc, inv_h, ds, ost);
 #endif
 
 #if UF_NV_RAW > 0
-#if UF_SPLIT_IMPULSE
+#if UF_SPLIT_IMPULSE && !UF_USE_SOLREF
     for (int k = 0; k < UF_NV_RAW; ++k) ds.dv[k] = qd[k] + ds.qdp[k];
     uf_integrate_robot(q, ds.dv, h);
 #else
@@ -5313,7 +6287,7 @@ __device__ __noinline__ bool uf_substep(
 #if UF_SLEEP_ENABLED
         if (ost.asleep[o]) continue;
 #endif
-#if UF_SPLIT_IMPULSE
+#if UF_SPLIT_IMPULSE && !UF_USE_SOLREF
         real_t v_int[3] = {ost.v[o*3+0] + ost.vp[o*3+0], ost.v[o*3+1] + ost.vp[o*3+1], ost.v[o*3+2] + ost.vp[o*3+2]};
         real_t w_int[3] = {ost.w[o*3+0] + ost.wp[o*3+0], ost.w[o*3+1] + ost.wp[o*3+1], ost.w[o*3+2] + ost.wp[o*3+2]};
 #else
@@ -5511,7 +6485,7 @@ __device__ __noinline__ void uf_write_robot_outputs(
 // ===========================================================================
 // Global Entrypoints: Step, FK Sync, Selective/Full Reset
 // ===========================================================================
-extern "C" __global__ void uf_step_kernel(
+extern "C" __global__ __launch_bounds__(64, 6) void uf_step_kernel(
     int B, int env_offset, int wsB, int n_steps, real_t h, real_t baked_dt,
     int use_tau, int use_body_wrench, int use_obj_wrench,
     const real_t* __restrict__ sdf_buf,
@@ -5840,6 +6814,11 @@ def _generate_unified_source(
     enable_beam_contact: bool | None = None,
     enable_beam_self_contact: bool | None = None,
     beam_contact_k: float | None = None,
+    noslip_iters: int = 0,
+    noslip_tol: float = 1e-6,
+    solref: tuple[float, float] | None = None,
+    solimp: tuple[float, float, float, float, float] | None = None,
+    coupled_elliptic_cone: bool = False,
 ) -> tuple[str, dict[str, int]]:
     nb_raw = scene.n_bodies
     nq_raw = scene.n_q
@@ -5850,10 +6829,17 @@ def _generate_unified_source(
     nrcol = len(scene.rcols)
     nself = len(scene.self_pairs)
     nbvh = len(scene.bvhs)
+    has_mesh = nbvh > 0
+    has_self_col = nself > 0
+    has_box_rcol = any(c.kind == 2 for c in scene.rcols)
+    has_compound = any(isinstance(sh, CompoundShape) for sh in scene.all_shapes)
+    need_narrowphase = has_mesh or (nobj_raw > 0) or has_self_col or has_box_rcol or has_compound
     meq_raw = scene.n_eq_rows
-    nlim_raw = sum(1 for b in range(nb_raw) if scene.has_limits[b] and scene.n_v_body[b] == 1)
+    nlim_raw = sum(1 for b in range(nb_raw) if scene.has_limits[b] and scene.n_v_body[b] in (1, 3))
     fl_list = scene.frictionloss if len(scene.frictionloss) == nv_raw else [0.0] * nv_raw
-    nfric_raw = sum(1 for b in range(nb_raw) if scene.n_v_body[b] == 1 and fl_list[scene.v_offset[b]] > 0.0)
+    nfric_raw = sum(
+        1 for b in range(nb_raw) if scene.n_v_body[b] in (1, 3) for d in range(scene.n_v_body[b]) if fl_list[scene.v_offset[b] + d] > 0.0
+    )
     cd = int(condim)
 
     nb = max(nb_raw, 1)
@@ -5869,7 +6855,7 @@ def _generate_unified_source(
     nlim_alloc = max(nlim_raw, 1)
     nfric_alloc = max(nfric_raw, 1)
     max_r_rows = meq + cd * max_rc + nlim_alloc + nfric_alloc
-    con_stride = 50
+    con_stride = 51
     has_beams = 1 if scene.n_beams > 0 else 0
     nten_raw = int(scene.n_tendons)
     nten = max(nten_raw, 1)
@@ -6009,6 +6995,9 @@ def _generate_unified_source(
 #define UF_NRCOL {nrcol}
 #define UF_NSELF {nself}
 #define UF_NBVH {nbvh}
+#define UF_HAS_MESH {1 if has_mesh else 0}
+#define UF_HAS_BOX_RCOL {1 if has_box_rcol else 0}
+#define UF_NEED_NARROWPHASE {1 if need_narrowphase else 0}
 #define UF_HAS_SDF {1 if has_sdf else 0}
 #define UF_NMATS {max(n_mats, 1)}
 #define UF_MAX_C {max_c}
@@ -6021,7 +7010,7 @@ def _generate_unified_source(
 #define UF_NFRIC_RAW {nfric_raw}
 #define UF_NFRIC_ALLOC {nfric_alloc}
 #define UF_CONDIM {cd}
-#define UF_SPLIT_IMPULSE {1 if split_impulse else 0}
+#define UF_SPLIT_IMPULSE {1 if (split_impulse and solref is None) else 0}
 #define UF_SPLIT_ITERS {max(int(split_impulse_iters), 1)}
 #define UF_CCD_ENABLED {1 if ccd_enabled else 0}
 #define UF_SLEEP_ENABLED {1 if sleep_enabled else 0}
@@ -6050,6 +7039,8 @@ def _generate_unified_source(
 #define UF_J_FIXED {JOINT_FIXED}
 #define UF_J_REV {JOINT_REVOLUTE}
 #define UF_J_PRIS {JOINT_PRISMATIC}
+#define UF_J_SPH {JOINT_SPHERICAL}
+#define UF_HAS_SPHERICAL {1 if any(jt == JOINT_SPHERICAL for jt in scene.joint_type) else 0}
 #define UF_OFF_KIN {off['KIN']}
 #define UF_OFF_ACC {off['ACC']}
 #define UF_OFF_IC {off['IC']}
@@ -6061,7 +7052,7 @@ def _generate_unified_source(
 #define UF_OFF_LIM {off['LIM']}
 #define UF_OFF_FRIC {off['FRIC']}
 #define UF_OFF_BEAMZ {off['BEAMZ']}
-""" + _load_common_cuh() + "\n" + COLLISION_DEVICE_CUH + f"""
+""" + _load_common_cuh() + ("\n" + COLLISION_DEVICE_CUH if need_narrowphase else "\n") + f"""
 
 #define UF_ERP R({float(erp)!r})
 #define UF_CFM R({float(cfm)!r})
@@ -6077,6 +7068,17 @@ def _generate_unified_source(
 #define UF_SLEEP_TIME R({float(sleep_time_thresh)!r})
 #define UF_PIV_REL R({piv_rel!r})
 #define UF_PROJ_TOL R({proj_tol!r})
+#define UF_NOSLIP_ITERS {max(int(noslip_iters), 0)}
+#define UF_NOSLIP_TOL R({float(noslip_tol)!r})
+#define UF_USE_SOLREF {1 if solref is not None else 0}
+#define UF_SOLREF_0 R({float(solref[0]) if solref is not None else 0.02!r})
+#define UF_SOLREF_1 R({float(solref[1]) if solref is not None else 1.0!r})
+#define UF_SOLIMP_DMIN R({float(solimp[0]) if solimp is not None else 0.9!r})
+#define UF_SOLIMP_DMAX R({float(solimp[1]) if solimp is not None else 0.95!r})
+#define UF_SOLIMP_WIDTH R({float(solimp[2]) if solimp is not None else 0.001!r})
+#define UF_SOLIMP_MID R({float(solimp[3]) if solimp is not None else 0.5!r})
+#define UF_SOLIMP_POW R({float(solimp[4]) if solimp is not None else 2.0!r})
+#define UF_ELLIPTIC_CONE {1 if coupled_elliptic_cone else 0}
 
 {sdf_code}
 
@@ -6153,6 +7155,29 @@ __device__ static const real_t UF_TEN_WP_WRAP[UF_NTEN_WP] = {{{_fr(ten_wp_w_arr,
 __device__ static const real_t UF_TEN_STATIC_F[UF_NTEN * 14] = {{{_fr(ten_sf_arr, fp)}}};
 __device__ static const int UF_BEAM_INT_OWNER[UF_NINT_ALLOC] = {{{_fi(bm_owner_arr)}}};
 __device__ static const real_t UF_BEAM_INT_RADII[UF_NINT_ALLOC] = {{{_fr(bm_radii_arr, fp)}}};
+"""
+
+    if nv_raw > 0:
+        if len(scene.body_anc_start) == nb_raw and len(scene.body_comp_start) == nb_raw and len(scene.dof_body) == nv_raw:
+            anc_st = scene.body_anc_start
+            anc_cn = scene.body_anc_cnt
+            anc_df = scene.body_anc_dofs
+            cmp_st = scene.body_comp_start
+            cmp_cn = scene.body_comp_cnt
+            cmp_df = scene.body_comp_dofs
+            dof_b = scene.dof_body
+        else:
+            anc_st, anc_cn, anc_df, cmp_st, cmp_cn, cmp_df, dof_b = _compute_body_sparsity_tables(
+                nb_raw, nv_raw, p_arr, vo_arr, nvb_arr, rp_arr, ci_arr
+            )
+        hdr += f"""
+__device__ static const int UF_BODY_ANC_START[UF_NB] = {{{_fi(anc_st)}}};
+__device__ static const int UF_BODY_ANC_CNT[UF_NB] = {{{_fi(anc_cn)}}};
+__device__ static const int UF_BODY_ANC_DOFS[{max(len(anc_df), 1)}] = {{{_fi(anc_df or [0])}}};
+__device__ static const int UF_BODY_COMP_START[UF_NB] = {{{_fi(cmp_st)}}};
+__device__ static const int UF_BODY_COMP_CNT[UF_NB] = {{{_fi(cmp_cn)}}};
+__device__ static const int UF_BODY_COMP_DOFS[{max(len(cmp_df), 1)}] = {{{_fi(cmp_df or [0])}}};
+__device__ static const int UF_DOF_BODY[UF_NV] = {{{_fi(dof_b)}}};
 """
 
     if nrcol > 0:
@@ -6312,9 +7337,17 @@ def compile_unified_module(
     beam_contact_k: float = 4000.0,
     beam_contact_c: float = 20.0,
     beam_contact_mu: float = 0.5,
+    noslip_iters: int = 0,
+    noslip_tol: float = 1e-6,
+    solref: tuple[float, float] | None = None,
+    solimp: tuple[float, float, float, float, float] | None = None,
+    coupled_elliptic_cone: bool = False,
+    fast_math: bool = False,
 ) -> CompiledUnifiedModule:
     """Emit CUDA source for ``scene`` and compile/load via SHA-256 cached ``NvrtcModule``."""
     use_fp64 = dtype == torch.float64
+    use_fast_math = bool(fast_math) and (not use_fp64)
+    nvrtc_opts = _NVRTC_OPTS + (('--use_fast_math',) if use_fast_math else ())
     has_sdf = (scene.sdf_world is not None) and bool(scene.sdf_world.primitives)
     if has_sdf:
         assert scene.sdf_world is not None
@@ -6395,12 +7428,18 @@ def compile_unified_module(
         enable_beam_contact=enable_beam_contact,
         enable_beam_self_contact=enable_beam_self_contact,
         beam_contact_k=kc_arg,
+        noslip_iters=noslip_iters,
+        noslip_tol=noslip_tol,
+        solref=solref,
+        solimp=solimp,
+        coupled_elliptic_cone=coupled_elliptic_cone,
     )
-    digest = hashlib.sha256(src.encode('utf-8')).hexdigest()[:14]
+    hash_src = src if not use_fast_math else (src + '\n// fast_math=1')
+    digest = hashlib.sha256(hash_src.encode('utf-8')).hexdigest()[:14]
     name = f'fg_unified_v2_{"fp64" if use_fp64 else "fp32"}_{digest}'
     with torch.cuda.device(device):
         # Strictly content-hashed cache inside NvrtcModule.get_cached (never data_ptr!)
-        mod = NvrtcModule.get_cached(src, name, extra_opts=_NVRTC_OPTS, use_cache=True)
+        mod = NvrtcModule.get_cached(src, name, extra_opts=nvrtc_opts, use_cache=True)
         mod.func('uf_step_kernel')
         mod.func('uf_fk_kernel')
         mod.func('uf_reset_kernel')

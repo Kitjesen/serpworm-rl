@@ -31,14 +31,33 @@
 pub mod actuation;
 pub mod adjoint;
 pub mod continuum;
+pub mod control;
+pub mod cosserat_rod_rs;
+pub mod electro_mech;
 pub mod featherstone;
+pub mod fluid_dfsph;
+pub mod fused_gpu_core;
+pub mod gpu_wave_engines;
 pub mod integrator;
+pub mod kernels;
+pub mod mpm_materials;
+pub mod muscle;
 pub mod nvrtc_driver;
+pub mod raycast_sensors;
 pub mod rom;
 pub mod rom_adjoint;
+pub mod scene_model;
 pub mod schur;
+pub mod sensors;
+pub mod sysid;
+pub mod terramech;
 pub mod terrain_gpu;
 pub mod unified_world;
+pub mod v2_coupled_gpu;
+pub mod v2_policy_gpu;
+pub mod v2_renderer;
+pub mod v2_telemetry_gpu;
+pub mod vbd_tet;
 pub mod world;
 
 pub use actuation::{
@@ -53,23 +72,62 @@ pub use continuum::{
     project_spd_11x11, CorotationalBeamData, CorotationalBeamEval, DerAssembleOutput, DerBeamData,
     DerBeamFactor, DerBeamState, DER_HALF_BANDWIDTH,
 };
+pub use control::{
+    compute_body_fk, compute_body_jacobian, compute_mass_matrix, compute_osc_torque,
+    compute_osc_torque_from_state, compute_rnea, integrate_generalized_coords,
+    joint_tangent_error, solve_diff_ik_batch, solve_diff_ik_step, DiffIkConfig, DiffIkResult,
+    DiffIkTarget, IkCommandType, IkMethod, OscConfig, OscOutput,
+};
+pub use cosserat_rod_rs::{
+    make_straight_rod, CosseratRodConfig, CosseratRodSolverRs, CosseratRodState,
+};
+pub use electro_mech::{
+    lipo_ocv_per_cell, stribeck_friction, thermal_derate, ElectroMechActuatorCfg,
+    ElectroMechModel, ElectroMechState, ElectroMechStepOut, DEFAULT_LIPO_OCV,
+};
 pub use featherstone::{
     build_box_stack_tree_rs, build_go2_tree_rs, compile_articulation_topology, ArticulationTreeRs,
-    BoxColliderRs, CapsuleColliderRs, FeatherstoneBatchPool, FeatherstoneBatchPoolF32,
-    FeatherstoneBatchPoolG, FeatherstoneConfig, FeatherstoneSolver, FeatherstoneSolverF32,
-    FeatherstoneSolverG, FeatherstoneStepDiag, FsScalar, GraphTopologyInput, TopoActuatorInput,
-    TopoBeamInput, TopoBodyInput, TopoJointInput, DEFAULT_MAT_MU_SCALES, JOINT_FIXED, JOINT_FREE,
-    JOINT_PRISMATIC, JOINT_REVOLUTE,
+    BoxColliderRs, CapsuleColliderRs, ContactSolverKind, FeatherstoneBatchPool,
+    FeatherstoneBatchPoolF32, FeatherstoneBatchPoolG, FeatherstoneConfig, FeatherstoneSolver,
+    FeatherstoneSolverF32, FeatherstoneSolverG, FeatherstoneStepDiag, FsScalar, GraphTopologyInput,
+    TopoActuatorInput, TopoBeamInput, TopoBodyInput, TopoJointInput, DEFAULT_MAT_MU_SCALES,
+    JOINT_FIXED, JOINT_FREE, JOINT_PRISMATIC, JOINT_REVOLUTE, JOINT_SPHERICAL,
+};
+pub use fluid_dfsph::{
+    sph_cohesion_c, sph_dw_over_r, sph_w, sph_wall_i, sph_wall_psi, DfsphConfig,
+    DfsphFluidSolverRs, DfsphParticleState, RigidBuoyantBody,
+};
+pub use fused_gpu_core::RustFusedGpuCore;
+pub use gpu_wave_engines::{
+    FgCosseratRodGpuStepParams, FgTerramechGpuStepParams, FgVbdTetGpuStepParams, RustCcdGpu,
+    RustCosseratRodGpu, RustCudaPipeline, RustDeformableTerrainGpu, RustVbdTetGpu, SdfWorldBuf,
+    WAVE_CCD_TOI_SRC, WAVE_COSSERAT_MEGA_SRC, WAVE_TERRAMECH_SRC, WAVE_VBD_MEGA_SRC,
 };
 pub use integrator::{
     generalized_alpha_params, BeamFactorKind, ContactBackend, EnergyMomentumReport,
     FactoredBipartiteSystem, IntegratorKind, SolverConfig, SolverError, StepDiagnostics,
     WorldState,
 };
+pub use mpm_materials::{
+    alpha_dp_from_friction_deg, cohesion_pa_to_hencky, cuda_mpm_stress_return_source,
+    eval_mpm_stress_return, lame_from_e_nu, polar_decompose_3x3, svd3x3, MpmDiagFlags,
+    MpmMaterialCfg, MpmMaterialKind, MpmMaterialState, MpmStressEval,
+};
+pub use muscle::{
+    muscle_dynamics, muscle_fl, muscle_fp, muscle_fv, muscle_gain_bias_force, muscle_tau,
+    MuscleActuatorCfg, MuscleActuatorModel, MuscleGainBias, MuscleStepOutput,
+};
 pub use nvrtc_driver::{
     default_nvrtc_cache_dir, probe_nvrtc_cuda, sha256_bytes, sha256_hex, CompiledKernelArtifact,
     CudaDeviceBuf, CudaEvent, CudaFunction, CudaGraphExec, CudaModule, CudaStream,
     NvrtcCudaRuntime, NvrtcDeviceInfo, NvrtcSelfTestReport,
+};
+pub use raycast_sensors::{
+    eval_obs_field, eval_visuotactile_pad, eval_visuotactile_pad_mesh, make_box_mesh,
+    mirror_lidar_heightmap, raycast_sdf_batch, raycast_sdf_single, sample_lidar_heightmap,
+    sample_lidar_heightmap_batch, sample_lidar_heightmap_from_grid,
+    sample_lidar_heightmap_from_sdf, LidarHeightmapCfg, RayHit, SdfRaycastCfg, TactileMotion,
+    TriMeshBvh, TriMeshBvhCfg, VisuotactileCfg, VisuotactileReading,
 };
 pub use rom::{
     clamp_strip_u6, eval_1strip_nl_basis_grad, eval_1strip_nl_energy_grad_hess,
@@ -80,6 +138,9 @@ pub use rom_adjoint::{
     compute_rom_trajectory_adjoint, get_rom_diff_param, rom_online_sysid, set_rom_diff_param,
     RomAdjointResult, RomDiffParamKind, RomDiffParamSpec, RomSysIdConfig, RomSysIdResult,
 };
+pub use scene_model::{
+    SceneColliderFilterRs, SceneMaterialRs, SceneModelRs, SimStateRs, SolverStepSummaryRs,
+};
 #[cfg(feature = "faer-sparse")]
 pub use schur::{FaerSparseLdltFactor, FaerSparsePattern};
 pub use schur::{
@@ -88,12 +149,36 @@ pub use schur::{
     RigidSchurFactor, RigidSchurMatrix, SparseBackend, SparseBlockLdltFactor, SymmetricBandedLdlt,
     TreeBlockLdltFactor,
 };
+pub use sensors::{
+    ForceTorqueReading, ForceTorqueSensor, ForceTorqueSensorCfg, ForceTorqueState, ImuInput,
+    ImuReading, ImuSensor, ImuSensorCfg, ImuState, MjcfSensorBank, MjcfSensorBankInput,
+    QuatOrder, SensorSpecRs, WrenchFrame, WrenchOrder,
+};
+pub use sysid::{
+    compute_com_velocity, compute_net_grf, compute_speed_derated_pd_torques,
+    identify_joint_dynamics_batch, identify_torque_dynamics, predict_joint_torques,
+    TorqueSysIdConfig, TorqueSysIdResult, TorqueTrajectorySample,
+};
+pub use terramech::{
+    fit_terramech_from_mpm_curves, terramech_preset, DeformableTerrainConfig, DeformableTerrainRs,
+    TerramechContactBody, TerramechContactEval, TerramechFitInput, TerramechMaterialCfg,
+    TerramechStepResult, TERRAMECH_PRESETS,
+};
 pub use terrain_gpu::{
     FgDemGpuStepParams, FgGrassGpuStepParams, FgMpmGpuStepParams, RustDemGpuEngine,
     RustGrassGpuEngine, RustMpmGpuEngine,
 };
 pub use unified_world::{
-    CompoundChildRs, CompoundShapeRs, DynamicRigidBodyRs, PrimitiveShapeRs, RigidShapeRs,
-    UnifiedCpuBatchWorldRs, UnifiedCpuWorldRs, UnifiedStepDiagRs, UnifiedWorldConfigRs,
+    refine_capsule_sdf_golden, CompoundChildRs, CompoundShapeRs, DynamicRigidBodyRs,
+    PrimitiveShapeRs, RigidShapeRs, UnifiedCpuBatchWorldRs, UnifiedCpuWorldRs, UnifiedStepDiagRs,
+    UnifiedWorldConfigRs,
 };
+pub use v2_coupled_gpu::{
+    RustV2CoupledEngine, V2ClampStats, V2CommandSource, V2PathTrackingSummary, V2PolicySource,
+    V2TerrainConfig, V2TerrainKind, V2TerrainSummary,
+};
+pub use v2_policy_gpu::GpuV2PolicyRunner;
+pub use v2_renderer::{write_rgb_png, V2CudaRenderer, V2RenderConfig, V2RenderFrameInput};
+pub use v2_telemetry_gpu::TerrainTelemetryGpu;
+pub use vbd_tet::{solve_sym3x3_ldlt, VbdTetConfig, VbdTetMesh, VbdTetSolverRs};
 pub use world::FlexGraphWorld;

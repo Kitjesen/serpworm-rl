@@ -37,28 +37,46 @@ from flexgraph.continuum.soft_fem_gpu import (
     make_tet_cube_sphere,
 )
 from flexgraph.continuum.world import MultiPhysicsWorld
+from flexgraph.continuum.cosserat_rod_gpu import (
+    CosseratRodGpuSolver,
+    make_straight_rod,
+)
+from flexgraph.continuum.terramech_heightfield_gpu import (
+    GpuDeformableTerrain,
+    TERRAMECH_PRESETS,
+    TerramechContactResult,
+    TerramechMaterialCfg,
+    fit_terramech_from_mpm_curves,
+)
 
 __all__ = [
     'ClothShellGpuSolver',
+    'CosseratRodGpuSolver',
     'DiffSoftTetGpuSolver',
     'GranularDemGpuSolver',
     'GrassTurfGpuSolver',
+    'GpuDeformableTerrain',
     'MlsMpmSoilGpuSolver',
     'MultiPhysicsWorld',
     'MultiSoftContactGpuSolver',
     'SoftRigidCoDesignOptimizer',
     'SoftRigidCoDesignResult',
     'SoftTetGpuSolver',
+    'TERRAMECH_PRESETS',
+    'TerramechContactResult',
+    'TerramechMaterialCfg',
     'cohesion_pa_to_hencky',
     'extract_cloth_topology',
     'extract_surface_edges',
     'extract_tet_surface_faces',
+    'fit_terramech_from_mpm_curves',
     'is_diff_soft_available',
     'load_tet_mesh',
     'make_cloth_grid',
     'make_granular_bed',
     'make_granular_column',
     'make_grass_meadow_layout',
+    'make_straight_rod',
     'make_tet_box',
     'make_tet_cube_sphere',
 ]

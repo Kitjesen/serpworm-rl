@@ -10,9 +10,23 @@ from flexgraph.actuators.electro_mech import (
     BrushlessActuatorModel,
     lipo_ocv_per_cell,
 )
+from flexgraph.actuators.muscle import (
+    MuscleActuatorCfg,
+    MuscleActuatorModel,
+    muscle_dynamics,
+    muscle_fl,
+    muscle_fp,
+    muscle_fv,
+)
 
 __all__ = [
     'ActuatorElectroMechCfg',
     'BrushlessActuatorModel',
     'lipo_ocv_per_cell',
+    'MuscleActuatorCfg',
+    'MuscleActuatorModel',
+    'muscle_dynamics',
+    'muscle_fl',
+    'muscle_fp',
+    'muscle_fv',
 ]

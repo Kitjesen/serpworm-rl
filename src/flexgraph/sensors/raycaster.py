@@ -26,7 +26,6 @@ import ctypes
 import hashlib
 import itertools
 import math
-from pathlib import Path
 from typing import NamedTuple, Sequence
 
 import torch
@@ -39,6 +38,7 @@ from flexgraph.sdf_world import (
     ComposableSDFWorld,
     CylinderSDF,
     DifferenceSDF,
+    GridHeightFieldSDF,
     HeightFieldSDF,
     IntersectionSDF,
     SDFPrimitive,
@@ -50,6 +50,7 @@ from flexgraph.sdf_world import (
     default_material_library,
 )
 from flexgraph.sensors.bvh import BVH_DEVICE_CUH, GpuTriangleBVH
+from flexgraph.shared_kernels import load_common_cuh
 from serpworm.physics.rom_nvrtc import NvrtcModule, is_nvrtc_available
 
 __all__ = [
@@ -66,8 +67,6 @@ __all__ = [
     'GpuTactileSkin',
 ]
 
-_COMMON_CUH_PATH = Path(__file__).resolve().parent.parent / 'csrc' / 'flexgraph_common.cuh'
-_SDF_CUH_SLICE_CACHE: str | None = None
 _SENSOR_MODULE_CACHE: dict[str, NvrtcModule] = {}
 _NEXT_SENSOR_UID = itertools.count(1)
 
@@ -84,19 +83,15 @@ def _ptr(t: torch.Tensor | None) -> ctypes.c_void_p:
 
 
 def _load_sdf_common_cuh() -> str:
-    """Load the exact math + SDF evaluator slice from read-only ``flexgraph_common.cuh``."""
-    global _SDF_CUH_SLICE_CACHE
-    if _SDF_CUH_SLICE_CACHE is None:
-        full = _COMMON_CUH_PATH.read_text(encoding='utf-8')
-        m_end_math = '__device__ __forceinline__ void align_quat_to_tangent'
-        m_start_sdf = '// SDF Primitive Evaluators'
-        i_math = full.find(m_end_math)
-        i_sdf = full.find(m_start_sdf)
-        if i_math > 0 and i_sdf > i_math:
-            _SDF_CUH_SLICE_CACHE = full[:i_math] + '\n' + full[i_sdf:]
-        else:
-            _SDF_CUH_SLICE_CACHE = full
-    return _SDF_CUH_SLICE_CACHE
+    """Load the exact math + SDF evaluator slice from canonical ``flexgraph_common.cuh``."""
+    full = load_common_cuh()
+    m_end_math = '__device__ __forceinline__ void align_quat_to_tangent'
+    m_start_sdf = '// SDF Primitive Evaluators'
+    i_math = full.find(m_end_math)
+    i_sdf = full.find(m_start_sdf)
+    if i_math > 0 and i_sdf > i_math:
+        return full[:i_math] + '\n' + full[i_sdf:]
+    return full
 
 
 def _flatten_union(prims: Sequence[SDFPrimitive]) -> list[SDFPrimitive]:
@@ -134,6 +129,16 @@ def _analyze_sdf_prim(prim: SDFPrimitive) -> tuple[bool, float, float]:
                 flare_slope = 2.0 * p.funnel_flare_m / p.funnel_len_m
                 lip = math.hypot(1.0, flare_slope)
             step_scale = min(step_scale, min(0.7, 0.9 / lip))
+        elif isinstance(p, GridHeightFieldSDF):
+            is_exact = False
+            nx, ny = int(p.heights.shape[0]), int(p.heights.shape[1])
+            dx = max(p.x_range[1] - p.x_range[0], 1e-12) / float(nx - 1)
+            dy = max(p.y_range[1] - p.y_range[0], 1e-12) / float(ny - 1)
+            sx = float((p.heights[1:, :] - p.heights[:-1, :]).abs().max().item()) / dx
+            sy = float((p.heights[:, 1:] - p.heights[:, :-1]).abs().max().item()) / dy
+            lip = math.hypot(1.0, max(sx, sy))
+            step_scale = min(step_scale, min(0.65, 0.85 / lip))
+            max_step_m = min(max_step_m, 0.5 * min(dx, dy))
         elif isinstance(p, VoxelGridSDF):
             is_exact = False
             step_scale = min(step_scale, 0.7)

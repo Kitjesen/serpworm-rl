@@ -7,7 +7,7 @@ use std::process;
 
 use serpworm_deploy_rs::{
     simd_backend_name, HilUdpServer, MlpRuntime, MockLoopbackBus, ModelType, SerpWormRuntime,
-    SwbArchive,
+    SwbArchive, TendonPairing, V2PolicyController,
 };
 
 fn usage() -> ! {
@@ -112,6 +112,66 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                 rt.model.activation.as_str(),
                 rt.total_params,
                 rt.file_bytes,
+                simd_backend_name(),
+            );
+            println!(
+                "  iters={}  min={:.2} us  mean={:.2} us  p50={:.2} us  p95={:.2} us  p99={:.2} us  p99.9={:.2} us  max={:.2} us  ({:.0} Hz @ p50)",
+                stats.iters,
+                stats.min_us,
+                stats.mean_us,
+                stats.p50_us,
+                stats.p95_us,
+                stats.p99_us,
+                stats.p99_9_us,
+                stats.max_us,
+                hz,
+            );
+        }
+        return Ok(());
+    }
+
+    if archive.meta.action_size == 17
+        || archive.meta.tendon_pairing == TendonPairing::Independent12d
+    {
+        let total_params = archive.total_params();
+        let file_bytes = archive.file_bytes;
+        let mut rt = V2PolicyController::from_archive(archive)?;
+        let stats = rt.bench_inference(iters, warmup);
+        let hz = if stats.p50_us > 0.0 {
+            1e6 / stats.p50_us
+        } else {
+            0.0
+        };
+        if json_out {
+            println!(
+                "{{\"model_type\":\"{}\",\"frame_size\":{},\"history_len\":{},\"action_size\":{},\"plan_horizon\":{},\"params\":{},\"file_bytes\":{},\"simd\":\"{}\",\"iters\":{},\"min_us\":{:.3},\"mean_us\":{:.3},\"p50_us\":{:.3},\"p95_us\":{:.3},\"p99_us\":{:.3},\"p99_9_us\":{:.3},\"max_us\":{:.3},\"p50_hz\":{:.1}}}",
+                rt.meta.model_type.as_str(),
+                rt.meta.frame_size,
+                rt.meta.history_len,
+                rt.meta.action_size,
+                rt.meta.plan_horizon,
+                total_params,
+                file_bytes,
+                simd_backend_name(),
+                stats.iters,
+                stats.min_us,
+                stats.mean_us,
+                stats.p50_us,
+                stats.p95_us,
+                stats.p99_us,
+                stats.p99_9_us,
+                stats.max_us,
+                hz,
+            );
+        } else {
+            println!(
+                "serpworm-rt bench | model={} ({}D x H={}, K_plan={}) | params={} | file={} B | simd={}",
+                rt.meta.model_type.as_str(),
+                rt.meta.frame_size,
+                rt.meta.history_len,
+                rt.meta.plan_horizon,
+                total_params,
+                file_bytes,
                 simd_backend_name(),
             );
             println!(
@@ -266,6 +326,64 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
             rt.meta.robot_name,
             rt.model.obs_dim,
             rt.model.act_dim,
+            n_tensors,
+            n_params,
+            crc,
+            max_diff_str
+        );
+        return Ok(());
+    }
+
+    if archive.meta.action_size == 17
+        || archive.meta.tendon_pairing == TendonPairing::Independent12d
+    {
+        let mut rt = V2PolicyController::from_archive(archive)?;
+        let obs = match obs_path {
+            Some(p) => read_f32_le_file(&p)?,
+            None => vec![0.0f32; rt.meta.history_len * rt.meta.frame_size],
+        };
+        let (action, est_opt) = rt.infer_raw(&obs)?;
+        for &v in &action {
+            if !v.is_finite() {
+                return Err("non-finite action produced during verify".to_string());
+            }
+        }
+        if let Some(est) = &est_opt {
+            for &v in est {
+                if !v.is_finite() {
+                    return Err("non-finite est produced during verify".to_string());
+                }
+            }
+        }
+        let mut max_diff_str = String::from("n/a");
+        if let Some(rp) = ref_act_path {
+            let ref_act = read_f32_le_file(&rp)?;
+            if ref_act.len() != action.len() {
+                return Err(format!(
+                    "ref action length {} != model action_size {}",
+                    ref_act.len(),
+                    action.len()
+                ));
+            }
+            let mut max_diff = 0.0f32;
+            for (a, b) in action.iter().zip(ref_act.iter()) {
+                let d = (a - b).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+            }
+            max_diff_str = format!("{max_diff:.3e}");
+            if max_diff >= tol {
+                return Err(format!(
+                    "action parity failed: max_abs_diff={max_diff:.3e} >= tol={tol:.3e}"
+                ));
+            }
+        }
+        println!(
+            "OK | model={} | {}D x H={} | tensors={} | params={} | crc32=0x{:08X} | max_abs_diff={}",
+            rt.meta.model_type.as_str(),
+            rt.meta.frame_size,
+            rt.meta.history_len,
             n_tensors,
             n_params,
             crc,

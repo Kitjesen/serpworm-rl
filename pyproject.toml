@@ -40,7 +40,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "serpworm.physics" = ["csrc/*.cu"]
-"flexgraph" = ["csrc/*.cuh", "csrc/*.cu"]
+"flexgraph" = ["csrc/*.cuh", "csrc/*.cu", "kernels/*.cuh", "kernels/*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

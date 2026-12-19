@@ -21,7 +21,6 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 import math
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -36,6 +35,7 @@ from flexgraph.lab.fast_ppo import SymmetrySpec, build_go2_symmetry_spec
 from flexgraph.math3d import quat_conj, quat_rotate
 from flexgraph.sdf_world import BoxObstacleSDF, ComposableSDFWorld, HeightFieldSDF
 from flexgraph.sensors import GpuHeightScanner
+from flexgraph.shared_kernels import load_common_cuh
 from serpworm.physics.rom_nvrtc import NvrtcModule
 
 __all__ = [
@@ -46,9 +46,6 @@ __all__ = [
     'compute_go2_post_step_reference',
     'FusedGo2QuadrupedEnv',
 ]
-
-_COMMON_CUH_PATH = Path(__file__).resolve().parent.parent / 'csrc' / 'flexgraph_common.cuh'
-_MATH_CUH_SLICE: str | None = None
 
 _TERRAIN_FLAT = 0
 _TERRAIN_ROUGH = 1
@@ -68,13 +65,10 @@ def _ptr(t: torch.Tensor | None) -> ctypes.c_void_p:
 
 
 def _load_math_cuh_slice() -> str:
-    global _MATH_CUH_SLICE
-    if _MATH_CUH_SLICE is None:
-        full = _COMMON_CUH_PATH.read_text(encoding='utf-8')
-        marker = '__device__ __forceinline__ void align_quat_to_tangent'
-        idx = full.find(marker)
-        _MATH_CUH_SLICE = full[:idx] if idx > 0 else full
-    return _MATH_CUH_SLICE
+    full = load_common_cuh()
+    marker = '__device__ __forceinline__ void align_quat_to_tangent'
+    idx = full.find(marker)
+    return full[:idx] if idx > 0 else full
 
 
 # ---------------------------------------------------------------------------
