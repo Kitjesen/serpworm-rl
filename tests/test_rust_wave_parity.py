@@ -69,6 +69,8 @@ from flexgraph.sensors.imu_contact_gpu import (
     ImuSensorCfg,
 )
 
+# Only skip the module if the fg_ffi library itself is missing / Wave 1-16 symbols are not built.
+# Real binding, symbol-mismatch, or unexpected import errors must fail instead of silently skipping.
 pytestmark = pytest.mark.skipif(
     not is_rust_wave_available(),
     reason='fg_ffi Wave 1-16 C-ABI not built',
@@ -670,12 +672,42 @@ def test_vbd_dfsph_and_cosserat_cpu_solvers() -> None:
 
 
 def test_wave_gpu_engines_compile_and_ccd_sphere_plane_live() -> None:
-    if not torch.cuda.is_available() or not is_rust_wave_gpu_available():
-        pytest.skip('CUDA or fg_wavegpu_* exports unavailable')
+    if not torch.cuda.is_available():
+        pytest.skip('CUDA unavailable')
+    if not is_rust_wave_gpu_available():
+        pytest.skip('fg_wavegpu_* exports unavailable')
+    # Only skip when the NVRTC/CUDA driver shared library itself is missing on this host.
+    # NVRTC syntax/compile failures, missing kernel symbols, and binding errors MUST fail.
     try:
         probe_wave_gpu_compile_rust(is_fp64=True, device_ordinal=0)
     except RuntimeError as exc:
-        pytest.skip(f'NVRTC wave GPU compile unavailable: {exc}')
+        msg = str(exc).lower()
+        missing_runtime = (
+            any(
+                tok in msg
+                for tok in (
+                    'failed to load nvrtc shared library',
+                    'could not load nvrtc',
+                    'cuinit(0) failed',
+                    'no cuda driver',
+                )
+            )
+            and not any(
+                tok in msg
+                for tok in (
+                    'compile',
+                    'syntax',
+                    'cumodulegetfunction',
+                    'not exported',
+                    'symbol',
+                    'binding',
+                    'invalid fn name',
+                )
+            )
+        )
+        if missing_runtime:
+            pytest.skip(f'NVRTC/CUDA driver runtime unavailable: {exc}')
+        raise
 
     with RustWaveGpuTerramech(is_fp64=True), RustWaveGpuVbd(is_fp64=True), RustWaveGpuCosserat(is_fp64=True):
         pass

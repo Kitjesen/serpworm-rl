@@ -1729,13 +1729,70 @@ pub struct VisuotactileReading {
     pub max_depth: f64,
 }
 
+/// Maximum allowed taxel count (`width * height`) for visuotactile pad evaluation (`2048 x 2048`).
+pub const MAX_VISUOTACTILE_PIXELS: usize = 4_194_304;
+/// Maximum allowed discrete marker count (`marker_rows * marker_cols`) for visuotactile evaluation (`256 x 256`).
+pub const MAX_VISUOTACTILE_MARKERS: usize = 65_536;
+
+/// Validate visuotactile pixel and marker allocation budgets using checked arithmetic.
+pub fn validate_visuotactile_budget(cfg: &VisuotactileCfg) -> Result<(usize, usize), String> {
+    let hw = cfg
+        .width
+        .checked_mul(cfg.height)
+        .ok_or_else(|| format!("overflow computing visuotactile width * height ({} * {})", cfg.width, cfg.height))?;
+    if hw > MAX_VISUOTACTILE_PIXELS {
+        return Err(format!(
+            "visuotactile pixel count {hw} ({}x{}) exceeds budget {MAX_VISUOTACTILE_PIXELS}",
+            cfg.width, cfg.height
+        ));
+    }
+    let mm = cfg.marker_rows.checked_mul(cfg.marker_cols).ok_or_else(|| {
+        format!(
+            "overflow computing visuotactile marker_rows * marker_cols ({} * {})",
+            cfg.marker_rows, cfg.marker_cols
+        )
+    })?;
+    if mm > MAX_VISUOTACTILE_MARKERS {
+        return Err(format!(
+            "visuotactile marker count {mm} ({}x{}) exceeds budget {MAX_VISUOTACTILE_MARKERS}",
+            cfg.marker_rows, cfg.marker_cols
+        ));
+    }
+    let rgb_bytes = hw
+        .checked_mul(std::mem::size_of::<[f64; 3]>())
+        .ok_or_else(|| "overflow computing visuotactile RGB buffer byte size".to_string())?;
+    if rgb_bytes > isize::MAX as usize {
+        return Err(format!("visuotactile RGB buffer byte size {rgb_bytes} exceeds isize::MAX"));
+    }
+    Ok((hw, mm))
+}
+
+fn try_alloc_zeroed<T: Copy>(len: usize, default_val: T, what: &str) -> Result<Vec<T>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|e| format!("failed to allocate {what} ({len} elements): {e}"))?;
+    v.resize(len, default_val);
+    Ok(v)
+}
+
+fn try_with_capacity<T>(cap: usize, what: &str) -> Result<Vec<T>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|e| format!("failed to allocate {what} (capacity {cap}): {e}"))?;
+    Ok(v)
+}
+
 impl VisuotactileReading {
     fn empty(width: usize, height: usize, mr: usize, mc: usize) -> Self {
-        let hw = width * height;
-        let mm = mr * mc;
+        let (hw, mm, ow, oh) = match (width.checked_mul(height), mr.checked_mul(mc)) {
+            (Some(hw), Some(mm)) if hw <= MAX_VISUOTACTILE_PIXELS && mm <= MAX_VISUOTACTILE_MARKERS => {
+                (hw, mm, width, height)
+            }
+            _ => (0, 0, 0, 0),
+        };
         Self {
-            width,
-            height,
+            width: ow,
+            height: oh,
             depth: vec![0.0; hw],
             normals: vec![Vec3::EZ; hw],
             shear_field: vec![[0.0, 0.0]; hw],
@@ -1780,10 +1837,10 @@ fn finish_visuotactile_pad(
     cfg: &VisuotactileCfg,
     mut raw_depth: Vec<f64>,
     mut raw_slip: Vec<[f64; 2]>,
-) -> VisuotactileReading {
+) -> Result<VisuotactileReading, String> {
     let w = cfg.width;
     let h = cfg.height;
-    let hw = h * w;
+    let (hw, mm) = validate_visuotactile_budget(cfg)?;
     let mr = cfg.marker_rows;
     let mc = cfg.marker_cols;
     let smooth_rad = if cfg.elastomer_sigma_px > 1e-4 {
@@ -1807,8 +1864,8 @@ fn finish_visuotactile_pad(
         let w_max = (w - 1) as isize;
         let h_max = (h - 1) as isize;
 
-        let mut tmp_d = vec![0.0; hw];
-        let mut tmp_s = vec![[0.0, 0.0]; hw];
+        let mut tmp_d = try_alloc_zeroed(hw, 0.0_f64, "visuotactile tmp_d")?;
+        let mut tmp_s = try_alloc_zeroed(hw, [0.0_f64, 0.0_f64], "visuotactile tmp_s")?;
         for py in 0..h {
             let row = py * w;
             for px in 0..w {
@@ -1880,9 +1937,9 @@ fn finish_visuotactile_pad(
     let h1 = (l1 + view).normalized();
     let h2 = (l2 + view).normalized();
 
-    let mut normals = Vec::with_capacity(hw);
-    let mut shear_field = Vec::with_capacity(hw);
-    let mut rgb = Vec::with_capacity(hw);
+    let mut normals = try_with_capacity(hw, "visuotactile normals")?;
+    let mut shear_field = try_with_capacity(hw, "visuotactile shear_field")?;
+    let mut rgb = try_with_capacity(hw, "visuotactile rgb")?;
 
     let mut sum_depth = 0.0;
     let mut sum_su = 0.0;
@@ -1972,8 +2029,8 @@ fn finish_visuotactile_pad(
     }
 
     // Discrete Mr x Mc optical tracking marker positions and shear displacements.
-    let mut marker_pos = Vec::with_capacity(mr * mc);
-    let mut marker_disp = Vec::with_capacity(mr * mc);
+    let mut marker_pos = try_with_capacity(mm, "visuotactile marker_pos")?;
+    let mut marker_disp = try_with_capacity(mm, "visuotactile marker_disp")?;
     for r in 0..mr {
         let v_frac = (r as f64 + 0.5) / mr as f64;
         let py = ((v_frac * h as f64) as usize).min(h - 1);
@@ -2000,7 +2057,7 @@ fn finish_visuotactile_pad(
         0.0
     };
 
-    VisuotactileReading {
+    Ok(VisuotactileReading {
         width: w,
         height: h,
         depth,
@@ -2016,23 +2073,20 @@ fn finish_visuotactile_pad(
         slip_ratio,
         contact_area_frac: contact_cnt as f64 / hw as f64,
         max_depth,
-    }
+    })
 }
 
-/// Evaluate a GelSight-style deformable elastomer pad against any [`SdfField`].
-///
-/// The undeformed elastomer outer face lies at local `z = 0` (`sensor_pos`) and indents along
-/// `-Z` (`gel_thickness_m`). Orthographic rays shoot from `-gel_thickness_m - probe_back_m`
-/// along `+sensor_z` up to `sensor_pos`.
-pub fn eval_visuotactile_pad(
+/// Fallible variant of [`eval_visuotactile_pad`] enforcing pixel/marker allocation budgets.
+pub fn try_eval_visuotactile_pad(
     cfg: &VisuotactileCfg,
     sensor_pos: Vec3,
     sensor_quat: Quat,
     motion: &TactileMotion,
     sdf: &dyn SdfField,
-) -> VisuotactileReading {
+) -> Result<VisuotactileReading, String> {
     let w = cfg.width;
     let h = cfg.height;
+    let (hw, _mm) = validate_visuotactile_budget(cfg)?;
     if w == 0
         || h == 0
         || cfg.pad_width_m <= 0.0
@@ -2041,7 +2095,7 @@ pub fn eval_visuotactile_pad(
         || !v3_is_finite(sensor_pos)
         || !q_is_finite(sensor_quat)
     {
-        return VisuotactileReading::empty(w, h, cfg.marker_rows, cfg.marker_cols);
+        return Ok(VisuotactileReading::empty(w, h, cfg.marker_rows, cfg.marker_cols));
     }
 
     let q = sensor_quat.normalized();
@@ -2064,13 +2118,12 @@ pub fn eval_visuotactile_pad(
         use_central_diff_normal: false,
     };
 
-    let hw = h * w;
     let inv_w = 1.0 / w as f64;
     let inv_h = 1.0 / h as f64;
     let base_o = sensor_pos - sz_ax * probe_total;
     // Write directly into depth/slip buffers (eliminates intermediate tuple Vec + copy loop).
-    let mut raw_depth = vec![0.0_f64; hw];
-    let mut raw_slip = vec![[0.0_f64; 2]; hw];
+    let mut raw_depth = try_alloc_zeroed(hw, 0.0_f64, "visuotactile raw_depth")?;
+    let mut raw_slip = try_alloc_zeroed(hw, [0.0_f64; 2], "visuotactile raw_slip")?;
     let eval_taxel = |idx: usize, d_out: &mut f64, s_out: &mut [f64; 2]| {
         let py = idx / w;
         let px = idx - py * w;
@@ -2078,6 +2131,87 @@ pub fn eval_visuotactile_pad(
         let v = ((py as f64 + 0.5) * inv_h - 0.5) * cfg.pad_height_m;
         let ray_o = base_o + sx_ax * u + sy_ax * v;
         let hit = raycast_sdf_single(sdf, ray_o, sz_ax, &ray_cfg);
+        if hit.hit && hit.dist <= probe_total {
+            let indent = (probe_total - hit.dist).clamp(0.0, gel_t);
+            *d_out = indent;
+            if indent > 1e-6 {
+                *s_out = compute_local_slip(hit.point, sensor_pos, sx_ax, sy_ax, motion);
+            }
+        }
+    };
+    if hw < 256 {
+        for idx in 0..hw {
+            eval_taxel(idx, &mut raw_depth[idx], &mut raw_slip[idx]);
+        }
+    } else {
+        raw_depth
+            .par_iter_mut()
+            .zip(raw_slip.par_iter_mut())
+            .enumerate()
+            .for_each(|(idx, (d_out, s_out))| eval_taxel(idx, d_out, s_out));
+    }
+    finish_visuotactile_pad(cfg, raw_depth, raw_slip)
+}
+
+/// Evaluate a GelSight-style deformable elastomer pad against any [`SdfField`].
+///
+/// The undeformed elastomer outer face lies at local `z = 0` (`sensor_pos`) and indents along
+/// `-Z` (`gel_thickness_m`). Orthographic rays shoot from `-gel_thickness_m - probe_back_m`
+/// along `+sensor_z` up to `sensor_pos`.
+pub fn eval_visuotactile_pad(
+    cfg: &VisuotactileCfg,
+    sensor_pos: Vec3,
+    sensor_quat: Quat,
+    motion: &TactileMotion,
+    sdf: &dyn SdfField,
+) -> VisuotactileReading {
+    try_eval_visuotactile_pad(cfg, sensor_pos, sensor_quat, motion, sdf)
+        .unwrap_or_else(|_| VisuotactileReading::empty(0, 0, 0, 0))
+}
+
+/// Fallible variant of [`eval_visuotactile_pad_mesh`] enforcing pixel/marker allocation budgets.
+pub fn try_eval_visuotactile_pad_mesh(
+    cfg: &VisuotactileCfg,
+    sensor_pos: Vec3,
+    sensor_quat: Quat,
+    motion: &TactileMotion,
+    mesh: &TriMeshBvh,
+) -> Result<VisuotactileReading, String> {
+    let w = cfg.width;
+    let h = cfg.height;
+    let (hw, _mm) = validate_visuotactile_budget(cfg)?;
+    if w == 0
+        || h == 0
+        || cfg.pad_width_m <= 0.0
+        || cfg.pad_height_m <= 0.0
+        || cfg.gel_thickness_m <= 0.0
+        || !v3_is_finite(sensor_pos)
+        || !q_is_finite(sensor_quat)
+    {
+        return Ok(VisuotactileReading::empty(w, h, cfg.marker_rows, cfg.marker_cols));
+    }
+
+    let q = sensor_quat.normalized();
+    let sx_ax = q.rotate(Vec3::EX);
+    let sy_ax = q.rotate(Vec3::EY);
+    let sz_ax = q.rotate(Vec3::EZ);
+    let probe_total = cfg.gel_thickness_m + cfg.probe_back_m.max(0.0);
+    let gel_t = cfg.gel_thickness_m;
+    // Precompute reciprocal direction once for all orthographic taxel rays.
+    let pre_sz = PrecompDir::from_unit(sz_ax);
+
+    let inv_w = 1.0 / w as f64;
+    let inv_h = 1.0 / h as f64;
+    let base_o = sensor_pos - sz_ax * probe_total;
+    let mut raw_depth = try_alloc_zeroed(hw, 0.0_f64, "visuotactile raw_depth")?;
+    let mut raw_slip = try_alloc_zeroed(hw, [0.0_f64; 2], "visuotactile raw_slip")?;
+    let eval_taxel = |idx: usize, d_out: &mut f64, s_out: &mut [f64; 2]| {
+        let py = idx / w;
+        let px = idx - py * w;
+        let u = ((px as f64 + 0.5) * inv_w - 0.5) * cfg.pad_width_m;
+        let v = ((py as f64 + 0.5) * inv_h - 0.5) * cfg.pad_height_m;
+        let ray_o = base_o + sx_ax * u + sy_ax * v;
+        let hit = mesh.raycast_precomp_opts(ray_o, &pre_sz, 0.0, probe_total, true, true);
         if hit.hit && hit.dist <= probe_total {
             let indent = (probe_total - hit.dist).clamp(0.0, gel_t);
             *d_out = indent;
@@ -2108,61 +2242,8 @@ pub fn eval_visuotactile_pad_mesh(
     motion: &TactileMotion,
     mesh: &TriMeshBvh,
 ) -> VisuotactileReading {
-    let w = cfg.width;
-    let h = cfg.height;
-    if w == 0
-        || h == 0
-        || cfg.pad_width_m <= 0.0
-        || cfg.pad_height_m <= 0.0
-        || cfg.gel_thickness_m <= 0.0
-        || !v3_is_finite(sensor_pos)
-        || !q_is_finite(sensor_quat)
-    {
-        return VisuotactileReading::empty(w, h, cfg.marker_rows, cfg.marker_cols);
-    }
-
-    let q = sensor_quat.normalized();
-    let sx_ax = q.rotate(Vec3::EX);
-    let sy_ax = q.rotate(Vec3::EY);
-    let sz_ax = q.rotate(Vec3::EZ);
-    let probe_total = cfg.gel_thickness_m + cfg.probe_back_m.max(0.0);
-    let gel_t = cfg.gel_thickness_m;
-    // Precompute reciprocal direction once for all orthographic taxel rays.
-    let pre_sz = PrecompDir::from_unit(sz_ax);
-
-    let hw = h * w;
-    let inv_w = 1.0 / w as f64;
-    let inv_h = 1.0 / h as f64;
-    let base_o = sensor_pos - sz_ax * probe_total;
-    let mut raw_depth = vec![0.0_f64; hw];
-    let mut raw_slip = vec![[0.0_f64; 2]; hw];
-    let eval_taxel = |idx: usize, d_out: &mut f64, s_out: &mut [f64; 2]| {
-        let py = idx / w;
-        let px = idx - py * w;
-        let u = ((px as f64 + 0.5) * inv_w - 0.5) * cfg.pad_width_m;
-        let v = ((py as f64 + 0.5) * inv_h - 0.5) * cfg.pad_height_m;
-        let ray_o = base_o + sx_ax * u + sy_ax * v;
-        let hit = mesh.raycast_precomp_opts(ray_o, &pre_sz, 0.0, probe_total, true, true);
-        if hit.hit && hit.dist <= probe_total {
-            let indent = (probe_total - hit.dist).clamp(0.0, gel_t);
-            *d_out = indent;
-            if indent > 1e-6 {
-                *s_out = compute_local_slip(hit.point, sensor_pos, sx_ax, sy_ax, motion);
-            }
-        }
-    };
-    if hw < 256 {
-        for idx in 0..hw {
-            eval_taxel(idx, &mut raw_depth[idx], &mut raw_slip[idx]);
-        }
-    } else {
-        raw_depth
-            .par_iter_mut()
-            .zip(raw_slip.par_iter_mut())
-            .enumerate()
-            .for_each(|(idx, (d_out, s_out))| eval_taxel(idx, d_out, s_out));
-    }
-    finish_visuotactile_pad(cfg, raw_depth, raw_slip)
+    try_eval_visuotactile_pad_mesh(cfg, sensor_pos, sensor_quat, motion, mesh)
+        .unwrap_or_else(|_| VisuotactileReading::empty(0, 0, 0, 0))
 }
 
 #[cfg(test)]

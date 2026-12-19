@@ -295,9 +295,52 @@ impl Default for MeshDecompConfig {
 // Voxelization + Maximal-Box Extraction (ported from collision/decompose.py)
 // ---------------------------------------------------------------------------
 
+/// Maximum allowed voxel grid resolution per axis in mesh convex decomposition.
+pub const MAX_DECOMP_RESOLUTION: usize = 256;
+/// Maximum allowed total voxels (`nx * ny * nz`) in mesh convex decomposition (`16M` bools = 16 MB).
+pub const MAX_DECOMP_VOXELS: usize = 16_777_216;
+/// Maximum allowed output convex parts (`config.max_parts`).
+pub const MAX_DECOMP_PARTS: usize = 4_096;
+/// Maximum allowed raw maximal boxes before merging.
+pub const MAX_DECOMP_RAW_BOXES: usize = 16_384;
+
 #[inline]
 fn grid_idx(x: usize, y: usize, z: usize, ny: usize, nz: usize) -> usize {
     (x * ny + y) * nz + z
+}
+
+fn checked_voxel_count(dims: (usize, usize, usize)) -> Result<usize, String> {
+    let (nx, ny, nz) = dims;
+    let total = nx
+        .checked_mul(ny)
+        .and_then(|v| v.checked_mul(nz))
+        .ok_or_else(|| format!("voxel grid dimensions ({nx}, {ny}, {nz}) overflow usize"))?;
+    if total > MAX_DECOMP_VOXELS {
+        return Err(format!(
+            "voxel grid count {total} ({nx}x{ny}x{nz}) exceeds budget {MAX_DECOMP_VOXELS}"
+        ));
+    }
+    Ok(total)
+}
+
+fn try_alloc_bool_grid(total: usize, what: &str) -> Result<Vec<bool>, String> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(total)
+        .map_err(|e| format!("failed to allocate {what} ({total} bools): {e}"))?;
+    v.resize(total, false);
+    Ok(v)
+}
+
+fn validate_mesh_faces(n_verts: usize, faces: &[[usize; 3]]) -> Result<(), String> {
+    for (fi, tri) in faces.iter().enumerate() {
+        let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+        if i0 >= n_verts || i1 >= n_verts || i2 >= n_verts {
+            return Err(format!(
+                "face {fi} index out of bounds [{i0}, {i1}, {i2}] for {n_verts} vertices"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn voxelize_mesh_parity(
@@ -307,20 +350,24 @@ fn voxelize_mesh_parity(
     cell: Vec3,
     dims: (usize, usize, usize),
     scale: f64,
-) -> Vec<bool> {
+) -> Result<Vec<bool>, String> {
     let (nx, ny, nz) = dims;
-    let mut occ = vec![false; nx * ny * nz];
+    let total = checked_voxel_count(dims)?;
+    let mut occ = try_alloc_bool_grid(total, "parity voxel grid")?;
     if cell.x() <= 1e-12 || cell.y() <= 1e-12 || cell.z() <= 1e-12 {
-        return occ;
+        return Ok(occ);
     }
     let det_eps = 1e-14 * scale * scale;
     let inv_cx = 1.0 / cell.x();
     let inv_cy = 1.0 / cell.y();
 
-    for tri in faces {
+    for (fi, tri) in faces.iter().enumerate() {
         let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
         if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
-            continue;
+            return Err(format!(
+                "face {fi} index out of bounds [{i0}, {i1}, {i2}] for {} vertices",
+                verts.len()
+            ));
         }
         let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
         if !vec3_is_finite(v0) || !vec3_is_finite(v1) || !vec3_is_finite(v2) {
@@ -375,7 +422,7 @@ fn voxelize_mesh_parity(
             }
         }
     }
-    occ
+    Ok(occ)
 }
 
 fn voxelize_mesh_surface_fallback(
@@ -384,25 +431,37 @@ fn voxelize_mesh_surface_fallback(
     lo: Vec3,
     cell: Vec3,
     dims: (usize, usize, usize),
-) -> Vec<bool> {
+) -> Result<Vec<bool>, String> {
     let (nx, ny, nz) = dims;
-    let mut occ = vec![false; nx * ny * nz];
+    let total = checked_voxel_count(dims)?;
+    let mut occ = try_alloc_bool_grid(total, "surface fallback voxel grid")?;
     let min_cell = cell.x().max(1e-12).min(cell.y().max(1e-12)).min(cell.z().max(1e-12));
     let cx = cell.x().max(1e-12);
     let cy = cell.y().max(1e-12);
     let cz = cell.z().max(1e-12);
 
-    for tri in faces {
+    for (fi, tri) in faces.iter().enumerate() {
         let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
         if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
-            continue;
+            return Err(format!(
+                "face {fi} index out of bounds [{i0}, {i1}, {i2}] for {} vertices",
+                verts.len()
+            ));
         }
         let (v0, v1, v2) = (verts[i0], verts[i1], verts[i2]);
         if !vec3_is_finite(v0) || !vec3_is_finite(v1) || !vec3_is_finite(v2) {
             continue;
         }
         let edge_max = (v1 - v0).norm().max((v2 - v0).norm()).max((v2 - v1).norm());
-        let steps = ((edge_max / (0.5 * min_cell)).ceil() as usize).max(2);
+        if !edge_max.is_finite() {
+            continue;
+        }
+        let steps_f = (edge_max / (0.5 * min_cell)).ceil();
+        let steps = if steps_f.is_finite() && steps_f > 2.0 {
+            (steps_f as usize).min(MAX_DECOMP_RESOLUTION * 4)
+        } else {
+            2
+        };
         for i in 0..=steps {
             let a = (i as f64) / (steps as f64);
             for j in 0..=(steps - i) {
@@ -415,7 +474,7 @@ fn voxelize_mesh_surface_fallback(
             }
         }
     }
-    occ
+    Ok(occ)
 }
 
 /// Largest solid rectangle in a 2D boolean mask `(nx, ny)` -> `(area, x0, x1, y0, y1)`.
@@ -848,42 +907,70 @@ struct VoxelCluster {
     cnt: usize,
 }
 
-/// Decompose a triangle mesh into convex parts (`Box` or `ConvexHull`) matching
-/// `flexgraph.collision.decompose.decompose_concave_mesh`.
-///
-/// Exact on axis-aligned L-brackets, U-channels, and rectangular bins while
-/// preserving hollow cavities without bridging disconnected walls.
-pub fn decompose_mesh_into_convex_parts(
+/// Fallible variant of [`decompose_mesh_into_convex_parts`] that validates face indices
+/// against `vertices.len()` and enforces strict voxel/part/box allocation budgets.
+pub fn try_decompose_mesh_into_convex_parts(
     vertices: &[Vec3],
     faces: &[[usize; 3]],
     config: &MeshDecompConfig,
-) -> Vec<ConvexPart> {
+) -> Result<Vec<ConvexPart>, String> {
+    validate_mesh_faces(vertices.len(), faces)?;
+    if config.resolution > MAX_DECOMP_RESOLUTION {
+        return Err(format!(
+            "mesh decomposition resolution {} exceeds budget {MAX_DECOMP_RESOLUTION}",
+            config.resolution
+        ));
+    }
+    if config.max_parts > MAX_DECOMP_PARTS {
+        return Err(format!(
+            "mesh decomposition max_parts {} exceeds budget {MAX_DECOMP_PARTS}",
+            config.max_parts
+        ));
+    }
+    if let Some(mr) = config.max_raw_boxes {
+        if mr > MAX_DECOMP_RAW_BOXES {
+            return Err(format!(
+                "mesh decomposition max_raw_boxes {mr} exceeds budget {MAX_DECOMP_RAW_BOXES}"
+            ));
+        }
+    }
     if vertices.len() < 4 || faces.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Some(mesh_aabb) = compute_mesh_aabb(vertices) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let lo = mesh_aabb.min;
     let ext = mesh_aabb.extents();
     let max_ext = ext.x().max(ext.y()).max(ext.z());
     if !max_ext.is_finite() || max_ext <= config.min_extent.max(1e-12) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let res = config.resolution.max(4);
     let cap = config.max_parts.max(1);
-    let max_raw = config.max_raw_boxes.unwrap_or_else(|| (cap * 3).max(24));
+    let max_raw = match config.max_raw_boxes {
+        Some(mr) => mr,
+        None => cap
+            .checked_mul(3)
+            .ok_or_else(|| "overflow computing default max_raw_boxes".to_string())?
+            .max(24)
+            .min(MAX_DECOMP_RAW_BOXES),
+    };
 
     let dx = max_ext / (res as f64);
+    if !dx.is_finite() || dx <= 0.0 {
+        return Err(format!("invalid voxel step dx={dx}"));
+    }
     let nx = ((ext.x() / dx).round() as usize).clamp(2, res);
     let ny = ((ext.y() / dx).round() as usize).clamp(2, res);
     let nz = ((ext.z() / dx).round() as usize).clamp(2, res);
+    let _total_voxels = checked_voxel_count((nx, ny, nz))?;
     let cell = Vec3::new(ext.x() / (nx as f64), ext.y() / (ny as f64), ext.z() / (nz as f64));
 
-    let mut occ = voxelize_mesh_parity(vertices, faces, lo, cell, (nx, ny, nz), max_ext);
+    let mut occ = voxelize_mesh_parity(vertices, faces, lo, cell, (nx, ny, nz), max_ext)?;
     if !occ.iter().any(|&b| b) {
-        occ = voxelize_mesh_surface_fallback(vertices, faces, lo, cell, (nx, ny, nz));
+        occ = voxelize_mesh_surface_fallback(vertices, faces, lo, cell, (nx, ny, nz))?;
     }
     if !occ.iter().any(|&b| b) {
         if let Some((hv, hf)) = convex_hull_3d(vertices) {
@@ -896,7 +983,7 @@ pub fn decompose_mesh_into_convex_parts(
                     half_extents: aabb.half_extents(),
                     eigenvalues: [0.0; 3],
                 });
-                return vec![ConvexPart {
+                return Ok(vec![ConvexPart {
                     kind: ConvexPartKind::ConvexHull,
                     center: com,
                     half_extents: aabb.half_extents(),
@@ -905,17 +992,22 @@ pub fn decompose_mesh_into_convex_parts(
                     volume: vol,
                     vertices: hv,
                     faces: hf,
-                }];
+                }]);
             }
         }
-        return vec![make_box_part(mesh_aabb.min, mesh_aabb.max)];
+        return Ok(vec![make_box_part(mesh_aabb.min, mesh_aabb.max)]);
     }
 
     let (raw_boxes, rem_occ) = extract_maximal_boxes(&occ, (nx, ny, nz), max_raw);
     let mut parts: Vec<VoxelCluster> = Vec::with_capacity(raw_boxes.len());
     for (x0, x1, y0, y1, z0, z1) in raw_boxes {
-        let cnt = (x1 - x0) * (y1 - y0) * (z1 - z0);
-        let mut vox = Vec::with_capacity(cnt);
+        let cnt = (x1 - x0)
+            .checked_mul(y1 - y0)
+            .and_then(|v| v.checked_mul(z1 - z0))
+            .ok_or_else(|| "overflow computing box voxel count".to_string())?;
+        let mut vox = Vec::new();
+        vox.try_reserve_exact(cnt)
+            .map_err(|e| format!("failed to allocate box cluster voxels ({cnt}): {e}"))?;
         let mut sum = Vec3::ZERO;
         for x in x0..x1 {
             for y in y0..y1 {
@@ -1062,7 +1154,24 @@ pub fn decompose_mesh_into_convex_parts(
             out.push(make_box_part(b_lo, b_hi));
         }
     }
-    out
+    Ok(out)
+}
+
+/// Decompose a triangle mesh into convex parts (`Box` or `ConvexHull`) matching
+/// `flexgraph.collision.decompose.decompose_concave_mesh`.
+///
+/// Exact on axis-aligned L-brackets, U-channels, and rectangular bins while
+/// preserving hollow cavities without bridging disconnected walls.
+///
+/// Returns an empty vector if validation fails (e.g. out-of-bounds face index or
+/// allocation budget exceeded); prefer [`try_decompose_mesh_into_convex_parts`]
+/// when explicit error reporting is required.
+pub fn decompose_mesh_into_convex_parts(
+    vertices: &[Vec3],
+    faces: &[[usize; 3]],
+    config: &MeshDecompConfig,
+) -> Vec<ConvexPart> {
+    try_decompose_mesh_into_convex_parts(vertices, faces, config).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1203,5 +1312,50 @@ mod tests {
 
         // Degenerate empty mesh safely returns empty
         assert!(decompose_mesh_into_convex_parts(&[], &[], &cfg).is_empty());
+    }
+
+    #[test]
+    fn test_decompose_rejects_oob_faces_and_excessive_budgets() {
+        let (verts, mut faces, _exact_vol) = make_l_bracket(0.14, 0.14, 0.056, 0.028);
+        let cfg = MeshDecompConfig::default();
+
+        // Out-of-bounds triangle index must return Err, never silently skip.
+        faces.push([0, 1, verts.len()]);
+        let err_oob = try_decompose_mesh_into_convex_parts(&verts, &faces, &cfg).unwrap_err();
+        assert!(err_oob.contains("out of bounds"), "unexpected error: {err_oob}");
+        // Even with < 4 vertices, an OOB face must be rejected.
+        assert!(try_decompose_mesh_into_convex_parts(&verts[..2], &[[0, 1, 5]], &cfg).is_err());
+        // Legacy non-fallible wrapper returns empty instead of silently skipping bad face.
+        assert!(decompose_mesh_into_convex_parts(&verts, &faces, &cfg).is_empty());
+
+        faces.pop();
+        // Huge resolution, max_parts, and max_raw_boxes rejected before allocation.
+        let cfg_res = MeshDecompConfig {
+            resolution: MAX_DECOMP_RESOLUTION + 1,
+            ..cfg
+        };
+        assert!(try_decompose_mesh_into_convex_parts(&verts, &faces, &cfg_res)
+            .unwrap_err()
+            .contains("budget"));
+
+        let cfg_parts = MeshDecompConfig {
+            max_parts: MAX_DECOMP_PARTS + 1,
+            ..cfg
+        };
+        assert!(try_decompose_mesh_into_convex_parts(&verts, &faces, &cfg_parts)
+            .unwrap_err()
+            .contains("budget"));
+
+        let cfg_raw = MeshDecompConfig {
+            max_raw_boxes: Some(MAX_DECOMP_RAW_BOXES + 1),
+            ..cfg
+        };
+        assert!(try_decompose_mesh_into_convex_parts(&verts, &faces, &cfg_raw)
+            .unwrap_err()
+            .contains("budget"));
+
+        // Direct voxel count overflow / budget check.
+        assert!(checked_voxel_count((usize::MAX, 2, 2)).is_err());
+        assert!(checked_voxel_count((256, 256, 257)).is_err());
     }
 }

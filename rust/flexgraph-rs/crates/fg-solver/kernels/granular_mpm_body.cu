@@ -1,4 +1,74 @@
 
+// Exact overflow-free & underflow-free projection onto elliptic Coulomb cone (jx/lx)^2 + (jy/ly)^2 <= 1.
+// Normalizes j_des and (lx, ly) separately before forming ratios so even FP32 extreme values (1e32 / 1e-8)
+// cannot overflow to Inf/NaN.
+__device__ __forceinline__ void project_elliptic_cone_safe(
+    real_t jx_des, real_t jy_des,
+    real_t lx, real_t ly,
+    real_t& jx_out, real_t& jy_out
+) {
+    if (!r_isfinite(jx_des) || !r_isfinite(jy_des) || !r_isfinite(lx) || !r_isfinite(ly)) {
+        jx_out = R(0.0);
+        jy_out = R(0.0);
+        return;
+    }
+    lx = r_max(lx, R(0.0));
+    ly = r_max(ly, R(0.0));
+    if (lx <= R(0.0) && ly <= R(0.0)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    if (lx <= R(0.0)) {
+        jx_out = R(0.0);
+        jy_out = r_clamp(jy_des, -ly, ly);
+        return;
+    }
+    if (ly <= R(0.0)) {
+        jy_out = R(0.0);
+        jx_out = r_clamp(jx_des, -lx, lx);
+        return;
+    }
+    real_t s_j = r_max(r_abs(jx_des), r_abs(jy_des));
+    if (s_j <= R(0.0)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    real_t ujx = jx_des / s_j;
+    real_t ujy = jy_des / s_j;
+    real_t s_l = r_max(lx, ly);
+    real_t ulx = lx / s_l;
+    real_t uly = ly / s_l;
+    if (ulx <= R(0.0)) {
+        jx_out = R(0.0);
+        jy_out = r_clamp(jy_des, -ly, ly);
+        return;
+    }
+    if (uly <= R(0.0)) {
+        jy_out = R(0.0);
+        jx_out = r_clamp(jx_des, -lx, lx);
+        return;
+    }
+    real_t a = ujx * uly;
+    real_t b = ujy * ulx;
+    real_t m_ab = r_max(r_abs(a), r_abs(b));
+    if (m_ab <= R(0.0)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    real_t am = a / m_ab;
+    real_t bm = b / m_ab;
+    real_t p = r_sqrt(am * am + bm * bm);
+    real_t jx_proj = lx * (am / p);
+    real_t jy_proj = ly * (bm / p);
+    if (r_abs(jx_des) > r_abs(jx_proj) || r_abs(jy_des) > r_abs(jy_proj)) {
+        jx_out = jx_proj;
+        jy_out = jy_proj;
+    } else {
+        jx_out = jx_des;
+        jy_out = jy_des;
+    }
+}
+
 // Directional anisotropic elliptic Coulomb OBB contact impulse helper (exact Newton's 3rd law).
 // aniso_mu = (mu_fwd_x, mu_rev_x, mu_lat_y) in the OBB's local frame, where local -X is
 // forward travel (vt_x = dot(pv - vb, +local_x) >= 0 -> low mu_fwd_x) and local +X is
@@ -43,10 +113,27 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     real_t nl[3] = {R(0.0), R(0.0), R(1.0)};
     real_t ql_surf[3] = {ql[0], ql[1], ql[2]};
     real_t pen = R(0.0);
-    // Tall directional wheel colliders (hz >= hx) use exact circular CAD wheel cylinder geometry
-    // (radius R_arc = hx, axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy), giving true
-    // circular tire-sand bearing pressure, natural low rolling drag, and zero artificial flat-ski bias.
-    if (box_h[2] >= box_h[0] && pl[2] < (-box_h[2] + box_h[0])) {
+    // Wheel cylinders (hz >= hx) use exact full circular CAD tire geometry (radius R_arc = hx,
+    // axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy) with zero upper wall plow.
+    // Cubic-equal half-extents (hx == hy == hz) signal an exact sphere collider (CY-15A omni casters).
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    if (is_sphere) {
+        real_t R_sph = box_h[0];
+        real_t d_c = norm3(pl);
+        if (!r_isfinite(d_c) || d_c >= R_sph + r_i) return false;
+        if (d_c > EPS_PIVOT) {
+            real_t inv_dc = R(1.0) / d_c;
+            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        } else {
+            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+        }
+        ql_surf[0] = R_sph * nl[0];
+        ql_surf[1] = R_sph * nl[1];
+        ql_surf[2] = R_sph * nl[2];
+        pen = R_sph + r_i - d_c;
+    } else if (box_h[2] >= box_h[0]) {
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
         real_t cx_s = R(0.0);
@@ -79,7 +166,7 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
             real_t d_tread = -sd_xz;
             real_t d_side = -sd_y;
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-            if (d_tread <= d_side * R(1.8)) {
+            if (d_tread <= d_side) {
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
                 ql_surf[0] = cx_s + R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
                 pen = r_i + d_tread;
@@ -199,31 +286,7 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     real_t ly = mu_y * Jn;
 
     real_t jx = R(0.0), jy = R(0.0);
-    if (lx <= EPS_SAFE && ly <= EPS_SAFE) {
-        jx = R(0.0); jy = R(0.0);
-    } else if (lx <= EPS_SAFE) {
-        jx = R(0.0);
-        jy = r_clamp(jy_des, -ly, ly);
-    } else if (ly <= EPS_SAFE) {
-        jy = R(0.0);
-        jx = r_clamp(jx_des, -lx, lx);
-    } else if (lx < R(0.25) * ly) {
-        // Free-rolling wheel: decouple axle rolling drag from orthogonal lateral tire traction
-        jx = r_clamp(jx_des, -lx, lx);
-        jy = r_clamp(jy_des, -ly, ly);
-    } else {
-        real_t rx = jx_des / lx;
-        real_t ry = jy_des / ly;
-        real_t r2 = rx * rx + ry * ry;
-        if (r2 > R(1.0)) {
-            real_t inv_r = R(1.0) / r_sqrt(r2);
-            jx = jx_des * inv_r;
-            jy = jy_des * inv_r;
-        } else {
-            jx = jx_des;
-            jy = jy_des;
-        }
-    }
+    project_elliptic_cone_safe(jx_des, jy_des, lx, ly, jx, jy);
 
     J_out[0] = Jn * n[0] + jx * tx[0] + jy * ty[0];
     J_out[1] = Jn * n[1] + jx * tx[1] + jy * ty[1];
@@ -434,12 +497,21 @@ __device__ __forceinline__ void drucker_prager_step(
     real_t U[9], s[3], V[9];
     svd3x3(F_tr, U, s, V);
 
-    // Clamp singular values strictly positive for safe Hencky log-strain (prevents extreme compaction blowup)
+    // Save raw log(det F_tr) BEFORE SVD safety clamping so excess volume from clamping s > 4
+    // is retained in vc_new (Note: vc_new is clamped >= 0 because compressive compaction void
+    // cannot be negative; under-clamped s < 0.25 residuals are flagged via diag_counters[1]).
     bool svd_clamped = false;
+    real_t log_J_raw = R(0.0);
+    bool raw_vol_ok = true;
     real_t e[3];
     #pragma unroll
     for (int k = 0; k < 3; ++k) {
         if (s[k] < R(0.25) || s[k] > R(4.0)) svd_clamped = true;
+        if (s[k] > R(0.0) && r_isfinite(s[k])) {
+            log_J_raw += r_log(r_max(s[k], R(1e-12)));
+        } else {
+            raw_vol_ok = false;
+        }
         real_t sk = r_clamp(s[k], R(0.25), R(4.0));
         e[k] = r_log(sk);
     }
@@ -447,11 +519,13 @@ __device__ __forceinline__ void drucker_prager_step(
         atomic_inc_counter(diag_counters, 0);
     }
     real_t tr_e = e[0] + e[1] + e[2];
+    real_t dv_svd = raw_vol_ok ? (log_J_raw - tr_e) : R(0.0);
     // Klár (2016) §4.3 excess plastic log-volume shift: expanded loose grains (vc_in > 0)
     // must close their void before regaining elastic compressive resistance.
     real_t vc_shift = vc_in * (R(1.0) / R(3.0));
     real_t e_sh[3] = {e[0] + vc_shift, e[1] + vc_shift, e[2] + vc_shift};
     real_t tr_eff = tr_e + vc_in;
+    real_t tr_vol_raw = tr_eff + dv_svd;
     real_t mean_e = tr_eff * (R(1.0) / R(3.0));
     real_t eh[3] = {e_sh[0] - mean_e, e_sh[1] - mean_e, e_sh[2] - mean_e};
     real_t norm_eh = r_sqrt(eh[0] * eh[0] + eh[1] * eh[1] + eh[2] * eh[2]);
@@ -463,7 +537,7 @@ __device__ __forceinline__ void drucker_prager_step(
         // track excess log-volume in vc_new so cyclic churning never inflates sand volume!
         real_t c3 = cohesion_c * (R(1.0) / R(3.0));
         ep[0] = c3; ep[1] = c3; ep[2] = c3;
-        real_t vc_raw = tr_eff - cohesion_c;
+        real_t vc_raw = tr_vol_raw - cohesion_c;
         atomic_inc_counter(diag_counters, 2);
         if (vc_raw < R(0.0) || vc_raw > R(1.5)) {
             atomic_inc_counter(diag_counters, 1);
@@ -475,19 +549,34 @@ __device__ __forceinline__ void drucker_prager_step(
         if (delta_gamma <= R(0.0)) {
             // Case II: Inside elastic Drucker-Prager cone (void fully closed)
             ep[0] = e_sh[0]; ep[1] = e_sh[1]; ep[2] = e_sh[2];
-            vc_new = R(0.0);
+            if (dv_svd < R(0.0) || dv_svd > R(1.5)) {
+                atomic_inc_counter(diag_counters, 1);
+            }
+            vc_new = r_clamp(dv_svd, R(0.0), R(1.5));
         } else if (norm_eh > R(1e-10)) {
-            // Case III: Plastic shear return mapping onto cone surface (isochoric)
+            // Case III: Non-associative isochoric Drucker-Prager shear return (Klar 2016, §4.3).
+            // Unclamped return preserves tr(ep) = tr_eff (zero dilation). Adding dv_svd retains
+            // pre-clamp raw log(det F_tr) expansion residuals in vc_new when s > 4.0 is clamped.
             real_t sc = delta_gamma / norm_eh;
-            ep[0] = e_sh[0] - sc * eh[0];
-            ep[1] = e_sh[1] - sc * eh[1];
-            ep[2] = e_sh[2] - sc * eh[2];
-            vc_new = R(0.0);
+            const real_t lim_e = R(1.38629436); // ln(4.0)
+            ep[0] = r_clamp(e_sh[0] - sc * eh[0], -lim_e, lim_e);
+            ep[1] = r_clamp(e_sh[1] - sc * eh[1], -lim_e, lim_e);
+            ep[2] = r_clamp(e_sh[2] - sc * eh[2], -lim_e, lim_e);
+            real_t tr_ep_c = ep[0] + ep[1] + ep[2];
+            real_t vc_raw = tr_vol_raw - tr_ep_c;
+            if (vc_raw < R(0.0) || vc_raw > R(1.5)) {
+                atomic_inc_counter(diag_counters, 1);
+            }
+            vc_new = r_clamp(vc_raw, R(0.0), R(1.5));
             atomic_inc_counter(diag_counters, 3);
         } else {
             real_t c3 = cohesion_c * (R(1.0) / R(3.0));
             ep[0] = c3; ep[1] = c3; ep[2] = c3;
-            vc_new = R(0.0);
+            real_t vc_raw = tr_vol_raw - cohesion_c;
+            if (vc_raw < R(0.0) || vc_raw > R(1.5)) {
+                atomic_inc_counter(diag_counters, 1);
+            }
+            vc_new = r_clamp(vc_raw, R(0.0), R(1.5));
             atomic_inc_counter(diag_counters, 2);
         }
     }
@@ -546,11 +635,11 @@ extern "C" __global__ void mpm_p2g_kernel(
     real_t* __restrict__ grid_v,     // [B, G, 3]
     int* __restrict__ diag_counters  // [6] optional diagnostic counters
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * N) return;
-    int e = idx / N;
-    int off3 = idx * 3;
-    int off9 = idx * 9;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * N) return;
+    int64_t e = idx / N;
+    int64_t off3 = idx * 3;
+    int64_t off9 = idx * 9;
 
     real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
     real_t vx = v[off3 + 0], vy = v[off3 + 1], vz = v[off3 + 2];
@@ -605,8 +694,8 @@ extern "C" __global__ void mpm_p2g_kernel(
     real_t wy[3] = {R(0.5) * (R(1.5) - fy) * (R(1.5) - fy), R(0.75) - (fy - R(1.0)) * (fy - R(1.0)), R(0.5) * (fy - R(0.5)) * (fy - R(0.5))};
     real_t wz[3] = {R(0.5) * (R(1.5) - fz) * (R(1.5) - fz), R(0.75) - (fz - R(1.0)) * (fz - R(1.0)), R(0.5) * (fz - R(0.5)) * (fz - R(0.5))};
 
-    int G = nx * ny * nz;
-    int gbase = e * G;
+    int64_t G = (int64_t)nx * ny * nz;
+    int64_t gbase = e * G;
     real_t mvx = p_mass * vx, mvy = p_mass * vy, mvz = p_mass * vz;
 
     #pragma unroll
@@ -623,7 +712,7 @@ extern "C" __global__ void mpm_p2g_kernel(
                 real_t dpz = ((real_t)dk - fz) * dx;
                 real_t w = wxy * wz[dk];
                 int iz = bz + dk;
-                int gidx = gbase + (ix * ny + iy) * nz + iz;
+                int64_t gidx = gbase + ((int64_t)ix * ny + iy) * nz + iz;
 
                 real_t qx = mvx + A[0] * dpx + A[1] * dpy + A[2] * dpz;
                 real_t qy = mvy + A[3] * dpx + A[4] * dpy + A[5] * dpz;
@@ -666,12 +755,12 @@ extern "C" __global__ void mpm_grid_update_kernel(
     real_t* __restrict__ grid_v,
     real_t* __restrict__ body_wrench
 ) {
-    int G = nx * ny * nz;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * G) return;
+    int64_t G = (int64_t)nx * ny * nz;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * G) return;
 
     real_t m = grid_m[idx];
-    int off = idx * 3;
+    int64_t off = idx * 3;
     // Precision-aware tiny-mass guard avoids division amplification on fringe weights while preserving conservation
 #if FG_USE_FP64
     real_t m_thresh = r_max(R(1e-24), R(1e-14) * p_mass);
@@ -685,12 +774,12 @@ extern "C" __global__ void mpm_grid_update_kernel(
         return;
     }
 
-    int e = idx / G;
-    int g = idx - e * G;
-    int iz = g % nz;
-    int tmp = g / nz;
-    int iy = tmp % ny;
-    int ix = tmp / ny;
+    int64_t e = idx / G;
+    int64_t g = idx - e * G;
+    int iz = (int)(g % nz);
+    int64_t tmp = g / nz;
+    int iy = (int)(tmp % ny);
+    int ix = (int)(tmp / ny);
 
     real_t inv_m = R(1.0) / m;
     real_t damp = R(1.0) / (R(1.0) + grid_damp * dt_sub);
@@ -897,11 +986,11 @@ extern "C" __global__ void mpm_g2p_kernel(
     real_t* __restrict__ v,
     real_t* __restrict__ C
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * N) return;
-    int e = idx / N;
-    int off3 = idx * 3;
-    int off9 = idx * 9;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * N) return;
+    int64_t e = idx / N;
+    int64_t off3 = idx * 3;
+    int64_t off9 = idx * 9;
 
     real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
     real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
@@ -922,8 +1011,8 @@ extern "C" __global__ void mpm_g2p_kernel(
     real_t wy[3] = {R(0.5) * (R(1.5) - fy) * (R(1.5) - fy), R(0.75) - (fy - R(1.0)) * (fy - R(1.0)), R(0.5) * (fy - R(0.5)) * (fy - R(0.5))};
     real_t wz[3] = {R(0.5) * (R(1.5) - fz) * (R(1.5) - fz), R(0.75) - (fz - R(1.0)) * (fz - R(1.0)), R(0.5) * (fz - R(0.5)) * (fz - R(0.5))};
 
-    int G = nx * ny * nz;
-    int gbase = e * G;
+    int64_t G = (int64_t)nx * ny * nz;
+    int64_t gbase = e * G;
     real_t new_v[3] = {R(0.0), R(0.0), R(0.0)};
     real_t new_C[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
     real_t inv_dp = R(4.0) * inv_dx * inv_dx;
@@ -942,7 +1031,7 @@ extern "C" __global__ void mpm_g2p_kernel(
                 real_t dpz = ((real_t)dk - fz) * dx;
                 real_t w = wxy * wz[dk];
                 int iz = bz + dk;
-                int gidx = (gbase + (ix * ny + iy) * nz + iz) * 3;
+                int64_t gidx = (gbase + ((int64_t)ix * ny + iy) * nz + iz) * 3;
                 real_t gv0 = grid_v[gidx + 0];
                 real_t gv1 = grid_v[gidx + 1];
                 real_t gv2 = grid_v[gidx + 2];
@@ -994,11 +1083,11 @@ extern "C" __global__ void mpm_g2p2g_kernel(
     real_t* __restrict__ grid_v_dst,
     int* __restrict__ diag_counters
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * N) return;
-    int e = idx / N;
-    int off3 = idx * 3;
-    int off9 = idx * 9;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * N) return;
+    int64_t e = idx / N;
+    int64_t off3 = idx * 3;
+    int64_t off9 = idx * 9;
 
     // 1. G2P gather from grid_v_src
     real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
@@ -1020,8 +1109,8 @@ extern "C" __global__ void mpm_g2p2g_kernel(
     real_t wy[3] = {R(0.5) * (R(1.5) - fy) * (R(1.5) - fy), R(0.75) - (fy - R(1.0)) * (fy - R(1.0)), R(0.5) * (fy - R(0.5)) * (fy - R(0.5))};
     real_t wz[3] = {R(0.5) * (R(1.5) - fz) * (R(1.5) - fz), R(0.75) - (fz - R(1.0)) * (fz - R(1.0)), R(0.5) * (fz - R(0.5)) * (fz - R(0.5))};
 
-    int G = nx * ny * nz;
-    int gbase = e * G;
+    int64_t G = (int64_t)nx * ny * nz;
+    int64_t gbase = e * G;
     real_t new_v[3] = {R(0.0), R(0.0), R(0.0)};
     real_t new_C[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
     real_t inv_dp = R(4.0) * inv_dx * inv_dx;
@@ -1040,7 +1129,7 @@ extern "C" __global__ void mpm_g2p2g_kernel(
                 real_t dpz = ((real_t)dk - fz) * dx;
                 real_t w = wxy * wz[dk];
                 int iz = bz + dk;
-                int gidx = (gbase + (ix * ny + iy) * nz + iz) * 3;
+                int64_t gidx = (gbase + ((int64_t)ix * ny + iy) * nz + iz) * 3;
                 real_t gv0 = grid_v_src[gidx + 0];
                 real_t gv1 = grid_v_src[gidx + 1];
                 real_t gv2 = grid_v_src[gidx + 2];
@@ -1136,7 +1225,7 @@ extern "C" __global__ void mpm_g2p2g_kernel(
                 real_t dpz = ((real_t)dk - fz) * dx;
                 real_t w = wxy * wz[dk];
                 int iz = bz + dk;
-                int gidx = gbase + (ix * ny + iy) * nz + iz;
+                int64_t gidx = gbase + ((int64_t)ix * ny + iy) * nz + iz;
 
                 real_t qx = mvx + A[0] * dpx + A[1] * dpy + A[2] * dpz;
                 real_t qy = mvy + A[3] * dpx + A[4] * dpy + A[5] * dpz;
@@ -1159,7 +1248,7 @@ extern "C" __global__ void mpm_g2p2g_kernel(
 #define MPM_TILE_MAX_CELLS 1024
 
 __device__ __forceinline__ void mpm_scatter_sparse_block(
-    bool active, int tid, int e, int G, int ny, int nz,
+    bool active, int tid, int e, int64_t G, int ny, int nz,
     int bx, int by, int bz,
     real_t fx, real_t fy, real_t fz, real_t dx,
     const real_t wx[3], const real_t wy[3], const real_t wz[3],
@@ -1227,7 +1316,7 @@ __device__ __forceinline__ void mpm_scatter_sparse_block(
             }
         }
         __syncthreads();
-        int gbase_tile = min_e * G;
+        int64_t gbase_tile = (int64_t)min_e * G;
         for (int t = tid; t < tile_vol; t += MPM_SPARSE_BLOCK) {
             float4 val = reinterpret_cast<float4*>(s_tile)[t];
             if (val.w > 0.0f) {
@@ -1235,15 +1324,15 @@ __device__ __forceinline__ void mpm_scatter_sparse_block(
                 int tmp = t / sz;
                 int ly = tmp % sy;
                 int lx = tmp / sy;
-                int g = ((ox0 + lx) * ny + (oy0 + ly)) * nz + (oz0 + lz);
-                int off4 = (gbase_tile + g) * 4;
+                int64_t g = (((int64_t)(ox0 + lx) * ny) + (oy0 + ly)) * nz + (oz0 + lz);
+                int64_t off4 = (gbase_tile + g) * 4;
                 float old_m = atomicAdd(grid_mv_dst + off4 + 3, val.w);
                 atomicAdd(grid_mv_dst + off4 + 0, val.x);
                 atomicAdd(grid_mv_dst + off4 + 1, val.y);
                 atomicAdd(grid_mv_dst + off4 + 2, val.z);
                 if (old_m == 0.0f) {
                     int slot = atomicAdd(active_count_dst + min_e, 1);
-                    if (slot < G) active_cells_dst[gbase_tile + slot] = g;
+                    if ((int64_t)slot < G) active_cells_dst[gbase_tile + slot] = (int)g;
                 }
             }
         }
@@ -1251,7 +1340,7 @@ __device__ __forceinline__ void mpm_scatter_sparse_block(
     }
 #endif
     if (!active) return;
-    int gbase = e * G;
+    int64_t gbase = (int64_t)e * G;
     #pragma unroll
     for (int di = 0; di < 3; ++di) {
         real_t dpx = ((real_t)di - fx) * dx;
@@ -1268,8 +1357,8 @@ __device__ __forceinline__ void mpm_scatter_sparse_block(
                 real_t wm = w * p_mass;
                 if (wm <= R(0.0)) continue;
                 int iz = bz + dk;
-                int g = (ix * ny + iy) * nz + iz;
-                int off4 = (gbase + g) * 4;
+                int64_t g = ((int64_t)ix * ny + iy) * nz + iz;
+                int64_t off4 = (gbase + g) * 4;
                 real_t qx = mvx + A[0] * dpx + A[1] * dpy + A[2] * dpz;
                 real_t qy = mvy + A[3] * dpx + A[4] * dpy + A[5] * dpz;
                 real_t qz = mvz + A[6] * dpx + A[7] * dpy + A[8] * dpz;
@@ -1279,7 +1368,7 @@ __device__ __forceinline__ void mpm_scatter_sparse_block(
                 atomic_add_real(grid_mv_dst + off4 + 2, w * qz);
                 if (old_m == R(0.0)) {
                     int slot = atomicAdd(active_count_dst + e, 1);
-                    if (slot < G) active_cells_dst[gbase + slot] = g;
+                    if ((int64_t)slot < G) active_cells_dst[gbase + slot] = (int)g;
                 }
             }
         }
@@ -1303,10 +1392,10 @@ extern "C" __global__ void mpm_p2g_sparse_kernel(
     int* __restrict__ active_count_dst,
     int* __restrict__ diag_counters
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    bool active = (idx < B * N);
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    bool active = (idx < (int64_t)B * N);
     int e = 0, bx = 0, by = 0, bz = 0;
-    int G = nx * ny * nz;
+    int64_t G = (int64_t)nx * ny * nz;
     real_t fx = R(0.0), fy = R(0.0), fz = R(0.0);
     real_t wx[3] = {R(0.0), R(0.0), R(0.0)};
     real_t wy[3] = {R(0.0), R(0.0), R(0.0)};
@@ -1315,9 +1404,9 @@ extern "C" __global__ void mpm_p2g_sparse_kernel(
     real_t mvx = R(0.0), mvy = R(0.0), mvz = R(0.0);
 
     if (active) {
-        e = idx / N;
-        int off3 = idx * 3;
-        int off9 = idx * 9;
+        e = (int)(idx / N);
+        int64_t off3 = idx * 3;
+        int64_t off9 = idx * 9;
         real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
         real_t vx = v[off3 + 0], vy = v[off3 + 1], vz = v[off3 + 2];
         const real_t* Cp = C + off9;
@@ -1383,10 +1472,10 @@ extern "C" __global__ void mpm_g2p2g_sparse_kernel(
     int* __restrict__ active_count_dst,
     int* __restrict__ diag_counters
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    bool active = (idx < B * N);
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    bool active = (idx < (int64_t)B * N);
     int e = 0, bx = 0, by = 0, bz = 0;
-    int G = nx * ny * nz;
+    int64_t G = (int64_t)nx * ny * nz;
     real_t fx = R(0.0), fy = R(0.0), fz = R(0.0);
     real_t wx[3] = {R(0.0), R(0.0), R(0.0)};
     real_t wy[3] = {R(0.0), R(0.0), R(0.0)};
@@ -1395,10 +1484,10 @@ extern "C" __global__ void mpm_g2p2g_sparse_kernel(
     real_t mvx = R(0.0), mvy = R(0.0), mvz = R(0.0);
 
     if (active) {
-        e = idx / N;
-        int off3 = idx * 3;
-        int off9 = idx * 9;
-        int gbase = e * G;
+        e = (int)(idx / N);
+        int64_t off3 = idx * 3;
+        int64_t off9 = idx * 9;
+        int64_t gbase = (int64_t)e * G;
         real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
         real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
         real_t gy = r_clamp((py - oy) * inv_dx, R(1.5), (real_t)ny - R(2.5));
@@ -1432,12 +1521,12 @@ extern "C" __global__ void mpm_g2p2g_sparse_kernel(
                     real_t dpz = ((real_t)dk - fz) * dx;
                     real_t w = wxy * wz[dk];
                     int iz = bz + dk;
-                    int cell_idx = gbase + (ix * ny + iy) * nz + iz;
+                    int64_t cell_idx = gbase + ((int64_t)ix * ny + iy) * nz + iz;
 #if !FG_USE_FP64
                     float4 gv4 = reinterpret_cast<const float4*>(grid_mv_src)[cell_idx];
                     real_t gv0 = gv4.x, gv1 = gv4.y, gv2 = gv4.z;
 #else
-                    int g4 = cell_idx * 4;
+                    int64_t g4 = cell_idx * 4;
                     real_t gv0 = grid_mv_src[g4 + 0], gv1 = grid_mv_src[g4 + 1], gv2 = grid_mv_src[g4 + 2];
 #endif
                     new_v[0] += w * gv0; new_v[1] += w * gv1; new_v[2] += w * gv2;
@@ -1536,21 +1625,21 @@ extern "C" __global__ void mpm_grid_update_and_clear_prev_kernel(
 ) {
     int e = blockIdx.y;
     if (e >= B) return;
-    int G = nx * ny * nz;
-    int gbase = e * G;
+    int64_t G = (int64_t)nx * ny * nz;
+    int64_t gbase = (int64_t)e * G;
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     int stride = gridDim.x * blockDim.x;
 
     // 1. Sparse clear previous grid buffer (active_count_prev itself is zeroed afterwards via memset graph node)
     if (grid_mv_prev != nullptr && active_cells_prev != nullptr && active_count_prev != nullptr) {
-        int c_prev = active_count_prev[e];
+        int64_t c_prev = active_count_prev[e];
         if (c_prev > G) c_prev = G;
-        for (int t = tid; t < c_prev; t += stride) {
-            int cell_idx = gbase + active_cells_prev[gbase + t];
+        for (int64_t t = tid; t < c_prev; t += stride) {
+            int64_t cell_idx = gbase + (uint32_t)active_cells_prev[gbase + t];
 #if !FG_USE_FP64
             reinterpret_cast<float4*>(grid_mv_prev)[cell_idx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #else
-            int o4 = cell_idx * 4;
+            int64_t o4 = cell_idx * 4;
             grid_mv_prev[o4 + 0] = R(0.0); grid_mv_prev[o4 + 1] = R(0.0);
             grid_mv_prev[o4 + 2] = R(0.0); grid_mv_prev[o4 + 3] = R(0.0);
 #endif
@@ -1559,7 +1648,7 @@ extern "C" __global__ void mpm_grid_update_and_clear_prev_kernel(
 
     // 2. Sparse grid update on active destination cells only
     if (grid_mv_dst == nullptr || active_cells_dst == nullptr || active_count_dst == nullptr) return;
-    int c_dst = active_count_dst[e];
+    int64_t c_dst = active_count_dst[e];
     if (c_dst > G) c_dst = G;
 
 #if FG_USE_FP64
@@ -1573,10 +1662,10 @@ extern "C" __global__ void mpm_grid_update_and_clear_prev_kernel(
     real_t r_node = R(0.5) * dx;
     bool has_bodies = (N_b > 0 || N_c > 0 || N_box > 0);
 
-    for (int t = tid; t < c_dst; t += stride) {
-        int g = active_cells_dst[gbase + t];
-        int cell_idx = gbase + g;
-        int off4 = cell_idx * 4;
+    for (int64_t t = tid; t < c_dst; t += stride) {
+        int64_t g = (int64_t)(uint32_t)active_cells_dst[gbase + t];
+        int64_t cell_idx = gbase + g;
+        int64_t off4 = cell_idx * 4;
         real_t m = grid_mv_dst[off4 + 3];
         if (m <= m_thresh) {
 #if !FG_USE_FP64
@@ -1740,11 +1829,11 @@ extern "C" __global__ void mpm_g2p_sparse_kernel(
     real_t* __restrict__ v,
     real_t* __restrict__ C
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * N) return;
-    int e = idx / N;
-    int off3 = idx * 3;
-    int off9 = idx * 9;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * N) return;
+    int64_t e = idx / N;
+    int64_t off3 = idx * 3;
+    int64_t off9 = idx * 9;
 
     real_t px = x[off3 + 0], py = x[off3 + 1], pz = x[off3 + 2];
     real_t gx = r_clamp((px - ox) * inv_dx, R(1.5), (real_t)nx - R(2.5));
@@ -1762,8 +1851,8 @@ extern "C" __global__ void mpm_g2p_sparse_kernel(
     real_t wy[3] = {R(0.5) * (R(1.5) - fy) * (R(1.5) - fy), R(0.75) - (fy - R(1.0)) * (fy - R(1.0)), R(0.5) * (fy - R(0.5)) * (fy - R(0.5))};
     real_t wz[3] = {R(0.5) * (R(1.5) - fz) * (R(1.5) - fz), R(0.75) - (fz - R(1.0)) * (fz - R(1.0)), R(0.5) * (fz - R(0.5)) * (fz - R(0.5))};
 
-    int G = nx * ny * nz;
-    int gbase = e * G;
+    int64_t G = (int64_t)nx * ny * nz;
+    int64_t gbase = e * G;
     real_t new_v[3] = {R(0.0), R(0.0), R(0.0)};
     real_t new_C[9] = {R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0), R(0.0)};
     real_t inv_dp = R(4.0) * inv_dx * inv_dx;
@@ -1782,12 +1871,12 @@ extern "C" __global__ void mpm_g2p_sparse_kernel(
                 real_t dpz = ((real_t)dk - fz) * dx;
                 real_t w = wxy * wz[dk];
                 int iz = bz + dk;
-                int cell_idx = gbase + (ix * ny + iy) * nz + iz;
+                int64_t cell_idx = gbase + ((int64_t)ix * ny + iy) * nz + iz;
 #if !FG_USE_FP64
                 float4 gv4 = reinterpret_cast<const float4*>(grid_mv_src)[cell_idx];
                 real_t gv0 = gv4.x, gv1 = gv4.y, gv2 = gv4.z;
 #else
-                int g4 = cell_idx * 4;
+                int64_t g4 = cell_idx * 4;
                 real_t gv0 = grid_mv_src[g4 + 0], gv1 = grid_mv_src[g4 + 1], gv2 = grid_mv_src[g4 + 2];
 #endif
                 new_v[0] += w * gv0; new_v[1] += w * gv1; new_v[2] += w * gv2;
@@ -1834,10 +1923,10 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
     real_t* __restrict__ body_wrench,
     int* __restrict__ diag_counters
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * N) return;
-    int e = idx / N;
-    int off3 = idx * 3;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * N) return;
+    int e = (int)(idx / N);
+    int64_t off3 = idx * 3;
 
     real_t nx_p = x[off3 + 0], ny_p = x[off3 + 1], nz_p = x[off3 + 2];
     if (box_aabb != nullptr) {
@@ -1930,7 +2019,25 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
         if (r_abs(pl[0]) < bh[0] && r_abs(pl[1]) < bh[1] && r_abs(pl[2]) < bh[2]) {
             bool inside_shape = true;
             real_t nl[3] = {R(0.0), R(0.0), R(0.0)};
-            if (bh[2] >= bh[0] && pl[2] < (-bh[2] + bh[0])) {
+            const bool is_sphere = (bh[0] > R(0.0))
+                && (r_abs(bh[0] - bh[1]) <= R(1e-6) * r_max(bh[0], R(1.0)))
+                && (r_abs(bh[0] - bh[2]) <= R(1e-6) * r_max(bh[0], R(1.0)));
+            if (is_sphere) {
+                real_t R_sph = bh[0];
+                real_t rho2 = pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2];
+                if (rho2 >= R_sph * R_sph) {
+                    inside_shape = false;
+                } else {
+                    real_t rho = r_sqrt(rho2);
+                    real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
+                    nl[0] = (rho > EPS_SAFE) ? (pl[0] * inv_r) : R(0.0);
+                    nl[1] = (rho > EPS_SAFE) ? (pl[1] * inv_r) : R(0.0);
+                    nl[2] = (rho > EPS_SAFE) ? (pl[2] * inv_r) : R(-1.0);
+                    pl[0] = (R_sph + R(1e-4)) * nl[0];
+                    pl[1] = (R_sph + R(1e-4)) * nl[1];
+                    pl[2] = (R_sph + R(1e-4)) * nl[2];
+                }
+            } else {
                 real_t R_arc = bh[0];
                 real_t z_ax = -bh[2] + R_arc;
                 real_t cx_s = R(0.0);
@@ -1941,7 +2048,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                 } else {
                     real_t d_tread = R_arc - rho;
                     real_t py_d = bh[1] - r_abs(pl[1]);
-                    if (d_tread <= py_d * R(1.5)) {
+                    if (d_tread <= py_d) {
                         real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
                         real_t rx_u = (rho > EPS_SAFE) ? (dx_c * inv_r) : R(0.0);
                         real_t rz_u = (rho > EPS_SAFE) ? (dz_c * inv_r) : R(-1.0);
@@ -1953,22 +2060,6 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                         pl[1] = sgn * (bh[1] + R(1e-4));
                         nl[1] = sgn;
                     }
-                }
-            } else {
-                real_t px_d = bh[0] - r_abs(pl[0]);
-                real_t py_d = bh[1] - r_abs(pl[1]);
-                real_t pz_d = pl[2] + bh[2];
-                if (py_d <= pz_d && py_d <= px_d) {
-                    real_t sgn = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[1] = sgn * (bh[1] + R(1e-4));
-                    nl[1] = sgn;
-                } else if (pz_d <= px_d) {
-                    pl[2] = -(bh[2] + R(1e-4));
-                    nl[2] = R(-1.0);
-                } else {
-                    real_t sgn = (pl[0] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[0] = sgn * (bh[0] + R(1e-4));
-                    nl[0] = sgn;
                 }
             }
             if (inside_shape) {
@@ -2012,26 +2103,32 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                     new_v[2] += dv[2];
                     atomic_inc_counter(diag_counters, 5);
                 }
+                // Velocity-impulse reaction (gated by apply_vel_fix) and positional angular-momentum
+                // reaction dL_pos = dx_push x (m * v_prev) (ALWAYS applied when particle is moved inside
+                // a dynamic owner, even when vn_rel >= 0 or did_step1 handled velocity).
                 if (has_owner && body_wrench != nullptr) {
                     int b_idx = e * N_b + owner;
                     real_t* wdst = body_wrench + b_idx * 6;
-                    real_t neg_F[3] = {
-                        -(p_mass * dv[0]) * inv_dt_w,
-                        -(p_mass * dv[1]) * inv_dt_w,
-                        -(p_mass * dv[2]) * inv_dt_w
-                    };
-                    real_t tau_imp[3];
-                    cross3(r_cp, neg_F, tau_imp);
                     real_t dx_push[3] = {nx_p - x_prev[0], ny_p - x_prev[1], nz_p - x_prev[2]};
                     real_t p_prev[3] = {p_mass * v_prev[0], p_mass * v_prev[1], p_mass * v_prev[2]};
                     real_t dL_pos[3];
                     cross3(dx_push, p_prev, dL_pos);
                     real_t neg_T[3] = {
-                        tau_imp[0] - dL_pos[0] * inv_dt_w,
-                        tau_imp[1] - dL_pos[1] * inv_dt_w,
-                        tau_imp[2] - dL_pos[2] * inv_dt_w
+                        -dL_pos[0] * inv_dt_w,
+                        -dL_pos[1] * inv_dt_w,
+                        -dL_pos[2] * inv_dt_w
                     };
                     if (apply_vel_fix) {
+                        real_t neg_F[3] = {
+                            -(p_mass * dv[0]) * inv_dt_w,
+                            -(p_mass * dv[1]) * inv_dt_w,
+                            -(p_mass * dv[2]) * inv_dt_w
+                        };
+                        real_t tau_imp[3];
+                        cross3(r_cp, neg_F, tau_imp);
+                        neg_T[0] += tau_imp[0];
+                        neg_T[1] += tau_imp[1];
+                        neg_T[2] += tau_imp[2];
                         atomic_add_real(wdst + 0, neg_F[0]);
                         atomic_add_real(wdst + 1, neg_F[1]);
                         atomic_add_real(wdst + 2, neg_F[2]);
@@ -2077,10 +2174,10 @@ extern "C" __global__ void mpm_strip_capsule_contact_kernel(
     real_t* __restrict__ body_wrench,
     int* __restrict__ diag_counters
 ) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= B * N) return;
-    int e = idx / N;
-    int off3 = idx * 3;
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= (int64_t)B * N) return;
+    int e = (int)(idx / N);
+    int64_t off3 = idx * 3;
 
     real_t nx_p = x[off3 + 0], ny_p = x[off3 + 1], nz_p = x[off3 + 2];
     if (strip_aabb != nullptr) {
@@ -2096,7 +2193,7 @@ extern "C" __global__ void mpm_strip_capsule_contact_kernel(
     real_t inv_pm = R(1.0) / r_max(p_mass, EPS_SAFE);
     real_t inv_dt_w = R(1.0) / r_max(dt_wrench, R(1e-12));
     real_t v_cfl = R(0.45) * dx / r_max(dt_sub, R(1e-9));
-    real_t r_p_strip = R(0.25) * dx;
+    real_t r_p_strip = R(0.12) * dx;
     bool touched = false;
 
     for (int c = 0; c < N_sc; ++c) {
@@ -2135,7 +2232,7 @@ extern "C" __global__ void mpm_strip_capsule_contact_kernel(
         } else {
             n[0] = R(0.0); n[1] = R(0.0); n[2] = R(-1.0);
         }
-        real_t pen = r_sum - dist;
+        real_t pen = r_min(r_sum - dist, r_sum);
         real_t u = sc_u0[c] + u_seg * (sc_u1[c] - sc_u0[c]);
         real_t wa = R(1.0) - u;
         real_t wb = u;

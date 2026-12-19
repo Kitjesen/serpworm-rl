@@ -32,12 +32,12 @@ import numpy as np
 import torch
 
 from flexgraph.continuum.soft_fem_gpu import (
-    _build_continuum_preamble,
     _compile_continuum_module,
     _ptr,
 )
 from flexgraph.gpu_nvrtc import is_gpu_nvrtc_available
-from flexgraph.sdf_world import ComposableSDFWorld, GridHeightFieldSDF
+from flexgraph.sdf_world import GridHeightFieldSDF
+from flexgraph.shared_kernels import load_kernel_source
 
 __all__ = [
     'TERRAMECH_PRESETS',
@@ -192,527 +192,10 @@ def _resolve_material(material: TerramechMaterialCfg | str) -> TerramechMaterial
 
 
 def _generate_terramech_cuda_source(use_fp64: bool) -> str:
-    preamble, _ = _build_continuum_preamble(ComposableSDFWorld(primitives=[]), use_fp64)
-    body = r"""
-#if FG_USE_FP64
-#define tm_floor(x) floor(x)
-#else
-#define tm_floor(x) floorf(x)
-#endif
-
-__device__ __forceinline__ real_t atomic_min_delta_real(real_t* addr, real_t target) {
-#if FG_USE_FP64
-    unsigned long long* addr_u = (unsigned long long*)addr;
-    unsigned long long old_u = *(const volatile unsigned long long*)addr_u;
-    unsigned long long assumed;
-    real_t old_v;
-    do {
-        assumed = old_u;
-        old_v = __longlong_as_double(assumed);
-        if (!(target < old_v)) return R(0.0);
-        old_u = atomicCAS(addr_u, assumed, (unsigned long long)__double_as_longlong(target));
-    } while (assumed != old_u);
-    return target - old_v;
-#else
-    unsigned int* addr_u = (unsigned int*)addr;
-    unsigned int old_u = *(const volatile unsigned int*)addr_u;
-    unsigned int assumed;
-    real_t old_v;
-    do {
-        assumed = old_u;
-        old_v = __int_as_float((int)assumed);
-        if (!(target < old_v)) return R(0.0);
-        old_u = atomicCAS(addr_u, assumed, (unsigned int)__float_as_int(target));
-    } while (assumed != old_u);
-    return target - old_v;
-#endif
-}
-
-__device__ __forceinline__ real_t tm_bilinear(
-    const real_t* __restrict__ grid,
-    int nx, int ny,
-    real_t fx, real_t fy
-) {
-    int ix = (int)tm_floor(fx);
-    if (ix < 0) ix = 0;
-    if (ix > nx - 2) ix = nx - 2;
-    int iy = (int)tm_floor(fy);
-    if (iy < 0) iy = 0;
-    if (iy > ny - 2) iy = ny - 2;
-    real_t tx = fx - (real_t)ix;
-    real_t ty = fy - (real_t)iy;
-    real_t h00 = grid[ix * ny + iy];
-    real_t h10 = grid[(ix + 1) * ny + iy];
-    real_t h01 = grid[ix * ny + (iy + 1)];
-    real_t h11 = grid[(ix + 1) * ny + (iy + 1)];
-    return (R(1.0) - tx) * (R(1.0) - ty) * h00
-         + tx * (R(1.0) - ty) * h10
-         + (R(1.0) - tx) * ty * h01
-         + tx * ty * h11;
-}
-
-__device__ __forceinline__ void tm_sample_components(
-    const real_t* __restrict__ base_e,
-    const real_t* __restrict__ rut_e,
-    const real_t* __restrict__ rim_e,
-    int nx, int ny,
-    real_t x0, real_t y0, real_t inv_span_x, real_t inv_span_y,
-    real_t px, real_t py,
-    real_t& z_base, real_t& rut_val, real_t& rim_val
-) {
-    real_t fx = r_clamp((px - x0) * inv_span_x, R(0.0), R(1.0)) * (real_t)(nx - 1);
-    real_t fy = r_clamp((py - y0) * inv_span_y, R(0.0), R(1.0)) * (real_t)(ny - 1);
-    z_base = tm_bilinear(base_e, nx, ny, fx, fy);
-    rut_val = tm_bilinear(rut_e, nx, ny, fx, fy);
-    rim_val = tm_bilinear(rim_e, nx, ny, fx, fy);
-}
-
-__device__ __forceinline__ real_t tm_eval_z_eff(
-    const real_t* __restrict__ base_e,
-    const real_t* __restrict__ rut_e,
-    const real_t* __restrict__ rim_e,
-    int nx, int ny,
-    real_t x0, real_t y0, real_t inv_span_x, real_t inv_span_y,
-    real_t px, real_t py
-) {
-    real_t zb, ru, ri;
-    tm_sample_components(base_e, rut_e, rim_e, nx, ny, x0, y0, inv_span_x, inv_span_y, px, py, zb, ru, ri);
-    return zb + ru + ri;
-}
-
-// Kernel 1: Batched Terramechanics Contact Force + Bekker-Wong Rut + Rim Deposition
-extern "C" __global__ void terramech_contact_kernel(
-    int B, int M, int Nx, int Ny,
-    int base_batched,
-    int update_terrain,
-    int has_r_arr, int r_batched,
-    int has_w_arr, int w_batched,
-    int has_mu_arr, int mu_batched,
-    int has_fwd,
-    real_t x0, real_t x1, real_t y0, real_t y1, real_t dx, real_t dy,
-    real_t dt,
-    real_t r_scalar, real_t w_scalar,
-    real_t k_c, real_t k_phi, real_t n_exp, real_t k_unload, real_t k_slip_sink,
-    real_t cohesion_pa, real_t tan_phi, real_t k_shear_m,
-    real_t mu_fwd_def, real_t mu_rev_def, real_t mu_lat_def,
-    real_t k_bulldoze, real_t damping_ns_m3, real_t rim_fraction,
-    real_t rho_soil, real_t gravity, real_t rankine_kp,
-    real_t max_rut_depth, real_t j_decay_hz, real_t v_stick,
-    const real_t* __restrict__ base_h,
-    const real_t* __restrict__ pos_w,
-    const real_t* __restrict__ vel_w,
-    const real_t* __restrict__ fwd_w,
-    const real_t* __restrict__ r_arr,
-    const real_t* __restrict__ w_arr,
-    const real_t* __restrict__ mu_arr,
-    real_t* __restrict__ rut_grid,
-    real_t* __restrict__ rim_grid,
-    real_t* __restrict__ slip_j,
-    real_t* __restrict__ out_force,
-    real_t* __restrict__ out_normal,
-    real_t* __restrict__ out_pen,
-    real_t* __restrict__ out_sink,
-    real_t* __restrict__ out_fn,
-    real_t* __restrict__ out_tau,
-    uint8_t* __restrict__ out_active
-) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= B * M) return;
-
-    int e = tid / M;
-    int m = tid - e * M;
-    int grid_stride = Nx * Ny;
-
-    const real_t* base_e = base_batched ? (base_h + (size_t)e * grid_stride) : base_h;
-    real_t* rut_e = rut_grid + (size_t)e * grid_stride;
-    real_t* rim_e = rim_grid + (size_t)e * grid_stride;
-
-    real_t px = pos_w[(size_t)tid * 3 + 0];
-    real_t py = pos_w[(size_t)tid * 3 + 1];
-    real_t pz = pos_w[(size_t)tid * 3 + 2];
-
-    real_t v[3] = {
-        vel_w[(size_t)tid * 3 + 0],
-        vel_w[(size_t)tid * 3 + 1],
-        vel_w[(size_t)tid * 3 + 2]
-    };
-
-    real_t r_p = has_r_arr ? r_arr[r_batched ? tid : m] : r_scalar;
-    real_t w_p = has_w_arr ? w_arr[w_batched ? tid : m] : w_scalar;
-    r_p = r_max(r_p, R(1e-4));
-    w_p = r_max(w_p, R(1e-4));
-
-    real_t inv_span_x = R(1.0) / r_max(x1 - x0, R(1e-12));
-    real_t inv_span_y = R(1.0) / r_max(y1 - y0, R(1e-12));
-
-    real_t z_base, rut_val, rim_val;
-    tm_sample_components(base_e, rut_e, rim_e, Nx, Ny, x0, y0, inv_span_x, inv_span_y, px, py, z_base, rut_val, rim_val);
-
-    // Central-difference terrain normal on effective heightfield z_eff = base + rut + rim
-    real_t hx_step = R(0.25) * dx;
-    real_t hy_step = R(0.25) * dy;
-    real_t xm = r_max(x0, px - hx_step);
-    real_t xp = r_min(x1, px + hx_step);
-    real_t ym = r_max(y0, py - hy_step);
-    real_t yp = r_min(y1, py + hy_step);
-    real_t dz_dx = R(0.0);
-    real_t dz_dy = R(0.0);
-    if (px >= x0 && px <= x1 && (xp - xm) > R(1e-9)) {
-        real_t z_xp = tm_eval_z_eff(base_e, rut_e, rim_e, Nx, Ny, x0, y0, inv_span_x, inv_span_y, xp, py);
-        real_t z_xm = tm_eval_z_eff(base_e, rut_e, rim_e, Nx, Ny, x0, y0, inv_span_x, inv_span_y, xm, py);
-        dz_dx = (z_xp - z_xm) / (xp - xm);
-    }
-    if (py >= y0 && py <= y1 && (yp - ym) > R(1e-9)) {
-        real_t z_yp = tm_eval_z_eff(base_e, rut_e, rim_e, Nx, Ny, x0, y0, inv_span_x, inv_span_y, px, yp);
-        real_t z_ym = tm_eval_z_eff(base_e, rut_e, rim_e, Nx, Ny, x0, y0, inv_span_x, inv_span_y, px, ym);
-        dz_dy = (z_yp - z_ym) / (yp - ym);
-    }
-    real_t inv_n = R(1.0) / r_sqrt(R(1.0) + dz_dx * dz_dx + dz_dy * dz_dy);
-    real_t n_w[3] = {-dz_dx * inv_n, -dz_dy * inv_n, inv_n};
-
-    out_normal[(size_t)tid * 3 + 0] = n_w[0];
-    out_normal[(size_t)tid * 3 + 1] = n_w[1];
-    out_normal[(size_t)tid * 3 + 2] = n_w[2];
-
-    real_t rut_prev = r_max(-rut_val, R(0.0));
-    real_t z_ref = z_base + rim_val;
-    real_t z_surf = z_ref - rut_prev;
-    real_t z_bot = pz - r_p;
-    real_t dz = z_surf - z_bot;
-
-    real_t j_old = slip_j[tid];
-    real_t decay = r_exp(-r_max(j_decay_hz, R(0.0)) * r_max(dt, R(0.0)));
-
-    if (!r_isfinite(dz) || dz <= R(0.0)) {
-        slip_j[tid] = j_old * decay;
-        out_force[(size_t)tid * 3 + 0] = R(0.0);
-        out_force[(size_t)tid * 3 + 1] = R(0.0);
-        out_force[(size_t)tid * 3 + 2] = R(0.0);
-        out_pen[tid] = R(0.0);
-        out_sink[tid] = R(0.0);
-        out_fn[tid] = R(0.0);
-        out_tau[tid] = R(0.0);
-        out_active[tid] = 0;
-        return;
-    }
-
-    real_t z_tot = r_max(z_ref - z_bot, R(0.0));
-    real_t r_eff_min = r_min(r_p, w_p);
-    real_t b_w = r_max(R(2.0) * r_eff_min, R(1e-3));
-    real_t A_c = r_max(R(3.14159265358979323846) * r_p * r_eff_min, R(1e-5));
-
-    real_t k_eq = k_c / b_w + k_phi;
-    real_t p_plas = k_eq * r_pow(r_max(z_tot, R(1e-9)), n_exp);
-    real_t p_elast = k_unload * dz;
-    real_t p_el_pl = (p_elast < p_plas) ? p_elast : p_plas;
-
-    real_t vn = dot3(v, n_w);
-    real_t p_tot = r_max(R(0.0), p_el_pl - damping_ns_m3 * vn);
-    real_t F_n = p_tot * A_c;
-
-    if (F_n <= R(0.0)) {
-        slip_j[tid] = j_old * decay;
-        out_force[(size_t)tid * 3 + 0] = R(0.0);
-        out_force[(size_t)tid * 3 + 1] = R(0.0);
-        out_force[(size_t)tid * 3 + 2] = R(0.0);
-        out_pen[tid] = dz;
-        out_sink[tid] = z_tot;
-        out_fn[tid] = R(0.0);
-        out_tau[tid] = R(0.0);
-        out_active[tid] = 0;
-        return;
-    }
-
-    real_t v_tan[3] = {v[0] - vn * n_w[0], v[1] - vn * n_w[1], v[2] - vn * n_w[2]};
-    real_t v_tan_mag = norm3(v_tan);
-    real_t j_new = j_old + v_tan_mag * r_max(dt, R(0.0));
-    slip_j[tid] = j_new;
-
-    real_t jh_fac = R(1.0) - r_exp(-j_new / r_max(k_shear_m, R(1e-6)));
-    real_t tau_jh = (cohesion_pa + p_tot * tan_phi) * jh_fac;
-
-    real_t F_t[3] = {R(0.0), R(0.0), R(0.0)};
-    if (v_tan_mag > R(1e-12)) {
-        real_t fwd[3] = {R(1.0), R(0.0), R(0.0)};
-        if (has_fwd && fwd_w != nullptr) {
-            fwd[0] = fwd_w[(size_t)tid * 3 + 0];
-            fwd[1] = fwd_w[(size_t)tid * 3 + 1];
-            fwd[2] = fwd_w[(size_t)tid * 3 + 2];
-        }
-        real_t f_dot_n = dot3(fwd, n_w);
-        real_t t1_raw[3] = {
-            fwd[0] - f_dot_n * n_w[0],
-            fwd[1] - f_dot_n * n_w[1],
-            fwd[2] - f_dot_n * n_w[2]
-        };
-        real_t t1_n = norm3(t1_raw);
-        real_t t1[3];
-        if (t1_n > R(1e-5)) {
-            real_t inv_t1 = R(1.0) / t1_n;
-            t1[0] = t1_raw[0] * inv_t1;
-            t1[1] = t1_raw[1] * inv_t1;
-            t1[2] = t1_raw[2] * inv_t1;
-        } else {
-            real_t alt[3] = {R(0.0), R(0.0), R(0.0)};
-            if (r_abs(n_w[0]) < R(0.9)) alt[0] = R(1.0); else alt[1] = R(1.0);
-            real_t cr[3];
-            cross3(n_w, alt, cr);
-            unit3(cr, t1);
-        }
-        real_t t2[3];
-        cross3(n_w, t1, t2);
-
-        real_t mu_fwd = mu_fwd_def, mu_rev = mu_rev_def, mu_lat = mu_lat_def;
-        if (has_mu_arr && mu_arr != nullptr) {
-            int mu_off = (mu_batched ? tid : m) * 3;
-            mu_fwd = mu_arr[mu_off + 0];
-            mu_rev = mu_arr[mu_off + 1];
-            mu_lat = mu_arr[mu_off + 2];
-        }
-
-        real_t v1 = dot3(v_tan, t1);
-        real_t v2 = dot3(v_tan, t2);
-        real_t inv_vt = R(1.0) / v_tan_mag;
-        real_t u1 = v1 * inv_vt;
-        real_t u2 = v2 * inv_vt;
-
-        real_t vs_safe = r_max(v_stick, R(1e-6));
-        real_t w_fwd = R(0.5) * (R(1.0) + r_tanh(v1 / vs_safe));
-        real_t mu_long = r_max(mu_rev + (mu_fwd - mu_rev) * w_fwd, R(0.0));
-        real_t mu_lat_safe = r_max(mu_lat, R(0.0));
-        real_t denom_ell = r_hypot(u1 * mu_lat_safe, u2 * mu_long);
-        real_t mu_dir = (denom_ell > R(1e-12)) ? ((mu_long * mu_lat_safe) / denom_ell) : R(0.0);
-
-        real_t stick_fac = r_tanh(v_tan_mag / vs_safe);
-        real_t F_shear = stick_fac * mu_dir * tau_jh * A_c;
-
-        real_t F_bul = R(0.0);
-        if (k_bulldoze > R(0.0)) {
-            real_t px_ah = px + r_p * (v_tan[0] * inv_vt);
-            real_t py_ah = py + r_p * (v_tan[1] * inv_vt);
-            real_t z_ah = tm_eval_z_eff(
-                base_e, rut_e, rim_e, Nx, Ny, x0, y0, inv_span_x, inv_span_y, px_ah, py_ah
-            );
-            real_t h_berm = r_max(z_ah - z_bot, R(0.0));
-            F_bul = stick_fac * k_bulldoze * R(0.5) * rho_soil * gravity * rankine_kp * w_p * h_berm * h_berm;
-        }
-
-        real_t f_t_mag = F_shear + F_bul;
-        F_t[0] = -f_t_mag * (v_tan[0] * inv_vt);
-        F_t[1] = -f_t_mag * (v_tan[1] * inv_vt);
-        F_t[2] = -f_t_mag * (v_tan[2] * inv_vt);
-    }
-
-    out_force[(size_t)tid * 3 + 0] = F_n * n_w[0] + F_t[0];
-    out_force[(size_t)tid * 3 + 1] = F_n * n_w[1] + F_t[1];
-    out_force[(size_t)tid * 3 + 2] = F_n * n_w[2] + F_t[2];
-    out_pen[tid] = dz;
-    out_sink[tid] = z_tot;
-    out_fn[tid] = F_n;
-    out_tau[tid] = tau_jh;
-    out_active[tid] = 1;
-
-    // Exact volume-conserving rut excavation + perimeter rim berm deposition
-    real_t r_plas = r_max(R(0.0), z_tot - p_plas / r_max(k_unload, R(1.0)));
-    real_t r_slip = (k_slip_sink > R(0.0) && v_tan_mag > R(0.0))
-                    ? (k_slip_sink * v_tan_mag * r_max(dt, R(0.0)))
-                    : R(0.0);
-    real_t r_target = r_min(max_rut_depth, r_max(r_plas, rut_prev) + r_slip);
-
-    if (update_terrain && r_target > R(1e-12) &&
-        px >= x0 - dx && px <= x1 + dx && py >= y0 - dy && py <= y1 + dy) {
-        real_t px_c = r_clamp(px, x0, x1);
-        real_t py_c = r_clamp(py, y0, y1);
-        real_t r_dep = r_max(r_p, R(1.3) * r_hypot(dx, dy));
-        real_t r_core = R(0.6) * r_dep;
-        real_t r_rim_out = r_dep + r_max(R(1.5) * r_max(dx, dy), r_p);
-
-        real_t r_dep2 = r_dep * r_dep;
-        real_t r_rim_out2 = r_rim_out * r_rim_out;
-        real_t inv_dx = R(1.0) / r_max(dx, R(1e-9));
-        real_t inv_dy = R(1.0) / r_max(dy, R(1e-9));
-
-        int ix_r0 = (int)tm_floor((px_c - r_rim_out - x0) * inv_dx);
-        int ix_r1 = (int)tm_floor((px_c + r_rim_out - x0) * inv_dx) + 1;
-        int iy_r0 = (int)tm_floor((py_c - r_rim_out - y0) * inv_dy);
-        int iy_r1 = (int)tm_floor((py_c + r_rim_out - y0) * inv_dy) + 1;
-        if (ix_r0 < 0) ix_r0 = 0;
-        if (ix_r1 >= Nx) ix_r1 = Nx - 1;
-        if (iy_r0 < 0) iy_r0 = 0;
-        if (iy_r1 >= Ny) iy_r1 = Ny - 1;
-
-        int n_rim = 0;
-        for (int ix = ix_r0; ix <= ix_r1; ++ix) {
-            real_t dxc = (x0 + (real_t)ix * dx) - px_c;
-            for (int iy = iy_r0; iy <= iy_r1; ++iy) {
-                real_t dyc = (y0 + (real_t)iy * dy) - py_c;
-                real_t d2 = dxc * dxc + dyc * dyc;
-                if (d2 > r_dep2 && d2 <= r_rim_out2) {
-                    ++n_rim;
-                }
-            }
-        }
-        if (n_rim <= 0) return;
-
-        int ix_d0 = (int)tm_floor((px_c - r_dep - x0) * inv_dx);
-        int ix_d1 = (int)tm_floor((px_c + r_dep - x0) * inv_dx) + 1;
-        int iy_d0 = (int)tm_floor((py_c - r_dep - y0) * inv_dy);
-        int iy_d1 = (int)tm_floor((py_c + r_dep - y0) * inv_dy) + 1;
-        if (ix_d0 < 0) ix_d0 = 0;
-        if (ix_d1 >= Nx) ix_d1 = Nx - 1;
-        if (iy_d0 < 0) iy_d0 = 0;
-        if (iy_d1 >= Ny) iy_d1 = Ny - 1;
-
-        real_t dH_total = R(0.0);
-        for (int ix = ix_d0; ix <= ix_d1; ++ix) {
-            real_t dxc = (x0 + (real_t)ix * dx) - px_c;
-            for (int iy = iy_d0; iy <= iy_d1; ++iy) {
-                real_t dyc = (y0 + (real_t)iy * dy) - py_c;
-                real_t d2 = dxc * dxc + dyc * dyc;
-                if (d2 <= r_dep2) {
-                    real_t d = r_sqrt(d2);
-                    real_t w = R(1.0);
-                    if (d > r_core) {
-                        real_t s = (d - r_core) / r_max(r_dep - r_core, R(1e-9));
-                        w = R(1.0) - s * s * (R(3.0) - R(2.0) * s);
-                    }
-                    real_t target = -r_target * w;
-                    real_t delta = atomic_min_delta_real(rut_e + ix * Ny + iy, target);
-                    dH_total += -delta;
-                }
-            }
-        }
-
-        if (dH_total > R(0.0) && rim_fraction > R(0.0)) {
-            real_t add_rim = rim_fraction * dH_total / (real_t)n_rim;
-            for (int ix = ix_r0; ix <= ix_r1; ++ix) {
-                real_t dxc = (x0 + (real_t)ix * dx) - px_c;
-                for (int iy = iy_r0; iy <= iy_r1; ++iy) {
-                    real_t dyc = (y0 + (real_t)iy * dy) - py_c;
-                    real_t d2 = dxc * dxc + dyc * dyc;
-                    if (d2 > r_dep2 && d2 <= r_rim_out2) {
-                        atomic_add_real(rim_e + ix * Ny + iy, add_rim);
-                    }
-                }
-            }
-        }
-    }
-}
-
-__device__ __forceinline__ void tm_apply_height_delta(
-    real_t& rut_val, real_t& rim_val, real_t dh_signed
-) {
-    // dh_signed > 0 adds material (fills rut up to 0 first, then builds rim >= 0).
-    // dh_signed < 0 removes material (erodes rim down to 0 first, then deepens rut <= 0).
-    if (dh_signed > R(0.0)) {
-        real_t fill = r_min(r_max(-rut_val, R(0.0)), dh_signed);
-        rut_val += fill;
-        rim_val += (dh_signed - fill);
-    } else if (dh_signed < R(0.0)) {
-        real_t rem = -dh_signed;
-        real_t take = r_min(r_max(rim_val, R(0.0)), rem);
-        rim_val -= take;
-        rut_val -= (rem - take);
-    }
-}
-
-// Kernel 2: Race-Free 8-Pass Pairwise Checkerboard Angle-of-Repose Avalanche Slumping
-extern "C" __global__ void terramech_avalanche_kernel(
-    int B, int Nx, int Ny,
-    int pass_id,
-    int n_pairs_x, int n_pairs_y,
-    int base_batched,
-    int erodible_base,
-    real_t ds_tan_phi,
-    real_t slump_rate,
-    real_t max_rut_depth,
-    const real_t* __restrict__ base_h,
-    real_t* __restrict__ rut_grid,
-    real_t* __restrict__ rim_grid
-) {
-    int n_pairs = n_pairs_x * n_pairs_y;
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= B * n_pairs) return;
-
-    int e = tid / n_pairs;
-    int pidx = tid - e * n_pairs;
-    int px_i = pidx / n_pairs_y;
-    int py_i = pidx - px_i * n_pairs_y;
-
-    int ux, uy, vx, vy;
-    if (pass_id == 0) {
-        ux = 2 * px_i; uy = py_i; vx = ux + 1; vy = uy;
-    } else if (pass_id == 1) {
-        ux = 2 * px_i + 1; uy = py_i; vx = ux + 1; vy = uy;
-    } else if (pass_id == 2) {
-        ux = px_i; uy = 2 * py_i; vx = ux; vy = uy + 1;
-    } else if (pass_id == 3) {
-        ux = px_i; uy = 2 * py_i + 1; vx = ux; vy = uy + 1;
-    } else if (pass_id == 4) {
-        ux = 2 * px_i; uy = py_i; vx = ux + 1; vy = uy + 1;
-    } else if (pass_id == 5) {
-        ux = 2 * px_i + 1; uy = py_i; vx = ux + 1; vy = uy + 1;
-    } else if (pass_id == 6) {
-        ux = 2 * px_i; uy = py_i + 1; vx = ux + 1; vy = uy - 1;
-    } else {
-        ux = 2 * px_i + 1; uy = py_i + 1; vx = ux + 1; vy = uy - 1;
-    }
-
-    int grid_stride = Nx * Ny;
-    int u_off = ux * Ny + uy;
-    int v_off = vx * Ny + vy;
-    const real_t* base_e = base_batched ? (base_h + (size_t)e * grid_stride) : base_h;
-    real_t* rut_e = rut_grid + (size_t)e * grid_stride;
-    real_t* rim_e = rim_grid + (size_t)e * grid_stride;
-
-    real_t rut_u = rut_e[u_off];
-    real_t rim_u = rim_e[u_off];
-    real_t rut_v = rut_e[v_off];
-    real_t rim_v = rim_e[v_off];
-
-    real_t z_u = base_e[u_off] + rut_u + rim_u;
-    real_t z_v = base_e[v_off] + rut_v + rim_v;
-    real_t dh = z_u - z_v;
-    real_t abs_dh = r_abs(dh);
-    if (abs_dh <= ds_tan_phi) return;
-
-    real_t sr = r_clamp(slump_rate, R(0.0), R(1.0));
-    real_t df = sr * R(0.5) * (abs_dh - ds_tan_phi);
-    if (df <= R(0.0)) return;
-
-    if (dh > R(0.0)) {
-        // Flow u -> v
-        if (!erodible_base) {
-            real_t avail = r_max(rim_u, R(0.0));
-            df = r_min(df, avail);
-        } else {
-            real_t avail = r_max(rim_u, R(0.0)) + r_max(max_rut_depth + rut_u, R(0.0));
-            df = r_min(df, avail);
-        }
-        if (df <= R(0.0)) return;
-        tm_apply_height_delta(rut_u, rim_u, -df);
-        tm_apply_height_delta(rut_v, rim_v, df);
-    } else {
-        // Flow v -> u
-        if (!erodible_base) {
-            real_t avail = r_max(rim_v, R(0.0));
-            df = r_min(df, avail);
-        } else {
-            real_t avail = r_max(rim_v, R(0.0)) + r_max(max_rut_depth + rut_v, R(0.0));
-            df = r_min(df, avail);
-        }
-        if (df <= R(0.0)) return;
-        tm_apply_height_delta(rut_v, rim_v, -df);
-        tm_apply_height_delta(rut_u, rim_u, df);
-    }
-
-    rut_e[u_off] = rut_u;
-    rim_e[u_off] = rim_u;
-    rut_e[v_off] = rut_v;
-    rim_e[v_off] = rim_v;
-}
-"""
-    return preamble + body
+    return (
+        f'#define FG_USE_FP64 {1 if use_fp64 else 0}\n'
+        + load_kernel_source('wave_terramech.cu')
+    )
 
 
 class GpuDeformableTerrain:
@@ -807,17 +290,25 @@ class GpuDeformableTerrain:
 
         m_init = 0 if max_contacts is None else max(0, int(max_contacts))
         self.slip_j = torch.zeros((self.batch, m_init), device=self.device, dtype=self.dtype)
+        self._rut_targets = torch.zeros((self.batch, m_init), device=self.device, dtype=self.dtype)
 
         use_fp64 = self.dtype == torch.float64
         src = _generate_terramech_cuda_source(use_fp64)
         self._mod = _compile_continuum_module(
             src,
-            'fg_terramech_hf_v1',
+            'fg_terramech_hf_v2',
             use_fp64=use_fp64,
-            kernel_names=('terramech_contact_kernel', 'terramech_avalanche_kernel'),
+            device=self.device,
+            kernel_names=(
+                'terramech_contact_kernel',
+                'terramech_update_terrain_kernel',
+                'terramech_avalanche_kernel',
+            ),
         )
         self._c_scalar = ctypes.c_double if use_fp64 else ctypes.c_float
         self._avalanche_iter_parity = 0
+        self._avalanche_graph_fwd: torch.cuda.CUDAGraph | None = None
+        self._avalanche_graph_rev: torch.cuda.CUDAGraph | None = None
 
     @classmethod
     def from_grid_heightfield(
@@ -870,6 +361,9 @@ class GpuDeformableTerrain:
             return 0, 0, float(val), None
         t = torch.as_tensor(val, device=self.device, dtype=self.dtype)
         if t.ndim == 0:
+            if t.is_cuda:
+                # Keep 0-D CUDA scalars on device to avoid D2H .item() sync during CUDA Graph capture.
+                return 1, 0, 0.0, t.reshape(1).expand(m).contiguous()
             return 0, 0, float(t.item()), None
         if t.ndim == 1:
             if int(t.shape[0]) != m:
@@ -940,6 +434,10 @@ class GpuDeformableTerrain:
             if self.slip_j.shape != (self.batch, M):
                 self.slip_j = torch.zeros((self.batch, M), device=self.device, dtype=self.dtype)
             j_buf = self.slip_j
+
+        if self._rut_targets.shape != (self.batch, M):
+            self._rut_targets = torch.zeros((self.batch, M), device=self.device, dtype=self.dtype)
+        rut_targets_buf = self._rut_targets
 
         out_force = torch.empty((self.batch, M, 3), device=self.device, dtype=self.dtype)
         out_normal = torch.empty((self.batch, M, 3), device=self.device, dtype=self.dtype)
@@ -1017,6 +515,7 @@ class GpuDeformableTerrain:
             _ptr(out_fn),
             _ptr(out_tau),
             _ptr(out_active_u8),
+            _ptr(rut_targets_buf),
         ]
         if M > 0:
             self._mod.launch(
@@ -1025,6 +524,34 @@ class GpuDeformableTerrain:
                 (self.BLOCK_THREADS, 1, 1),
                 args,
             )
+            if update_terrain:
+                update_args = [
+                    ctypes.c_int(self.batch),
+                    ctypes.c_int(M),
+                    ctypes.c_int(self.nx),
+                    ctypes.c_int(self.ny),
+                    ctypes.c_int(has_r),
+                    ctypes.c_int(r_batched),
+                    cs(self.x_range[0]),
+                    cs(self.x_range[1]),
+                    cs(self.y_range[0]),
+                    cs(self.y_range[1]),
+                    cs(self.dx),
+                    cs(self.dy),
+                    cs(r_scalar),
+                    cs(cfg.rim_fraction),
+                    _ptr(pos_t),
+                    _ptr(r_t),
+                    _ptr(rut_targets_buf),
+                    _ptr(self.rut_grid),
+                    _ptr(self.rim_grid),
+                ]
+                self._mod.launch(
+                    'terramech_update_terrain_kernel',
+                    (n_blocks, 1, 1),
+                    (self.BLOCK_THREADS, 1, 1),
+                    update_args,
+                )
 
         if int(avalanche_iters) > 0:
             self.relax_avalanche(int(avalanche_iters))
@@ -1040,11 +567,7 @@ class GpuDeformableTerrain:
             in_contact=out_active_u8.bool(),
         )
 
-    def relax_avalanche(self, n_iters: int = 1) -> None:
-        """Relax slopes exceeding angle of repose ``tan(phi_deg)`` while conserving ``sum(rut + rim)``."""
-        iters = int(n_iters)
-        if iters <= 0:
-            return
+    def _build_avalanche_launches(self) -> tuple[list[tuple[int, list[Any]]], list[tuple[int, list[Any]]]]:
         tan_phi = math.tan(math.radians(float(self.material.phi_deg)))
         cs = self._c_scalar
         c_B = ctypes.c_int(self.batch)
@@ -1069,7 +592,7 @@ class GpuDeformableTerrain:
             (6, self.nx // 2, max(0, self.ny - 1), self.d_diag * tan_phi),
             (7, (self.nx - 1) // 2, max(0, self.ny - 1), self.d_diag * tan_phi),
         )
-        fwd_launches = []
+        fwd_launches: list[tuple[int, list[Any]]] = []
         for pid, npx, npy, ds_tp in pass_specs:
             n_tot = self.batch * npx * npy
             if n_tot <= 0:
@@ -1087,18 +610,68 @@ class GpuDeformableTerrain:
                     p_base, p_rut, p_rim,
                 ],
             ))
-        rev_launches = list(reversed(fwd_launches))
+        return fwd_launches, list(reversed(fwd_launches))
 
-        for _ in range(iters):
-            seq = fwd_launches if (self._avalanche_iter_parity & 1) == 0 else rev_launches
-            self._avalanche_iter_parity += 1
-            for n_blk, args in seq:
-                self._mod.launch(
-                    'terramech_avalanche_kernel',
-                    (n_blk, 1, 1),
-                    (self.BLOCK_THREADS, 1, 1),
-                    args,
+    def _launch_avalanche_seq(self, seq: Sequence[tuple[int, list[Any]]]) -> None:
+        for n_blk, args in seq:
+            self._mod.launch(
+                'terramech_avalanche_kernel',
+                (n_blk, 1, 1),
+                (self.BLOCK_THREADS, 1, 1),
+                args,
+            )
+
+    def capture_avalanche_graphs(self) -> None:
+        """Capture alternating forward and reverse 8-pass avalanche CUDA Graphs (parity-safe)."""
+        fwd_launches, rev_launches = self._build_avalanche_launches()
+        with torch.cuda.device(self.device):
+            g_fwd = torch.cuda.CUDAGraph()
+            g_rev = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_fwd):
+                self._launch_avalanche_seq(fwd_launches)
+            with torch.cuda.graph(g_rev):
+                self._launch_avalanche_seq(rev_launches)
+        self._avalanche_graph_fwd = g_fwd
+        self._avalanche_graph_rev = g_rev
+
+    def replay_avalanche(self, n_iters: int = 1) -> None:
+        """Replay captured dual forward/reverse avalanche CUDA Graphs with persistent parity."""
+        iters = int(n_iters)
+        if iters <= 0:
+            return
+        if self._avalanche_graph_fwd is None or self._avalanche_graph_rev is None:
+            self.capture_avalanche_graphs()
+        assert self._avalanche_graph_fwd is not None and self._avalanche_graph_rev is not None
+        with torch.cuda.device(self.device):
+            for _ in range(iters):
+                g = (
+                    self._avalanche_graph_fwd
+                    if (self._avalanche_iter_parity & 1) == 0
+                    else self._avalanche_graph_rev
                 )
+                self._avalanche_iter_parity += 1
+                g.replay()
+
+    def relax_avalanche(self, n_iters: int = 1) -> None:
+        """Relax slopes exceeding angle of repose ``tan(phi_deg)`` while conserving ``sum(rut + rim)``.
+
+        In eager mode alternates forward/reverse 8-pass sweeps using persistent parity.
+        Under external single-graph CUDA stream capture, emits a fixed forward order
+        without advancing host parity; use ``replay_avalanche()`` for dual-graph
+        alternating CUDA Graph replay matching Rust ``gpu_wave_engines.rs``.
+        """
+        iters = int(n_iters)
+        if iters <= 0:
+            return
+        fwd_launches, rev_launches = self._build_avalanche_launches()
+        capturing = bool(torch.cuda.is_current_stream_capturing())
+        for _ in range(iters):
+            if capturing:
+                self._launch_avalanche_seq(fwd_launches)
+            else:
+                seq = fwd_launches if (self._avalanche_iter_parity & 1) == 0 else rev_launches
+                self._avalanche_iter_parity += 1
+                self._launch_avalanche_seq(seq)
 
     def reset(self, env_mask: torch.Tensor | Sequence[bool] | None = None) -> None:
         """Reset deformed rut/rim grids and contact shear state (zero host sync with ``env_mask``)."""

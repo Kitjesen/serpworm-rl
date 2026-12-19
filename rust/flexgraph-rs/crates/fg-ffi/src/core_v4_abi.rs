@@ -13,11 +13,11 @@
 
 use super::{
     checked_f64_mut_slice, checked_f64_slice, checked_mul_slice_len, ensure_finite_scalar,
-    ffi_catch, ffi_catch_ptr,
+    ffi_catch, ffi_catch_ptr, set_last_error,
 };
 use fg_contact::{
-    decompose_mesh_into_convex_parts, detect_manifolds_batch, CollisionFilter, MeshDecompConfig,
-    NpQueryPair,
+    decompose::try_decompose_mesh_into_convex_parts, detect_manifolds_batch, CollisionFilter,
+    MeshDecompConfig, NpQueryPair,
 };
 use fg_math::{Quat, Vec3};
 use fg_robots::{
@@ -25,10 +25,11 @@ use fg_robots::{
     usda_to_rigid_flex_graph, GltfGraphOptions, UsdaGraphOptions,
 };
 use fg_solver::{
-    eval_visuotactile_pad_mesh, identify_torque_dynamics, sample_lidar_heightmap_batch,
-    ArticulationTreeRs, ElectroMechActuatorCfg, ElectroMechModel, ElectroMechState,
-    LidarHeightmapCfg, RayHit, SceneModelRs, SimStateRs, TactileMotion, TorqueSysIdConfig,
-    TorqueTrajectorySample, TriMeshBvh, VisuotactileCfg,
+    identify_torque_dynamics,
+    raycast_sensors::{try_eval_visuotactile_pad_mesh, validate_visuotactile_budget},
+    sample_lidar_heightmap_batch, ArticulationTreeRs, ElectroMechActuatorCfg, ElectroMechModel,
+    ElectroMechState, LidarHeightmapCfg, RayHit, SceneModelRs, SimStateRs, TactileMotion,
+    TorqueSysIdConfig, TorqueTrajectorySample, TriMeshBvh, VisuotactileCfg,
 };
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -83,6 +84,12 @@ unsafe fn checked_u32_slice<'a>(
     }
     if ptr.is_null() {
         return Err(format!("null pointer '{name}' with nonzero length {len}"));
+    }
+    if !ptr.is_aligned() {
+        return Err(format!(
+            "unaligned pointer '{name}' (expected {}-byte alignment)",
+            std::mem::align_of::<u32>()
+        ));
     }
     Ok(std::slice::from_raw_parts(ptr, len))
 }
@@ -157,7 +164,7 @@ pub unsafe extern "C" fn fg_mesh_decompose_json(req_json: *const c_char) -> *mut
             .map(|p| Vec3::new(p[0], p[1], p[2]))
             .collect();
         let cfg = req.config.unwrap_or_default();
-        let parts = decompose_mesh_into_convex_parts(&verts, &req.faces, &cfg);
+        let parts = try_decompose_mesh_into_convex_parts(&verts, &req.faces, &cfg)?;
         let out = serde_json::to_string(&parts).map_err(|e| e.to_string())?;
         cstring_raw(out)
     })
@@ -214,15 +221,36 @@ pub unsafe extern "C" fn fg_electromech_step_batch_json(req_json: *const c_char)
             serde_json::from_str(raw).map_err(|e| format!("invalid ElectroMechBatchReq: {e}"))?;
         let model = ElectroMechModel::new(req.cfg.unwrap_or_default());
         let mut states = req.states;
-        let outs = model.step_batch(
+        let n = states.len();
+        if req.tau_des.len() != n {
+            return Err(format!(
+                "tau_des length {} != states length {n}",
+                req.tau_des.len()
+            ));
+        }
+        if req.q_joint.len() != n {
+            return Err(format!(
+                "q_joint length {} != states length {n}",
+                req.q_joint.len()
+            ));
+        }
+        if req.qd_joint.len() != n {
+            return Err(format!(
+                "qd_joint length {} != states length {n}",
+                req.qd_joint.len()
+            ));
+        }
+        // Pure torque-control semantics: hold PD target at current (q_joint, qd_joint)
+        // so P/D terms cancel and `tau_des` enters strictly via `tau_ff`.
+        let outs = model.try_step_batch(
             &mut states,
-            &req.tau_des,
             &req.q_joint,
             &req.qd_joint,
-            None,
-            None,
+            &req.q_joint,
+            Some(&req.qd_joint),
+            Some(&req.tau_des),
             req.dt,
-        );
+        )?;
         let resp = serde_json::json!({
             "states": states,
             "outputs": outs,
@@ -462,12 +490,20 @@ pub unsafe extern "C" fn fg_bvh_raycast_batch(
     })
 }
 
-/// Free a [`FgTriMeshBvhHandle`] previously allocated by [`fg_bvh_create`] (null-safe).
+/// Free a [`FgTriMeshBvhHandle`] previously allocated by [`fg_bvh_create`] (null- and alignment-safe).
 #[no_mangle]
 pub unsafe extern "C" fn fg_bvh_free(handle: *mut FgTriMeshBvhHandle) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
+    if handle.is_null() {
+        return;
     }
+    if !handle.is_aligned() {
+        set_last_error(format!(
+            "fg_bvh_free: refusing misaligned handle pointer (expected {}-byte alignment)",
+            std::mem::align_of::<FgTriMeshBvhHandle>()
+        ));
+        return;
+    }
+    drop(Box::from_raw(handle));
 }
 
 fn validate_lidar_cfg(cfg: &LidarHeightmapCfg) -> Result<usize, String> {
@@ -546,6 +582,8 @@ fn lidar_head_yaw_axes(head_quat: Quat, forward_is_neg_x: bool) -> ((f64, f64), 
 /// Sample head-yaw-aligned forward local LiDAR heightmaps in parallel against a loaded
 /// [`FgTriMeshBvhHandle`] with packed FP64 poses (`[n_envs * 7]`: `[px, py, pz, qx, qy, qz, qw]`)
 /// and packed row-major output heights (`[n_envs * rows * cols]`).
+///
+/// `out_capacity` is the caller-allocated element capacity of `out_heights_ptr` (in `f64` elements).
 #[no_mangle]
 pub unsafe extern "C" fn fg_lidar_sample_bvh_batch(
     handle: *const FgTriMeshBvhHandle,
@@ -553,6 +591,7 @@ pub unsafe extern "C" fn fg_lidar_sample_bvh_batch(
     n_envs: usize,
     cfg_json: *const c_char,
     out_heights_ptr: *mut f64,
+    out_capacity: usize,
 ) -> c_int {
     ffi_catch("fg_lidar_sample_bvh_batch", || {
         if handle.is_null() {
@@ -563,6 +602,11 @@ pub unsafe extern "C" fn fg_lidar_sample_bvh_batch(
         checked_f64_byte_len(poses_len, "poses_xyz_xyzw")?;
         let out_len = checked_mul_slice_len(&[n_envs, hw], "out_heights")?;
         checked_f64_byte_len(out_len, "out_heights")?;
+        if out_len > out_capacity {
+            return Err(format!(
+                "out_capacity ({out_capacity}) < required output length ({out_len})"
+            ));
+        }
         if n_envs == 0 || hw == 0 {
             return Ok(());
         }
@@ -621,6 +665,7 @@ pub unsafe extern "C" fn fg_lidar_sample_bvh_batch(
 /// [`sample_lidar_heightmap_batch`] using packed FP64 arrays (zero JSON per step).
 ///
 /// `pitch_roll_bias2_ptr` may be null. `cfg_json` may be null or empty for defaults.
+/// `out_capacity` is the caller-allocated element capacity of `out_heights_ptr` (in `f64` elements).
 #[no_mangle]
 pub unsafe extern "C" fn fg_lidar_sample_analytic_batch(
     poses_xyz_xyzw_ptr: *const f64,
@@ -632,6 +677,7 @@ pub unsafe extern "C" fn fg_lidar_sample_analytic_batch(
     noise: u32,
     rng_seed: u64,
     out_heights_ptr: *mut f64,
+    out_capacity: usize,
 ) -> c_int {
     ffi_catch("fg_lidar_sample_analytic_batch", || {
         let (cfg, hw) = parse_opt_lidar_cfg(cfg_json)?;
@@ -645,6 +691,11 @@ pub unsafe extern "C" fn fg_lidar_sample_analytic_batch(
         checked_f64_byte_len(obs_len, "obs_fields16")?;
         checked_f64_byte_len(bias_len, "pitch_roll_bias2")?;
         checked_f64_byte_len(out_len, "out_heights")?;
+        if out_len > out_capacity {
+            return Err(format!(
+                "out_capacity ({out_capacity}) < required output length ({out_len})"
+            ));
+        }
         if n_envs == 0 || hw == 0 {
             return Ok(());
         }
@@ -718,12 +769,7 @@ struct VisuotactileEvalBvhReq {
 }
 
 fn validate_visuotactile_cfg(cfg: &VisuotactileCfg) -> Result<(), String> {
-    cfg.width
-        .checked_mul(cfg.height)
-        .ok_or_else(|| "overflow computing visuotactile width * height".to_string())?;
-    cfg.marker_rows
-        .checked_mul(cfg.marker_cols)
-        .ok_or_else(|| "overflow computing visuotactile marker_rows * marker_cols".to_string())?;
+    validate_visuotactile_budget(cfg)?;
     for (name, val) in [
         ("pad_width_m", cfg.pad_width_m),
         ("pad_height_m", cfg.pad_height_m),
@@ -789,7 +835,7 @@ pub unsafe extern "C" fn fg_visuotactile_eval_bvh_json(
         validate_vec3_finite(motion.obj_ang_vel.0, "motion.obj_ang_vel")?;
 
         let reading =
-            eval_visuotactile_pad_mesh(&cfg, sensor_pos, sensor_quat, &motion, &(*bvh).bvh);
+            try_eval_visuotactile_pad_mesh(&cfg, sensor_pos, sensor_quat, &motion, &(*bvh).bvh)?;
         let out = serde_json::to_string(&reading).map_err(|e| e.to_string())?;
         cstring_raw(out)
     })
@@ -1104,6 +1150,7 @@ mod tests {
                     2,
                     cfg_str.as_ptr(),
                     heights.as_mut_ptr(),
+                    heights.len(),
                 ),
                 0
             );
@@ -1114,6 +1161,21 @@ mod tests {
                 assert!(h.abs() < 1e-12, "expected 0.0 on miss, got {h}");
             }
 
+            // Short out_capacity rejected cleanly before touching buffer.
+            let mut short_h = [42.0; 7];
+            assert_ne!(
+                fg_lidar_sample_bvh_batch(
+                    handle,
+                    poses.as_ptr(),
+                    2,
+                    cfg_str.as_ptr(),
+                    short_h.as_mut_ptr(),
+                    short_h.len(),
+                ),
+                0
+            );
+            assert!(short_h.iter().all(|&v| v == 42.0));
+
             // Null cfg_json falls back to default (12x8).
             let mut hm_def = vec![0.0; 12 * 8];
             assert_eq!(
@@ -1123,6 +1185,7 @@ mod tests {
                     1,
                     std::ptr::null(),
                     hm_def.as_mut_ptr(),
+                    hm_def.len(),
                 ),
                 0
             );
@@ -1134,21 +1197,21 @@ mod tests {
 
             // BVH LiDAR error paths.
             assert_ne!(
-                fg_lidar_sample_bvh_batch(std::ptr::null(), poses.as_ptr(), 1, std::ptr::null(), hm_def.as_mut_ptr()),
+                fg_lidar_sample_bvh_batch(std::ptr::null(), poses.as_ptr(), 1, std::ptr::null(), hm_def.as_mut_ptr(), hm_def.len()),
                 0
             );
             let bad_quat = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
             assert_ne!(
-                fg_lidar_sample_bvh_batch(handle, bad_quat.as_ptr(), 1, std::ptr::null(), hm_def.as_mut_ptr()),
+                fg_lidar_sample_bvh_batch(handle, bad_quat.as_ptr(), 1, std::ptr::null(), hm_def.as_mut_ptr(), hm_def.len()),
                 0
             );
             let bad_cfg = CString::new(r#"{"h_min":0.5,"h_max":-0.5}"#).unwrap();
             assert_ne!(
-                fg_lidar_sample_bvh_batch(handle, poses.as_ptr(), 1, bad_cfg.as_ptr(), hm_def.as_mut_ptr()),
+                fg_lidar_sample_bvh_batch(handle, poses.as_ptr(), 1, bad_cfg.as_ptr(), hm_def.as_mut_ptr(), hm_def.len()),
                 0
             );
             assert_ne!(
-                fg_lidar_sample_bvh_batch(handle, poses.as_ptr(), usize::MAX, std::ptr::null(), hm_def.as_mut_ptr()),
+                fg_lidar_sample_bvh_batch(handle, poses.as_ptr(), usize::MAX, std::ptr::null(), hm_def.as_mut_ptr(), hm_def.len()),
                 0
             );
             fg_bvh_free(handle);
@@ -1191,6 +1254,7 @@ mod tests {
                     1,
                     42,
                     out_a.as_mut_ptr(),
+                    out_a.len(),
                 ),
                 0
             );
@@ -1208,7 +1272,22 @@ mod tests {
                 assert_eq!(out_a[i].to_bits(), ref_a[i].to_bits());
             }
 
-            // Null optional bias & n_envs == 0 paths.
+            // Null optional bias, short capacity & n_envs == 0 paths.
+            assert_ne!(
+                fg_lidar_sample_analytic_batch(
+                    a_poses.as_ptr(),
+                    geoms.as_ptr(),
+                    obs.as_ptr(),
+                    std::ptr::null(),
+                    2,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    out_a.as_mut_ptr(),
+                    out_a.len() - 1,
+                ),
+                0
+            );
             assert_eq!(
                 fg_lidar_sample_analytic_batch(
                     std::ptr::null(),
@@ -1220,6 +1299,7 @@ mod tests {
                     0,
                     0,
                     std::ptr::null_mut(),
+                    0,
                 ),
                 0
             );
@@ -1234,6 +1314,7 @@ mod tests {
                     0,
                     0,
                     out_a.as_mut_ptr(),
+                    out_a.len(),
                 ),
                 0
             );
@@ -1248,6 +1329,7 @@ mod tests {
                     0,
                     0,
                     out_a.as_mut_ptr(),
+                    out_a.len(),
                 ),
                 0
             );
@@ -1302,7 +1384,7 @@ mod tests {
                 ..TactileMotion::default()
             };
             let ref_reading =
-                eval_visuotactile_pad_mesh(&cfg, Vec3::ZERO, Quat::IDENTITY, &motion, &(*bvh).bvh);
+                fg_solver::eval_visuotactile_pad_mesh(&cfg, Vec3::ZERO, Quat::IDENTITY, &motion, &(*bvh).bvh);
             let req_slip = CString::new(
                 serde_json::json!({
                     "cfg": cfg,
@@ -1330,6 +1412,136 @@ mod tests {
             let bad_json = CString::new("{invalid").unwrap();
             assert!(fg_visuotactile_eval_bvh_json(bvh, bad_json.as_ptr()).is_null());
 
+            fg_bvh_free(bvh);
+        }
+    }
+
+    #[test]
+    fn test_core_v4_abi_alignment_bldc_and_budget_guards() {
+        unsafe {
+            // Unaligned f64 and u32 pointers rejected cleanly (no UB).
+            let raw_buf = [0u8; 256];
+            let unaligned_f64 = raw_buf.as_ptr().add(1) as *const f64;
+            let unaligned_u32 = raw_buf.as_ptr().add(1) as *const u32;
+            let ok_v = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+            let ok_t = [0u32, 1, 2];
+            assert!(fg_bvh_create(unaligned_f64, 3, ok_t.as_ptr(), 1).is_null());
+            assert!(last_err_string().contains("unaligned"));
+            assert!(fg_bvh_create(ok_v.as_ptr(), 3, unaligned_u32, 1).is_null());
+            assert!(last_err_string().contains("unaligned"));
+
+            let mut out_raw = [0u8; 128];
+            let unaligned_out = out_raw.as_mut_ptr().add(1) as *mut f64;
+            let poses = [0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.0];
+            let geoms = [0.0; 5];
+            let obs = [0.0; 16];
+            let cfg_1x1 = CString::new(r#"{"rows":1,"cols":1}"#).unwrap();
+            assert_ne!(
+                fg_lidar_sample_analytic_batch(
+                    poses.as_ptr(),
+                    geoms.as_ptr(),
+                    obs.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    cfg_1x1.as_ptr(),
+                    0,
+                    0,
+                    unaligned_out,
+                    1,
+                ),
+                0
+            );
+            assert!(last_err_string().contains("unaligned"));
+
+            // Misaligned handle pointer rejected cleanly by fg_bvh_free.
+            fg_bvh_free(raw_buf.as_ptr().add(1) as *mut FgTriMeshBvhHandle);
+            assert!(last_err_string().contains("misaligned"));
+
+            // BLDC pure torque-control semantics: +1 N*m -> positive torque, -1 N*m -> negative torque.
+            let model = ElectroMechModel::new(ElectroMechActuatorCfg {
+                backlash_rad: 0.0,
+                tau_coulomb: 0.0,
+                tau_static: 0.0,
+                viscous: 0.0,
+                ..ElectroMechActuatorCfg::default()
+            });
+            let st0 = model.reset_state();
+            let req_bldc = CString::new(
+                serde_json::json!({
+                    "cfg": model.cfg(),
+                    "states": [st0.clone(), st0],
+                    "tau_des": [1.0, -1.0],
+                    "q_joint": [0.5, -0.5],
+                    "qd_joint": [0.0, 0.0],
+                    "dt": 0.002
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let resp_txt = take_c_string(fg_electromech_step_batch_json(req_bldc.as_ptr()));
+            let resp: serde_json::Value = serde_json::from_str(&resp_txt).unwrap();
+            let t_pos = resp["outputs"][0]["tau_motor"].as_f64().unwrap();
+            let t_neg = resp["outputs"][1]["tau_motor"].as_f64().unwrap();
+            assert!(t_pos > 0.5 && t_pos < 1.5, "expected ~+1 N*m, got {t_pos}");
+            assert!(t_neg < -0.5 && t_neg > -1.5, "expected ~-1 N*m, got {t_neg}");
+
+            // Mismatched BLDC batch lengths return null + descriptive error (no panic).
+            let bad_bldc = CString::new(
+                serde_json::json!({
+                    "states": [st0],
+                    "tau_des": [1.0, 2.0],
+                    "q_joint": [0.0],
+                    "qd_joint": [0.0],
+                    "dt": 0.002
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(fg_electromech_step_batch_json(bad_bldc.as_ptr()).is_null());
+            assert!(last_err_string().contains("tau_des length 2 != states length 1"));
+
+            // Mesh decompose rejects OOB face index and huge resolution cleanly.
+            let bad_face = CString::new(
+                serde_json::json!({
+                    "vertices": [[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]],
+                    "faces": [[0, 1, 99]]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(fg_mesh_decompose_json(bad_face.as_ptr()).is_null());
+            assert!(last_err_string().contains("out of bounds"));
+
+            let huge_res_cfg = MeshDecompConfig {
+                resolution: 10000,
+                ..MeshDecompConfig::default()
+            };
+            let huge_res = CString::new(
+                serde_json::json!({
+                    "vertices": [[0.0,0.0,0.0],[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]],
+                    "faces": [[0, 1, 2]],
+                    "config": huge_res_cfg
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(fg_mesh_decompose_json(huge_res.as_ptr()).is_null());
+            let err_res = last_err_string();
+            assert!(err_res.contains("budget"), "unexpected error: {err_res}");
+
+            // Visuotactile rejects huge pixel/marker counts cleanly.
+            let bvh = fg_bvh_create(ok_v.as_ptr(), 3, ok_t.as_ptr(), 1);
+            assert!(!bvh.is_null());
+            let huge_tac = CString::new(
+                serde_json::json!({
+                    "cfg": { "width": 10000, "height": 10000 }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(fg_visuotactile_eval_bvh_json(bvh, huge_tac.as_ptr()).is_null());
+            let err_tac = last_err_string();
+            assert!(err_tac.contains("budget"), "unexpected error: {err_tac}");
             fg_bvh_free(bvh);
         }
     }

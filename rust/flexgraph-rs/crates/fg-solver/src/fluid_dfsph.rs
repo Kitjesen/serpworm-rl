@@ -448,19 +448,45 @@ impl RigidBuoyantBody {
         self.lin_vel = (self.lin_vel + (gravity + self.force_accum * inv_m) * dt) * ld;
 
         let r_m = self.quat.to_mat3();
-        let tb = r_m.transpose().mul_vec(self.torque_accum);
         let inv_i = self.inv_inertia_body;
-        let ab = Vec3::new(
-            if inv_i.x().is_finite() && inv_i.x() > 0.0 { tb.x() * inv_i.x() } else { 0.0 },
-            if inv_i.y().is_finite() && inv_i.y() > 0.0 { tb.y() * inv_i.y() } else { 0.0 },
-            if inv_i.z().is_finite() && inv_i.z() > 0.0 { tb.z() * inv_i.z() } else { 0.0 },
-        );
-        let aw = r_m.mul_vec(ab);
-        self.ang_vel = (self.ang_vel + aw * dt) * ad;
+        let inv_ix = if inv_i.x().is_finite() && inv_i.x() > 0.0 { inv_i.x() } else { 0.0 };
+        let inv_iy = if inv_i.y().is_finite() && inv_i.y() > 0.0 { inv_i.y() } else { 0.0 };
+        let inv_iz = if inv_i.z().is_finite() && inv_i.z() > 0.0 { inv_i.z() } else { 0.0 };
 
         self.pos += self.lin_vel * dt;
-        let dq = Quat::exp(self.ang_vel * dt);
-        self.quat = dq.mul(self.quat).normalized();
+        if inv_ix > 0.0 && inv_iy > 0.0 && inv_iz > 0.0 {
+            // Integrate world angular momentum L = R I_body R^T omega so torque-free
+            // rotation conserves L exactly (includes Euler's gyroscopic term implicitly).
+            let wb0 = r_m.transpose().mul_vec(self.ang_vel);
+            let l_body0 = Vec3::new(wb0.x() / inv_ix, wb0.y() / inv_iy, wb0.z() / inv_iz);
+            let l_w0 = r_m.mul_vec(l_body0);
+            let l_w1 = (l_w0 + self.torque_accum * dt) * ad;
+
+            let q_mid = Quat::exp(self.ang_vel * (0.5 * dt)).mul(self.quat).normalized();
+            let r_mid = q_mid.to_mat3();
+            let l_mid_b = r_mid.transpose().mul_vec(0.5 * (l_w0 + l_w1));
+            let w_mid_w = r_mid.mul_vec(Vec3::new(
+                l_mid_b.x() * inv_ix,
+                l_mid_b.y() * inv_iy,
+                l_mid_b.z() * inv_iz,
+            ));
+            self.quat = Quat::exp(w_mid_w * dt).mul(self.quat).normalized();
+
+            let r_new = self.quat.to_mat3();
+            let l_new_b = r_new.transpose().mul_vec(l_w1);
+            self.ang_vel = r_new.mul_vec(Vec3::new(
+                l_new_b.x() * inv_ix,
+                l_new_b.y() * inv_iy,
+                l_new_b.z() * inv_iz,
+            ));
+        } else {
+            let tb = r_m.transpose().mul_vec(self.torque_accum);
+            let ab = Vec3::new(tb.x() * inv_ix, tb.y() * inv_iy, tb.z() * inv_iz);
+            let aw = r_m.mul_vec(ab);
+            self.ang_vel = (self.ang_vel + aw * dt) * ad;
+            let dq = Quat::exp(self.ang_vel * dt);
+            self.quat = dq.mul(self.quat).normalized();
+        }
 
         if let Some(fz) = floor_z {
             let min_center_z = fz + self.radius;
@@ -2516,5 +2542,55 @@ mod tests {
         let mut bodies_e = vec![b_zero, b_bad_i];
         solver.step(&mut empty, &mut bodies_e, Some(0.002), Some(1), true).unwrap();
         assert_eq!(bodies_e[0].pos, Vec3::new(0.0, 0.0, 0.5));
+    }
+
+    #[test]
+    fn test_torque_free_rotation_conserves_angular_momentum_euler_gyroscopic() {
+        let mut body = RigidBuoyantBody {
+            pos: Vec3::ZERO,
+            quat: Quat::IDENTITY,
+            lin_vel: Vec3::ZERO,
+            ang_vel: Vec3::new(1.0, 1.0, 0.0),
+            mass: 1.0,
+            inv_inertia_body: Vec3::new(1.0, 0.5, 1.0 / 3.0), // I = diag(1, 2, 3)
+            radius: 0.1,
+            volumes: vec![],
+            local_pos: vec![],
+            force_accum: Vec3::ZERO,
+            torque_accum: Vec3::ZERO,
+            lin_damping: 0.0,
+            ang_damping: 0.0,
+        };
+        let world_ang_mom = |b: &RigidBuoyantBody| -> Vec3 {
+            let r = b.quat.to_mat3();
+            let wb = r.transpose().mul_vec(b.ang_vel);
+            let lb = Vec3::new(
+                wb.x() / b.inv_inertia_body.x(),
+                wb.y() / b.inv_inertia_body.y(),
+                wb.z() / b.inv_inertia_body.z(),
+            );
+            r.mul_vec(lb)
+        };
+        let l0 = world_ang_mom(&body);
+        assert!((l0 - Vec3::new(1.0, 2.0, 0.0)).norm() < 1e-12);
+
+        let dt = 0.005;
+        body.integrate(Vec3::ZERO, dt, None);
+        // Check initial Euler gyroscopic slope: I_z dw_z/dt = (I_x - I_y) w_x w_y = -1 -> dw_z/dt = -1/3.
+        let wb1 = body.quat.to_mat3().transpose().mul_vec(body.ang_vel);
+        assert!(
+            ((wb1.z() / dt) - (-1.0 / 3.0)).abs() < 1e-2,
+            "expected initial dw_z/dt ~ -0.3333, got {}",
+            wb1.z() / dt
+        );
+
+        for _ in 0..400 {
+            body.integrate(Vec3::ZERO, dt, None);
+            let lt = world_ang_mom(&body);
+            assert!(
+                (lt - l0).norm() < 1e-12,
+                "angular momentum drift: L0={l0:?}, Lt={lt:?}"
+            );
+        }
     }
 }

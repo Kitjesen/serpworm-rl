@@ -21,7 +21,9 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
-from typing import Sequence
+import os
+import threading
+from typing import Any, Sequence
 
 import torch
 
@@ -42,7 +44,58 @@ __all__ = [
     'load_tet_mesh',
 ]
 
-_CONTINUUM_MOD_CACHE: dict[str, NvrtcModule] = {}
+_CONTINUUM_MOD_CACHE: dict[str, '_DeviceBoundModule'] = {}
+_CONTINUUM_MOD_LOCK = threading.RLock()
+_CU_CTX_GET_CURRENT: Any | None = None
+
+
+def _get_cuda_ctx_id(device: torch.device) -> int:
+    global _CU_CTX_GET_CURRENT
+    if _CU_CTX_GET_CURRENT is None:
+        try:
+            libcuda = ctypes.CDLL('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1')
+            fn = libcuda.cuCtxGetCurrent
+            fn.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            fn.restype = ctypes.c_int
+            _CU_CTX_GET_CURRENT = fn
+        except Exception:
+            _CU_CTX_GET_CURRENT = False
+    if _CU_CTX_GET_CURRENT is False:
+        return 0
+    ctx_ptr = ctypes.c_void_p()
+    if int(_CU_CTX_GET_CURRENT(ctypes.byref(ctx_ptr))) == 0 and ctx_ptr.value:
+        return int(ctx_ptr.value)
+    return 0
+
+
+def _resolve_cuda_device(device: str | torch.device | int | None) -> tuple[torch.device, int]:
+    if device is None:
+        dev_idx = int(torch.cuda.current_device())
+        return torch.device('cuda', dev_idx), dev_idx
+    dev = torch.device(device)
+    if dev.type != 'cuda' or dev.index is None:
+        dev_idx = int(torch.cuda.current_device())
+        return torch.device('cuda', dev_idx), dev_idx
+    return dev, int(dev.index)
+
+
+class _DeviceBoundModule:
+    """Thin wrapper ensuring ``func``/``launch`` execute on the owning CUDA device."""
+
+    def __init__(self, mod: NvrtcModule, device: torch.device) -> None:
+        self._mod = mod
+        self._device = device
+
+    def func(self, name: str) -> Any:
+        with torch.cuda.device(self._device):
+            return self._mod.func(name)
+
+    def launch(self, *args: Any, **kwargs: Any) -> Any:
+        with torch.cuda.device(self._device):
+            return self._mod.launch(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._mod, name)
 
 
 def _ptr(t: torch.Tensor | None) -> ctypes.c_void_p:
@@ -58,21 +111,34 @@ def _compile_continuum_module(
     use_fp64: bool,
     kernel_names: Sequence[str],
     fast_math: bool = False,
-) -> NvrtcModule:
-    """Compile and cache an NVRTC module keyed strictly by CUDA source SHA-256 and math mode."""
+    device: str | torch.device | int | None = None,
+) -> _DeviceBoundModule:
+    """Compile and cache an NVRTC module keyed by device, CUDA context, source SHA-256, and math mode."""
     use_fm = (not use_fp64) and bool(fast_math)
     opts: tuple[str, ...] = ('--use_fast_math',) if use_fm else ()
-    digest = hashlib.sha256(source.encode('utf-8')).hexdigest()[:14]
+    norm_source = source.replace('\r\n', '\n').replace('\r', '\n')
+    digest = hashlib.sha256(norm_source.encode('utf-8')).hexdigest()[:14]
     mode_tag = 'fp64' if use_fp64 else ('fp32fm' if use_fm else 'fp32')
-    key = f'{prefix}_{mode_tag}_{digest}'
-    mod = _CONTINUUM_MOD_CACHE.get(key)
-    if mod is None:
-        # Keep strict IEEE arithmetic by default unless FP32 fast_math=True is explicitly requested
-        mod = NvrtcModule(source, key, extra_opts=opts, use_cache=True)
-        for kn in kernel_names:
-            mod.func(kn)
-        _CONTINUUM_MOD_CACHE[key] = mod
-    return mod
+    dev, dev_idx = _resolve_cuda_device(device)
+    with torch.cuda.device(dev):
+        _ = torch.empty(0, device=dev)
+        ctx_id = _get_cuda_ctx_id(dev)
+        key = f'{prefix}_dev{dev_idx}_ctx{ctx_id:x}_{mode_tag}_{digest}'
+        with _CONTINUUM_MOD_LOCK:
+            wrapped = _CONTINUUM_MOD_CACHE.get(key)
+            if wrapped is None:
+                # Keep strict IEEE arithmetic by default unless FP32 fast_math=True is explicitly requested
+                mod = NvrtcModule(
+                    norm_source,
+                    f'{prefix}_{mode_tag}_{digest}',
+                    extra_opts=opts,
+                    use_cache=True,
+                )
+                for kn in kernel_names:
+                    mod.func(kn)
+                wrapped = _DeviceBoundModule(mod, dev)
+                _CONTINUUM_MOD_CACHE[key] = wrapped
+    return wrapped
 
 
 def _build_continuum_preamble(world: ComposableSDFWorld, use_fp64: bool) -> tuple[str, list[float]]:
@@ -9852,6 +9918,7 @@ class SoftTetGpuSolver:
             'fg_soft_tet_v11_vbdmega',
             use_fp64=use_fp64,
             fast_math=self.fast_math,
+            device=self.device,
             kernel_names=(
                 'soft_tet_clear_forces_kernel',
                 'soft_tet_neohookean_forces_kernel',
@@ -11212,6 +11279,7 @@ class ClothShellGpuSolver:
             src,
             'fg_cloth_v6_rotdel',
             use_fp64=use_fp64,
+            device=self.device,
             kernel_names=(
                 'cloth_clear_forces_kernel',
                 'cloth_edge_forces_kernel',
@@ -12255,6 +12323,7 @@ class MultiSoftContactGpuSolver:
             pre + _CONTINUUM_SHARED_CUDA + _MULTISOFT_CUDA_BODY,
             'fg_multi_soft_v2',
             use_fp64=use_fp64,
+            device=self.device,
             kernel_names=(
                 'multisoft_clear_hash_kernel',
                 'multisoft_insert_tri_hash_kernel',

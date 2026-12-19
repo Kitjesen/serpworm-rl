@@ -4,7 +4,10 @@
 //! Produces exact FP64 machine-precision parity with `GPUCore(count=6, elements_per_strip=8, ...)`
 //! and `_init_v2_rig(...)` in Python with zero Python runtime dependency.
 
-use fg_math::{beam_local_strain, local_beam_matrices, BeamMaterial, BeamSection, Mat12, Mat3, Quat, Vec3};
+use fg_math::{
+    beam_local_strain, local_beam_matrices_with_span, BeamMaterial, BeamSection, Mat12, Mat3, Quat,
+    Vec3,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -21,11 +24,59 @@ pub const V2_TOTAL_NODES: usize = V2_NUM_PLATES + V2_NUM_STRIPS * V2_INTERIOR_PE
 pub const V2_NUM_WHEELS: usize = 12;
 pub const V2_NUM_STRIP_CAPSULES: usize = V2_NUM_STRIPS * 4; // 192
 
+/// Unshifted rigid-plate base diagonal inertia at nominal reference mass `0.28 kg`
+/// (`[0.0016, 0.0009, 0.0009] * 0.28`). Kept for backward compatibility; use
+/// [`compute_v2_plate_inertias`] / [`SerpWormV2Topology::plate_inertias`] for authentic per-plate
+/// inertia including the parallel-axis theorem for cantilevered head/tail assemblies.
 pub const V2_PLATE_INERTIA_DIAG: [f64; 3] = [
     0.0016 * 0.28,
     0.0009 * 0.28,
     0.0009 * 0.28,
 ];
+
+/// Calibrated cantilevered CoM x-offsets relative to plate origins (`p=0` tail, `p=11` head).
+/// Note: `r_y = 0, r_z = 0` are retained until full CAD assembly mass properties are re-measured
+/// in plate-local coordinates (battery STLs in `manifest.json` reside in assembly world coords).
+pub const V2_TAIL_COM_OFFSET_X_M: f64 = 0.0135;
+pub const V2_HEAD_COM_OFFSET_X_M: f64 = -0.0639;
+
+/// Per-plate CoM offsets `[12][3]` (m) relative to each plate frame origin.
+pub const V2_PLATE_COM_OFFSETS: [[f64; 3]; V2_NUM_PLATES] = [
+    [V2_TAIL_COM_OFFSET_X_M, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0],
+    [V2_HEAD_COM_OFFSET_X_M, 0.0, 0.0],
+];
+
+/// Compute physically grounded per-plate diagonal inertias `[12][3]` (`kg*m^2`) about each
+/// plate frame origin using the parallel-axis theorem `I_origin = I_base(m) + m * (||r||^2 I - r r^T)`.
+///
+/// With nominal `plate_masses`:
+/// - `p=0` (`0.48 kg`, `r_x=+0.0135 m`): `I_yy = I_zz = 4.32e-4 + 8.748e-5 = 5.1948e-4 kg*m^2`
+/// - `p=1..9` (`0.24 kg`): `[3.84e-4, 2.16e-4, 2.16e-4] kg*m^2`
+/// - `p=10` (`0.26 kg`): `[4.16e-4, 2.34e-4, 2.34e-4] kg*m^2`
+/// - `p=11` (`0.68 kg`, `r_x=-0.0639 m`): `I_yy = I_zz = 6.12e-4 + 2.7765828e-3 = 3.3885828e-3 kg*m^2`
+pub fn compute_v2_plate_inertias(plate_masses: &[f64; V2_NUM_PLATES]) -> [[f64; 3]; V2_NUM_PLATES] {
+    let mut out = [[0.0; 3]; V2_NUM_PLATES];
+    for p in 0..V2_NUM_PLATES {
+        let m = plate_masses[p];
+        let [rx, ry, rz] = V2_PLATE_COM_OFFSETS[p];
+        out[p] = [
+            0.0016 * m + m * (ry * ry + rz * rz),
+            0.0009 * m + m * (rx * rx + rz * rz),
+            0.0009 * m + m * (rx * rx + ry * ry),
+        ];
+    }
+    out
+}
 
 /// Pack a 12x12 local beam matrix into the exact 16-scalar sparse layout expected by `fused_physics.cu`.
 #[inline]
@@ -67,6 +118,8 @@ pub struct V2ManifestJson {
     pub front_casters_rel_p11_m: [[f64; 3]; 2],
     #[serde(default = "d_caster_bot")]
     pub front_caster_bot_z_rel_plate_m: f64,
+    #[serde(default = "d_caster_r")]
+    pub front_caster_radius_m: f64,
 }
 
 fn d_num_seg() -> usize { 6 }
@@ -81,6 +134,7 @@ fn d_wbot() -> f64 { -0.07823 }
 fn d_yhalf() -> f64 { 0.02748 }
 fn d_casters() -> [[f64; 3]; 2] { [[-0.1112, 0.03, -0.070607], [-0.1112, -0.03, -0.070607]] }
 fn d_caster_bot() -> f64 { -0.078545 }
+fn d_caster_r() -> f64 { 0.0079375 }
 
 impl Default for V2ManifestJson {
     fn default() -> Self {
@@ -97,6 +151,7 @@ impl Default for V2ManifestJson {
             wheel_track_half_y_m: d_yhalf(),
             front_casters_rel_p11_m: d_casters(),
             front_caster_bot_z_rel_plate_m: d_caster_bot(),
+            front_caster_radius_m: d_caster_r(),
         }
     }
 }
@@ -188,6 +243,7 @@ pub struct V2HardwareParams {
     pub yaw_kd: f64,
     pub yaw_torque_limit: f64,
     pub yaw_speed_limit: f64,
+    pub yaw_hard_limit_deg: f64,
     pub servo_torque_limit: f64,
     pub servo_speed_limit: f64,
     pub servo_neutral_deg: f64,
@@ -225,6 +281,8 @@ impl Default for V2HardwareParams {
     fn default() -> Self {
         Self {
             dt: 0.0005,
+            // Disabled by default: RustV2CoupledEngine couples two-way with MPM/DEM/Grass terrain
+            // instead of applying the analytical flat-floor contact model inside fused_physics.
             ground_contact: false,
             stop_gap: 0.048,
             crank_mode: true,
@@ -238,13 +296,17 @@ impl Default for V2HardwareParams {
             wheel_mu: 0.65,
             yaw_kp: 12.0,
             yaw_kd: 0.15,
+            // Elevated sim/RL training limits (1.77 N*m, 6.5 rad/s). For asset-derated deployment
+            // limits from assets/cad/meshes/integrated_head_v2/parameters.json (0.5 N*m, 2.0 rad/s),
+            // use `V2HardwareParams::derated_asset_defaults()`.
             yaw_torque_limit: 1.77,
             yaw_speed_limit: 6.5,
+            yaw_hard_limit_deg: 35.0,
             servo_torque_limit: 1.77,
             servo_speed_limit: 6.5,
             servo_neutral_deg: 90.0,
-            servo_min_deg: 0.0,
-            servo_max_deg: 180.0,
+            servo_min_deg: 26.0,
+            servo_max_deg: 154.0,
             contact_model_id: 3, // arpc_soft_soil
             implicit_contact: true,
             ground_kn: 5000.0,
@@ -265,7 +327,9 @@ impl Default for V2HardwareParams {
             yaw_static_friction: 0.06,
             servo_deadband: 0.5_f64.to_radians(),
             wheel_clutch_drag_nm: 0.0018,
-            wheel_mass_kg: 0.012,
+            // Real scale-measured passive ratchet wheel mass (kg); only affects spin inertia I_w = 0.5*m*r^2
+            // because plate_masses already include the wheel assemblies (keeps total nominal weight 36.761631 N).
+            wheel_mass_kg: 0.0179,
             rayleigh_alpha: 0.05,
             rayleigh_beta: 0.0005,
             strip_node_contact: false,
@@ -299,6 +363,15 @@ pub struct SerpWormV2Topology {
     pub m_pack: Vec<[f64; 16]>,
     /// Packed 16-scalar beam system matrix `(1 + h*alpha)*M + (h*beta + h^2)*K` `[48 * 8][16]`.
     pub a_pack: Vec<[f64; 16]>,
+    /// Exact discretized rest arc length per strip `[48]` (m; ~0.1011 m for V2 bow=23.7 mm, chord=86 mm).
+    pub strip_arc_lengths: [f64; V2_NUM_STRIPS],
+    /// Per-plate CoM offsets `[12][3]` (m) relative to each plate frame origin.
+    pub plate_com_offsets: [[f64; 3]; V2_NUM_PLATES],
+    /// Per-plate diagonal inertia `[12][3]` (`kg*m^2`) about each plate frame origin (with parallel-axis term).
+    pub plate_inertias: [[f64; 3]; V2_NUM_PLATES],
+    /// Explicit wheel/caster contact validity mask `[12]` (`1` for active even plates `0,2,4,6,8,10`
+    /// and head caster plate `11`; `0` for parked unused odd plates `1,3,5,7,9`).
+    pub has_wheel: [i32; V2_NUM_PLATES],
 
     /// Wheel mounts per plate `[12][2][3]` (even/odd parity repeated across 12 plates).
     pub mounts: [[[f64; 3]; 2]; V2_NUM_PLATES],
@@ -508,7 +581,10 @@ impl SerpWormV2Topology {
         let alpha_m = 1.0 + h * hw.rayleigh_alpha;
         let beta_k = h * hw.rayleigh_beta + h * h;
 
+        let mut strip_arc_lengths = [0.0; V2_NUM_STRIPS];
         for sid in 0..V2_NUM_STRIPS {
+            let arc_len: f64 = lengths[sid * e_cnt..(sid + 1) * e_cnt].iter().sum();
+            strip_arc_lengths[sid] = arc_len;
             let sn = &strip_nodes[sid];
             for e in 0..e_cnt {
                 let n0 = sn[e] as usize;
@@ -535,7 +611,16 @@ impl SerpWormV2Topology {
                 let (u_rest, _) = beam_local_strain(p0, q0, p1, q1, el_len, false);
                 rest_local.push(u_rest.0);
 
-                let (k_mat, m_mat) = local_beam_matrices(el_len, &beam_sec, &beam_mat, false, false);
+                // Enable Kirchhoff-Love/Vlasov thin-shell stiffening (with actual V2 strip arc length ~0.10095 m)
+                // and Przemieniecki Timoshenko shear deformation (eliminates ~6.6x-11.7x edgewise bending inflation).
+                let (k_mat, m_mat) = local_beam_matrices_with_span(
+                    el_len,
+                    &beam_sec,
+                    &beam_mat,
+                    true,
+                    true,
+                    Some(arc_len),
+                );
                 let mut a_arr = [[0.0; 12]; 12];
                 for r in 0..12 {
                     for c in 0..12 {
@@ -552,20 +637,30 @@ impl SerpWormV2Topology {
         let z_mount = manifest.wheel_bot_z_rel_plate_m + hw.wheel_radius;
         let y_half = manifest.wheel_track_half_y_m;
         let mut mounts = [[[0.0; 3]; 2]; V2_NUM_PLATES];
+        let mut has_wheel = [0i32; V2_NUM_PLATES];
         for p in 0..11 {
             if p % 2 == 0 {
                 mounts[p] = [[-0.0425, y_half, z_mount], [-0.0425, -y_half, z_mount]];
+                has_wheel[p] = 1;
             } else {
-                // Park unused odd-plate mounts above ground so only the 12 real wheels + 2 casters contact.
+                // Park unused odd-plate mounts above ground AND disable via has_wheel[p] = 0 so
+                // rolled plates never generate phantom contact spikes.
                 mounts[p] = [[0.0, y_half, 0.50], [0.0, -y_half, 0.50]];
+                has_wheel[p] = 0;
             }
         }
         let fc = manifest.front_casters_rel_p11_m;
-        let z_front = manifest.front_caster_bot_z_rel_plate_m + hw.wheel_radius;
+        // Exact CY-15A Ø15.875 mm sphere center (z = -0.078545 + 0.0079375 = -0.0706075 m), matched
+        // across both external_kernel_v3 (arg 70: caster_radius) and v2_coupled_gpu.rs.
+        let z_front = manifest.front_caster_bot_z_rel_plate_m + manifest.front_caster_radius_m;
         mounts[11] = [[fc[0][0], fc[0][1], z_front], [fc[1][0], fc[1][1], z_front]];
+        has_wheel[11] = 1;
         let _ = wheel_mounts;
 
-        // Exact `_init_v2_rig` overrides: anchors[:, 0] = -0.004, guides[:, 0] = 0.0
+        // Exact `_init_v2_rig` overrides: anchors[:, 0] = -0.004, guides[:, 0] = 0.0.
+        // Note: parameters.json raw z (+0.04244/-0.03728 anchors, +0.04139/-0.03832 guides) equals
+        // symmetric ±0.039859 m relative to front_plate_center_m[2] (+0.002580) & back_plate_center_m[2]
+        // (+0.001535), so odd_plate_z_offset_m=0 uses symmetric ±0.039 m (0.86 mm CAD-remeasure note).
         let anchors = [
             [-0.004, 0.0285, 0.039],
             [-0.004, 0.0285, -0.039],
@@ -673,6 +768,9 @@ impl SerpWormV2Topology {
         let grass_cap_r = [0.044f32, 0.044];
         let grass_cap_owner = [11i32, 0];
 
+        let plate_com_offsets = V2_PLATE_COM_OFFSETS;
+        let plate_inertias = compute_v2_plate_inertias(&hw.plate_masses);
+
         Self {
             manifest,
             params,
@@ -685,6 +783,10 @@ impl SerpWormV2Topology {
             k_pack,
             m_pack,
             a_pack,
+            strip_arc_lengths,
+            plate_com_offsets,
+            plate_inertias,
+            has_wheel,
             mounts,
             anchors,
             guides,
@@ -723,6 +825,20 @@ impl SerpWormV2Topology {
 }
 
 impl V2HardwareParams {
+    /// Conservative asset-derated actuator limits matching
+    /// `assets/cad/meshes/integrated_head_v2/parameters.json` (`0.5 N*m`, `2.0 rad/s` tendon,
+    /// `0.5 N*m` yaw). Use this for hardware deployment unless an explicit validated override profile
+    /// is supplied; `Default` preserves the elevated `1.77 N*m / 6.5 rad/s` sim/RL profile.
+    pub fn derated_asset_defaults() -> Self {
+        Self {
+            yaw_torque_limit: 0.5,
+            yaw_speed_limit: 2.0,
+            servo_torque_limit: 0.5,
+            servo_speed_limit: 2.0,
+            ..Self::default()
+        }
+    }
+
     fn stress_compat_apply(&mut self, manifest: &V2ManifestJson, params: &mut V2ParametersJson) {
         self.wheel_radius = manifest.wheel_radius_m;
         self.tendon_rest_base = manifest.intra_spacing_m;
@@ -783,5 +899,62 @@ mod tests {
         }
         assert_eq!(n_active, 14);
         assert_eq!(n_parked, 10);
+
+        // [P0-3] Parallel-axis head/tail inertia check & unchanged total weight parity
+        assert!((topo.plate_inertias[11][1] - 3.3885828e-3).abs() < 1e-9);
+        assert!((topo.plate_inertias[11][2] - 3.3885828e-3).abs() < 1e-9);
+        assert!((topo.plate_inertias[0][1] - 5.1948e-4).abs() < 1e-9);
+        assert!((topo.plate_inertias[1][1] - 2.16e-4).abs() < 1e-9);
+        assert!((topo.total_weight_n() - 36.76163096695673).abs() < 1e-6);
+
+        // [P0-4] V2 strip arc length (~0.10095 m) and Timoshenko edgewise shear softening
+        let arc0 = topo.strip_arc_lengths[0];
+        assert!((arc0 - 0.100948).abs() < 5e-4, "unexpected strip arc length {arc0}");
+        let beam_mat = BeamMaterial {
+            youngs_modulus: topo.params.youngs_modulus_pa,
+            poisson_ratio: topo.params.poisson_ratio,
+            density: topo.params.steel_density_kg_m3,
+            rayleigh_alpha: topo.hw.rayleigh_alpha,
+            rayleigh_beta: topo.hw.rayleigh_beta,
+        };
+        let beam_sec = BeamSection::Rectangular {
+            width: topo.params.strip_width_m,
+            thickness: topo.params.strip_thickness_m,
+        };
+        let (k_eb_0, _) = local_beam_matrices_with_span(
+            topo.lengths[0],
+            &beam_sec,
+            &beam_mat,
+            false,
+            false,
+            Some(arc0),
+        );
+        // k_pack[0][1] is K[1,1] (edgewise lateral bending); at clamp L_0~14.94 mm, 1+Phi_y ~ 6.59.
+        let stiff_ratio_0 = k_eb_0.0[1][1] / topo.k_pack[0][1];
+        assert!(stiff_ratio_0 > 6.0 && stiff_ratio_0 < 7.2, "unexpected clamp shear ratio {stiff_ratio_0}");
+        let (k_eb_3, _) = local_beam_matrices_with_span(
+            topo.lengths[3],
+            &beam_sec,
+            &beam_mat,
+            false,
+            false,
+            Some(arc0),
+        );
+        // At crown L_3~10.81 mm, 1+Phi_y ~ 11.68 (mean element L_e~12.62 mm gives 1+Phi_y ~ 8.84).
+        let stiff_ratio_3 = k_eb_3.0[1][1] / topo.k_pack[3][1];
+        assert!(stiff_ratio_3 > 10.5 && stiff_ratio_3 < 12.8, "unexpected crown shear ratio {stiff_ratio_3}");
+
+        // [P1-2] & [P1-7] Servo travel & real wheel mass alignment
+        assert!((topo.hw.servo_min_deg - 26.0).abs() < 1e-12);
+        assert!((topo.hw.servo_max_deg - 154.0).abs() < 1e-12);
+        assert!((topo.hw.yaw_hard_limit_deg - 35.0).abs() < 1e-12);
+        assert!((topo.hw.wheel_mass_kg - 0.0179).abs() < 1e-12);
+        assert!((topo.manifest.front_caster_radius_m - 0.0079375).abs() < 1e-12);
+        assert!((topo.mounts[11][0][2] - (-0.078545 + 0.0079375)).abs() < 1e-9);
+        assert_eq!(topo.has_wheel, [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1]);
+        let derated = V2HardwareParams::derated_asset_defaults();
+        assert!((derated.servo_torque_limit - 0.5).abs() < 1e-12);
+        assert!((derated.servo_speed_limit - 2.0).abs() < 1e-12);
+        assert!((derated.yaw_torque_limit - 0.5).abs() < 1e-12);
     }
 }

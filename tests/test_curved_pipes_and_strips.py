@@ -15,22 +15,30 @@ from serpworm.physics.pipe_geometry import (
 
 
 def test_strip_thin_shell_and_prestress_and_width():
-    hw_base = HardwareConfig.v5_realistic(tendon_pairing='independent_10d', terrain='hard')
+    hw_base = replace(
+        HardwareConfig.v5_realistic(tendon_pairing='independent_10d', terrain='hard'),
+        strip_thin_shell_compat=False,
+        timoshenko_shear=False,
+    )
     hw_shell = replace(hw_base, strip_thin_shell_compat=True)
     hw_wide = replace(hw_base, strip_width_m=0.020)
+    hw_shear = replace(hw_base, timoshenko_shear=True)
     hw_pre = replace(hw_base, strip_prestress_frac=0.5)
 
     c0 = GPUCore(1, 1, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_base, elements_per_strip=6)
     cs = GPUCore(1, 1, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_shell, elements_per_strip=6)
     cw = GPUCore(1, 1, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_wide, elements_per_strip=6)
+    ct = GPUCore(1, 1, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_shear, elements_per_strip=6)
     cp = GPUCore(1, 1, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_pre, elements_per_strip=6)
 
     # Thin-shell Kirchhoff-Love modulus stiffens out-of-plane Iy bending by 1/(1-nu^2) ~ 1.0989x
     ratio_iy = float((cs.K[0, 0, 2, 2] / c0.K[0, 0, 2, 2]).item())
     assert abs(ratio_iy - 1.0 / (1.0 - 0.09)) < 1e-6
-    # Wider 20 mm strip increases axial EA by 20/16 = 1.25x and lateral Iz by (20/16)^3 = 1.953125x
+    # Wider 20 mm strip increases axial EA by 20/16 = 1.25x and pure Euler-Bernoulli lateral Iz by (20/16)^3 = 1.953125x
     assert abs(float((cw.K[0, 0, 0, 0] / c0.K[0, 0, 0, 0]).item()) - 1.25) < 1e-6
     assert abs(float((cw.K[0, 0, 1, 1] / c0.K[0, 0, 1, 1]).item()) - (1.25 ** 3)) < 1e-6
+    # Timoshenko shear flexibility softens lateral shear-bending stiffness strictly relative to Euler-Bernoulli
+    assert float(ct.K[0, 0, 1, 1].item()) < float(c0.K[0, 0, 1, 1].item())
     # Assembly prestress shifts rest_local toward flat straight strip (nonzero initial elastic force!)
     assert not torch.allclose(cp.rest_local, c0.rest_local)
     for _ in range(5):

@@ -1,4 +1,139 @@
 
+// Exact overflow-free & underflow-free projection onto elliptic Coulomb cone (jx/lx)^2 + (jy/ly)^2 <= 1.
+__device__ __forceinline__ void dem_project_elliptic_cone_safe(
+    real_t jx_des, real_t jy_des,
+    real_t lx, real_t ly,
+    real_t& jx_out, real_t& jy_out
+) {
+    if (!r_isfinite(jx_des) || !r_isfinite(jy_des) || !r_isfinite(lx) || !r_isfinite(ly)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    lx = r_max(lx, R(0.0));
+    ly = r_max(ly, R(0.0));
+    if (lx <= R(0.0) && ly <= R(0.0)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    if (lx <= R(0.0)) {
+        jx_out = R(0.0);
+        jy_out = r_clamp(jy_des, -ly, ly);
+        return;
+    }
+    if (ly <= R(0.0)) {
+        jy_out = R(0.0);
+        jx_out = r_clamp(jx_des, -lx, lx);
+        return;
+    }
+    real_t s_j = r_max(r_abs(jx_des), r_abs(jy_des));
+    if (s_j <= R(0.0)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    real_t ujx = jx_des / s_j;
+    real_t ujy = jy_des / s_j;
+    real_t s_l = r_max(lx, ly);
+    real_t ulx = lx / s_l;
+    real_t uly = ly / s_l;
+    if (ulx <= R(0.0)) {
+        jx_out = R(0.0);
+        jy_out = r_clamp(jy_des, -ly, ly);
+        return;
+    }
+    if (uly <= R(0.0)) {
+        jy_out = R(0.0);
+        jx_out = r_clamp(jx_des, -lx, lx);
+        return;
+    }
+    real_t a = ujx * uly;
+    real_t b = ujy * ulx;
+    real_t m_ab = r_max(r_abs(a), r_abs(b));
+    if (m_ab <= R(0.0)) {
+        jx_out = R(0.0); jy_out = R(0.0);
+        return;
+    }
+    real_t am = a / m_ab;
+    real_t bm = b / m_ab;
+    real_t p = r_sqrt(am * am + bm * bm);
+    real_t jx_proj = lx * (am / p);
+    real_t jy_proj = ly * (bm / p);
+    if (r_abs(jx_des) > r_abs(jx_proj) || r_abs(jy_des) > r_abs(jy_proj)) {
+        jx_out = jx_proj;
+        jy_out = jy_proj;
+    } else {
+        jx_out = jx_des;
+        jy_out = jy_des;
+    }
+}
+
+// Spin-consistent sphere-to-rigid contact impulse helper (includes omega_i x (-ri*n) and r_i^2/I_i).
+__device__ __forceinline__ bool dem_eval_rigid_sphere_contact_impulse(
+    const real_t px[3], const real_t pv[3], const real_t pw[3], real_t m_i, real_t r_i, real_t inv_I_i,
+    const real_t bx[3], const real_t bv_lin[3], const real_t bv_ang[3],
+    const real_t cx[3], real_t r_c, real_t m_b,
+    real_t dt, real_t mu, real_t restitution, real_t k_user, real_t c_user,
+    real_t J_out[3], real_t r_lever[3], real_t arm_g_out[3]
+) {
+    real_t diff[3] = {px[0] - cx[0], px[1] - cx[1], px[2] - cx[2]};
+    real_t d2 = dot3(diff, diff);
+    real_t r_sum = r_i + r_c;
+    if (!r_isfinite(d2) || d2 >= r_sum * r_sum) return false;
+    real_t dist = r_sqrt(d2);
+    real_t n[3];
+    if (dist > EPS_PIVOT) {
+        real_t inv_d = R(1.0) / dist;
+        n[0] = diff[0] * inv_d; n[1] = diff[1] * inv_d; n[2] = diff[2] * inv_d;
+    } else {
+        n[0] = R(0.0); n[1] = R(0.0); n[2] = R(1.0);
+    }
+    real_t pen = r_sum - dist;
+    arm_g_out[0] = -r_i * n[0]; arm_g_out[1] = -r_i * n[1]; arm_g_out[2] = -r_i * n[2];
+    real_t p_cp[3] = {px[0] + arm_g_out[0], px[1] + arm_g_out[1], px[2] + arm_g_out[2]};
+    r_lever[0] = p_cp[0] - bx[0]; r_lever[1] = p_cp[1] - bx[1]; r_lever[2] = p_cp[2] - bx[2];
+
+    real_t wxr_i[3], wxr_b[3];
+    cross3(pw, arm_g_out, wxr_i);
+    cross3(bv_ang, r_lever, wxr_b);
+    real_t vp_cp[3] = {pv[0] + wxr_i[0], pv[1] + wxr_i[1], pv[2] + wxr_i[2]};
+    real_t vb_cp[3] = {bv_lin[0] + wxr_b[0], bv_lin[1] + wxr_b[1], bv_lin[2] + wxr_b[2]};
+    real_t vrel[3] = {vp_cp[0] - vb_cp[0], vp_cp[1] - vb_cp[1], vp_cp[2] - vb_cp[2]};
+    real_t vn = dot3(vrel, n);
+
+    real_t w_i = (m_i > EPS_SAFE) ? (R(1.0) / m_i) : R(0.0);
+    real_t w_b = (m_b > EPS_SAFE && m_b < R(1e12)) ? (R(1.0) / m_b) : R(0.0);
+    real_t w_sum = w_i + w_b;
+    if (w_sum <= EPS_SAFE) return false;
+    real_t m_eff = R(1.0) / w_sum;
+
+    real_t Jn = R(0.0);
+    if (k_user > R(0.0)) {
+        real_t k_cap = R(0.35) * m_eff / r_max(dt * dt, R(1e-12));
+        real_t k_eff = r_min(k_user, k_cap);
+        real_t c_eff = (c_user >= R(0.0)) ? r_min(c_user, R(0.8) * m_eff / r_max(dt, R(1e-9)))
+                                          : (R(1.2) * r_sqrt(k_eff * m_eff));
+        real_t fn = k_eff * pen - c_eff * vn;
+        if (fn > R(0.0)) Jn = fn * dt;
+    } else {
+        real_t v_bias = r_min(R(0.30) * pen / r_max(dt, R(1e-9)), R(1.5));
+        real_t v_bounce = (vn < R(0.0)) ? (-restitution * vn) : R(0.0);
+        real_t dv_n = r_max(v_bias, v_bounce) - vn;
+        if (dv_n > R(0.0)) Jn = m_eff * dv_n;
+    }
+    if (Jn <= R(0.0)) return false;
+
+    real_t vt[3] = {vrel[0] - vn * n[0], vrel[1] - vn * n[1], vrel[2] - vn * n[2]};
+    real_t vt_mag = norm3(vt);
+    real_t w_t = w_sum + r_i * r_i * inv_I_i;
+    real_t m_eff_t = (w_t > EPS_SAFE) ? (R(1.0) / w_t) : m_eff;
+    J_out[0] = Jn * n[0]; J_out[1] = Jn * n[1]; J_out[2] = Jn * n[2];
+    if (vt_mag > EPS_PIVOT && mu > R(0.0)) {
+        real_t jt_mag = r_min(R(0.95) * m_eff_t * vt_mag, mu * Jn);
+        real_t sc_t = jt_mag / vt_mag;
+        J_out[0] -= sc_t * vt[0]; J_out[1] -= sc_t * vt[1]; J_out[2] -= sc_t * vt[2];
+    }
+    return true;
+}
+
 // Directional anisotropic elliptic Coulomb OBB contact impulse helper (exact Newton's 3rd law).
 // aniso_mu = (mu_fwd_x, mu_rev_x, mu_lat_y) in the OBB's local frame, where local -X is
 // forward travel (vt_x = dot(pv - vb, +local_x) >= 0 -> low mu_fwd_x) and local +X is
@@ -11,15 +146,12 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     real_t dt, real_t mu_iso, int has_aniso, const real_t* aniso_mu,
     real_t restitution, real_t k_user, real_t c_user,
     real_t J_out[3], real_t r_lever[3], real_t push_out[3],
-    real_t vt_share = R(1.0)
+    real_t vt_share = R(1.0),
+    const real_t* p_omega = nullptr,
+    real_t p_inv_I = R(0.0)
 ) {
-    if (!has_aniso || aniso_mu == nullptr) {
-        return eval_rigid_obb_contact_impulse(
-            px, pv, m_i, r_i, bx, bv_lin, bv_ang,
-            box_p, box_q, box_h, m_b,
-            dt, mu_iso, restitution, k_user, c_user, J_out, r_lever, push_out, vt_share
-        );
-    }
+    real_t iso_mu3[3] = {mu_iso, mu_iso, mu_iso};
+    const real_t* eff_aniso = (has_aniso && aniso_mu != nullptr) ? aniso_mu : iso_mu3;
 
     real_t qn[4], R_m[9];
     unit4(box_q, qn);
@@ -43,10 +175,27 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     real_t nl[3] = {R(0.0), R(0.0), R(1.0)};
     real_t ql_surf[3] = {ql[0], ql[1], ql[2]};
     real_t pen = R(0.0);
-    // Tall directional wheel colliders (hz >= hx) use exact circular CAD wheel cylinder geometry
-    // (radius R_arc = hx, axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy), giving true
-    // circular tire-sand bearing pressure, natural low rolling drag, and zero artificial flat-ski bias.
-    if (box_h[2] >= box_h[0] && pl[2] < (-box_h[2] + box_h[0])) {
+    // Wheel cylinders (hz >= hx) use exact full circular CAD tire geometry (radius R_arc = hx,
+    // axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy) with zero upper wall plow.
+    // Cubic-equal half-extents (hx == hy == hz) signal an exact sphere collider (CY-15A omni casters).
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    if (is_sphere) {
+        real_t R_sph = box_h[0];
+        real_t d_c = norm3(pl);
+        if (!r_isfinite(d_c) || d_c >= R_sph + r_i) return false;
+        if (d_c > EPS_PIVOT) {
+            real_t inv_dc = R(1.0) / d_c;
+            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        } else {
+            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+        }
+        ql_surf[0] = R_sph * nl[0];
+        ql_surf[1] = R_sph * nl[1];
+        ql_surf[2] = R_sph * nl[2];
+        pen = R_sph + r_i - d_c;
+    } else if (box_h[2] >= box_h[0]) {
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
         real_t cx_s = R(0.0);
@@ -79,7 +228,7 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
             real_t d_tread = -sd_xz;
             real_t d_side = -sd_y;
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-            if (d_tread <= d_side * R(1.8)) {
+            if (d_tread <= d_side) {
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
                 ql_surf[0] = cx_s + R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
                 pen = r_i + d_tread;
@@ -115,22 +264,29 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
         R_m[3] * nl[0] + R_m[4] * nl[1] + R_m[5] * nl[2],
         R_m[6] * nl[0] + R_m[7] * nl[1] + R_m[8] * nl[2]
     };
-    real_t pc[3] = {
-        box_p[0] + R_m[0] * ql_surf[0] + R_m[1] * ql_surf[1] + R_m[2] * ql_surf[2],
-        box_p[1] + R_m[3] * ql_surf[0] + R_m[4] * ql_surf[1] + R_m[5] * ql_surf[2],
-        box_p[2] + R_m[6] * ql_surf[0] + R_m[7] * ql_surf[1] + R_m[8] * ql_surf[2]
-    };
-    r_lever[0] = pc[0] - bx[0];
-    r_lever[1] = pc[1] - bx[1];
-    r_lever[2] = pc[2] - bx[2];
+    // Unify particle and rigid-body contact point to p_cp = px - r_i * n so angular impulses
+    // conserve total angular momentum strictly even under finite penetration.
+    real_t arm_g[3] = {-r_i * n[0], -r_i * n[1], -r_i * n[2]};
+    real_t p_cp[3] = {px[0] + arm_g[0], px[1] + arm_g[1], px[2] + arm_g[2]};
+    r_lever[0] = p_cp[0] - bx[0];
+    r_lever[1] = p_cp[1] - bx[1];
+    r_lever[2] = p_cp[2] - bx[2];
     push_out[0] = pen * n[0];
     push_out[1] = pen * n[1];
     push_out[2] = pen * n[2];
 
+    real_t vp_cp[3] = {pv[0], pv[1], pv[2]};
+    if (p_omega != nullptr && r_i > R(0.0)) {
+        real_t wxr_i[3];
+        cross3(p_omega, arm_g, wxr_i);
+        vp_cp[0] += wxr_i[0];
+        vp_cp[1] += wxr_i[1];
+        vp_cp[2] += wxr_i[2];
+    }
     real_t wxr[3];
     cross3(bv_ang, r_lever, wxr);
     real_t vb[3] = {bv_lin[0] + wxr[0], bv_lin[1] + wxr[1], bv_lin[2] + wxr[2]};
-    real_t vrel[3] = {pv[0] - vb[0], pv[1] - vb[1], pv[2] - vb[2]};
+    real_t vrel[3] = {vp_cp[0] - vb[0], vp_cp[1] - vb[1], vp_cp[2] - vb[2]};
     real_t vn = dot3(vrel, n);
 
     real_t w_i = (m_i > EPS_SAFE) ? (R(1.0) / m_i) : R(0.0);
@@ -186,44 +342,23 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
 
     real_t vt_x = dot3(vt, tx);
     real_t vt_y = dot3(vt, ty);
-    real_t mu_fwd = r_max(aniso_mu[0], R(0.0));
-    real_t mu_rev = r_max(aniso_mu[1], R(0.0));
-    real_t mu_lat = r_max(aniso_mu[2], R(0.0));
+    real_t mu_fwd = r_max(eff_aniso[0], R(0.0));
+    real_t mu_rev = r_max(eff_aniso[1], R(0.0));
+    real_t mu_lat = r_max(eff_aniso[2], R(0.0));
     real_t mu_x = x_in_tangent ? ((vt_x >= R(0.0)) ? mu_fwd : mu_rev) : mu_lat;
     real_t mu_y = mu_lat;
 
-    real_t coeff_t = R(0.95) * vt_share * m_eff;
+    // Include rotational inverse mass r_i^2 / I_i in tangential effective mass so friction is dissipative.
+    real_t w_t = w_sum + r_i * r_i * p_inv_I;
+    real_t m_eff_t = (w_t > EPS_SAFE) ? (R(1.0) / w_t) : m_eff;
+    real_t coeff_t = R(0.95) * vt_share * m_eff_t;
     real_t jx_des = -coeff_t * vt_x;
     real_t jy_des = -coeff_t * vt_y;
     real_t lx = mu_x * Jn;
     real_t ly = mu_y * Jn;
 
     real_t jx = R(0.0), jy = R(0.0);
-    if (lx <= EPS_SAFE && ly <= EPS_SAFE) {
-        jx = R(0.0); jy = R(0.0);
-    } else if (lx <= EPS_SAFE) {
-        jx = R(0.0);
-        jy = r_clamp(jy_des, -ly, ly);
-    } else if (ly <= EPS_SAFE) {
-        jy = R(0.0);
-        jx = r_clamp(jx_des, -lx, lx);
-    } else if (lx < R(0.25) * ly) {
-        // Free-rolling wheel: decouple axle rolling drag from orthogonal lateral tire traction
-        jx = r_clamp(jx_des, -lx, lx);
-        jy = r_clamp(jy_des, -ly, ly);
-    } else {
-        real_t rx = jx_des / lx;
-        real_t ry = jy_des / ly;
-        real_t r2 = rx * rx + ry * ry;
-        if (r2 > R(1.0)) {
-            real_t inv_r = R(1.0) / r_sqrt(r2);
-            jx = jx_des * inv_r;
-            jy = jy_des * inv_r;
-        } else {
-            jx = jx_des;
-            jy = jy_des;
-        }
-    }
+    dem_project_elliptic_cone_safe(jx_des, jy_des, lx, ly, jx, jy);
 
     J_out[0] = Jn * n[0] + jx * tx[0] + jy * ty[0];
     J_out[1] = Jn * n[1] + jx * tx[1] + jy * ty[1];
@@ -714,25 +849,20 @@ extern "C" __global__ void dem_couple_bodies_kernel(
         const real_t* bx = body_x + b_idx * 3;
         const real_t* bv = body_v + b_idx * 6;
         real_t mb = body_m[b_idx];
-        real_t J[3], r_lev[3];
-        if (eval_rigid_contact_impulse(
-                px, pv, mi, ri,
+        real_t J[3], r_lev[3], arm_g[3];
+        if (dem_eval_rigid_sphere_contact_impulse(
+                px, pv, pw, mi, ri, inv_I,
                 bx, bv, bv + 3, bx, rb, mb,
-                dt_imp, mu, restitution, k_user, c_user, J, r_lev)) {
+                dt_imp, mu, restitution, k_user, c_user, J, r_lev, arm_g)) {
             hit = true;
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
             pv[2] += J[2] * inv_m;
-            real_t diff[3] = {px[0] - bx[0], px[1] - bx[1], px[2] - bx[2]};
-            real_t dn = norm3(diff);
-            if (dn > EPS_SAFE) {
-                real_t arm_g[3] = {-ri * diff[0] / dn, -ri * diff[1] / dn, -ri * diff[2] / dn};
-                real_t dL[3];
-                cross3(arm_g, J, dL);
-                pw[0] += dL[0] * inv_I;
-                pw[1] += dL[1] * inv_I;
-                pw[2] += dL[2] * inv_I;
-            }
+            real_t dL[3];
+            cross3(arm_g, J, dL);
+            pw[0] += dL[0] * inv_I;
+            pw[1] += dL[1] * inv_I;
+            pw[2] += dL[2] * inv_I;
             real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
             real_t tau[3];
             cross3(r_lev, neg_F, tau);
@@ -764,25 +894,20 @@ extern "C" __global__ void dem_couple_bodies_kernel(
         const real_t* bx = body_x + b_idx * 3;
         const real_t* bv = body_v + b_idx * 6;
         real_t mb = body_m[b_idx];
-        real_t J[3], r_lev[3];
-        if (eval_rigid_contact_impulse(
-                px, pv, mi, ri,
+        real_t J[3], r_lev[3], arm_g[3];
+        if (dem_eval_rigid_sphere_contact_impulse(
+                px, pv, pw, mi, ri, inv_I,
                 bx, bv, bv + 3, closest, rc, mb,
-                dt_imp, mu, restitution, k_user, c_user, J, r_lev)) {
+                dt_imp, mu, restitution, k_user, c_user, J, r_lev, arm_g)) {
             hit = true;
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
             pv[2] += J[2] * inv_m;
-            real_t diff_c[3] = {px[0] - closest[0], px[1] - closest[1], px[2] - closest[2]};
-            real_t dnc = norm3(diff_c);
-            if (dnc > EPS_SAFE) {
-                real_t arm_g[3] = {-ri * diff_c[0] / dnc, -ri * diff_c[1] / dnc, -ri * diff_c[2] / dnc};
-                real_t dL[3];
-                cross3(arm_g, J, dL);
-                pw[0] += dL[0] * inv_I;
-                pw[1] += dL[1] * inv_I;
-                pw[2] += dL[2] * inv_I;
-            }
+            real_t dL[3];
+            cross3(arm_g, J, dL);
+            pw[0] += dL[0] * inv_I;
+            pw[1] += dL[1] * inv_I;
+            pw[2] += dL[2] * inv_I;
             real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
             real_t tau[3];
             cross3(r_lev, neg_F, tau);
@@ -811,7 +936,7 @@ extern "C" __global__ void dem_couple_bodies_kernel(
                 bx, bv, bv + 3,
                 box_p + k_idx * 3, box_q + k_idx * 4, box_h + k * 3, mb,
                 dt_imp, mu, has_box_aniso, aniso_ptr,
-                restitution, k_user, c_user, J, r_lev, push)) {
+                restitution, k_user, c_user, J, r_lev, push, R(1.0), pw, inv_I)) {
             hit = true;
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
@@ -930,7 +1055,7 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
         } else {
             n[0] = R(0.0); n[1] = R(0.0); n[2] = R(-1.0);
         }
-        real_t pen = r_sum - dist;
+        real_t pen = r_min(r_sum - dist, r_sum);
         real_t u = sc_u0[c] + u_seg * (sc_u1[c] - sc_u0[c]);
         real_t wa = R(1.0) - u;
         real_t wb = u;
@@ -944,23 +1069,31 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
         real_t ma = body_m[ba_idx];
         real_t mb = body_m[bb_idx];
 
-        real_t p_cp[3] = {px - ri * n[0], py - ri * n[1], pz - ri * n[2]};
+        real_t arm_g[3] = {-ri * n[0], -ri * n[1], -ri * n[2]};
+        real_t p_cp[3] = {px + arm_g[0], py + arm_g[1], pz + arm_g[2]};
         real_t ra_c[3] = {p_cp[0] - bxa[0], p_cp[1] - bxa[1], p_cp[2] - bxa[2]};
         real_t rb_c[3] = {p_cp[0] - bxb[0], p_cp[1] - bxb[1], p_cp[2] - bxb[2]};
-        real_t wra[3], wrb[3];
+        real_t wra[3], wrb[3], wp_arm[3];
         cross3(bva + 3, ra_c, wra);
         cross3(bvb + 3, rb_c, wrb);
+        cross3(pw, arm_g, wp_arm);
         real_t v_cp[3] = {
             wa * (bva[0] + wra[0]) + wb * (bvb[0] + wrb[0]),
             wa * (bva[1] + wra[1]) + wb * (bvb[1] + wrb[1]),
             wa * (bva[2] + wra[2]) + wb * (bvb[2] + wrb[2])
         };
-        real_t v_rel[3] = {pv[0] - v_cp[0], pv[1] - v_cp[1], pv[2] - v_cp[2]};
+        real_t v_rel[3] = {
+            (pv[0] + wp_arm[0]) - v_cp[0],
+            (pv[1] + wp_arm[1]) - v_cp[1],
+            (pv[2] + wp_arm[2]) - v_cp[2]
+        };
         real_t vn = dot3(v_rel, n);
 
         real_t inv_ma = (ma > EPS_SAFE && ma < R(1e12)) ? (R(1.0) / ma) : R(0.0);
         real_t inv_mb = (mb > EPS_SAFE && mb < R(1e12)) ? (R(1.0) / mb) : R(0.0);
-        real_t m_eff = R(1.0) / (inv_m + wa * wa * inv_ma + wb * wb * inv_mb);
+        real_t w_n = inv_m + wa * wa * inv_ma + wb * wb * inv_mb;
+        real_t m_eff = R(1.0) / w_n;
+        real_t m_eff_t = R(1.0) / (w_n + ri * ri * inv_I);
         real_t v_bias = r_min(R(0.30) * pen / r_max(dt_imp, R(1e-9)), R(1.5));
         real_t dv_n = v_bias - vn;
         if (dv_n > R(0.0)) {
@@ -969,7 +1102,7 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
             real_t vt_mag = norm3(vt);
             real_t J[3] = {Jn * n[0], Jn * n[1], Jn * n[2]};
             if (vt_mag > EPS_PIVOT && strip_mu > R(0.0)) {
-                real_t Jt_mag = r_min(m_eff * vt_mag, strip_mu * Jn);
+                real_t Jt_mag = r_min(R(0.95) * m_eff_t * vt_mag, strip_mu * Jn);
                 real_t sc_t = Jt_mag / vt_mag;
                 J[0] -= sc_t * vt[0];
                 J[1] -= sc_t * vt[1];
@@ -978,7 +1111,6 @@ extern "C" __global__ void dem_strip_capsule_contact_kernel(
             pv[0] += J[0] * inv_m;
             pv[1] += J[1] * inv_m;
             pv[2] += J[2] * inv_m;
-            real_t arm_g[3] = {-ri * n[0], -ri * n[1], -ri * n[2]};
             real_t dL[3];
             cross3(arm_g, J, dL);
             pw[0] += dL[0] * inv_I;
@@ -1347,18 +1479,13 @@ extern "C" __global__ void dem_smem_fused_kernel(
                     const real_t* bx = body_x + b_idx * 3;
                     const real_t* bv = body_v + b_idx * 6;
                     real_t mb = body_m[b_idx];
-                    real_t J[3], r_lev[3];
-                    if (eval_rigid_contact_impulse(
-                            xi, vi, mi, ri, bx, bv, bv + 3, bx, rb, mb,
-                            dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev)) {
+                    real_t J[3], r_lev[3], arm_g[3];
+                    if (dem_eval_rigid_sphere_contact_impulse(
+                            xi, vi, wi, mi, ri, inv_I, bx, bv, bv + 3, bx, rb, mb,
+                            dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev, arm_g)) {
                         vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
-                        real_t diff[3] = {xi[0] - bx[0], xi[1] - bx[1], xi[2] - bx[2]};
-                        real_t dn = norm3(diff);
-                        if (dn > EPS_SAFE) {
-                            real_t arm_g[3] = {-ri * diff[0] / dn, -ri * diff[1] / dn, -ri * diff[2] / dn};
-                            real_t dL[3]; cross3(arm_g, J, dL);
-                            wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
-                        }
+                        real_t dL[3]; cross3(arm_g, J, dL);
+                        wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
                         real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
                         real_t tau[3]; cross3(r_lev, neg_F, tau);
                         real_t* wdst = body_wrench + b_idx * 6;
@@ -1383,18 +1510,13 @@ extern "C" __global__ void dem_smem_fused_kernel(
                     const real_t* bx = body_x + b_idx * 3;
                     const real_t* bv = body_v + b_idx * 6;
                     real_t mb = body_m[b_idx];
-                    real_t J[3], r_lev[3];
-                    if (eval_rigid_contact_impulse(
-                            xi, vi, mi, ri, bx, bv, bv + 3, closest, rc, mb,
-                            dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev)) {
+                    real_t J[3], r_lev[3], arm_g[3];
+                    if (dem_eval_rigid_sphere_contact_impulse(
+                            xi, vi, wi, mi, ri, inv_I, bx, bv, bv + 3, closest, rc, mb,
+                            dt_sub, body_mu, body_rest, body_k, body_c, J, r_lev, arm_g)) {
                         vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
-                        real_t diff_c[3] = {xi[0] - closest[0], xi[1] - closest[1], xi[2] - closest[2]};
-                        real_t dnc = norm3(diff_c);
-                        if (dnc > EPS_SAFE) {
-                            real_t arm_g[3] = {-ri * diff_c[0] / dnc, -ri * diff_c[1] / dnc, -ri * diff_c[2] / dnc};
-                            real_t dL[3]; cross3(arm_g, J, dL);
-                            wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
-                        }
+                        real_t dL[3]; cross3(arm_g, J, dL);
+                        wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
                         real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
                         real_t tau[3]; cross3(r_lev, neg_F, tau);
                         real_t* wdst = body_wrench + b_idx * 6;
@@ -1416,7 +1538,7 @@ extern "C" __global__ void dem_smem_fused_kernel(
                             xi, vi, mi, ri, bx, bv, bv + 3,
                             box_p + k_idx * 3, box_q + k_idx * 4, box_h + k * 3, mb,
                             dt_sub, body_mu, has_box_aniso, aniso_ptr,
-                            body_rest, body_k, body_c, J, r_lev, push)) {
+                            body_rest, body_k, body_c, J, r_lev, push, R(1.0), wi, inv_I)) {
                         vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
                         real_t pn = norm3(push);
                         if (pn > EPS_SAFE) {
@@ -1470,27 +1592,35 @@ extern "C" __global__ void dem_smem_fused_kernel(
                             (dist > EPS_PIVOT) ? (d_v[1] / dist) : R(0.0),
                             (dist > EPS_PIVOT) ? (d_v[2] / dist) : R(-1.0)
                         };
-                        real_t pen = r_sum - dist;
+                        real_t pen = r_min(r_sum - dist, r_sum);
                         real_t u = sc_u0[c] + u_seg * (sc_u1[c] - sc_u0[c]);
                         real_t wa = R(1.0) - u, wb = u;
                         int ba_idx = e * N_b + oa, bb_idx = e * N_b + ob;
                         const real_t* bxa = body_x + ba_idx * 3; const real_t* bva = body_v + ba_idx * 6;
                         const real_t* bxb = body_x + bb_idx * 3; const real_t* bvb = body_v + bb_idx * 6;
                         real_t ma = body_m[ba_idx], mb = body_m[bb_idx];
-                        real_t p_cp[3] = {xi[0] - ri * n[0], xi[1] - ri * n[1], xi[2] - ri * n[2]};
+                        real_t arm_g[3] = {-ri * n[0], -ri * n[1], -ri * n[2]};
+                        real_t p_cp[3] = {xi[0] + arm_g[0], xi[1] + arm_g[1], xi[2] + arm_g[2]};
                         real_t ra_c[3] = {p_cp[0] - bxa[0], p_cp[1] - bxa[1], p_cp[2] - bxa[2]};
                         real_t rb_c[3] = {p_cp[0] - bxb[0], p_cp[1] - bxb[1], p_cp[2] - bxb[2]};
-                        real_t wra[3], wrb[3]; cross3(bva + 3, ra_c, wra); cross3(bvb + 3, rb_c, wrb);
+                        real_t wra[3], wrb[3], wp_arm[3];
+                        cross3(bva + 3, ra_c, wra); cross3(bvb + 3, rb_c, wrb); cross3(wi, arm_g, wp_arm);
                         real_t v_cp[3] = {
                             wa * (bva[0] + wra[0]) + wb * (bvb[0] + wrb[0]),
                             wa * (bva[1] + wra[1]) + wb * (bvb[1] + wrb[1]),
                             wa * (bva[2] + wra[2]) + wb * (bvb[2] + wrb[2])
                         };
-                        real_t v_rel[3] = {vi[0] - v_cp[0], vi[1] - v_cp[1], vi[2] - v_cp[2]};
+                        real_t v_rel[3] = {
+                            (vi[0] + wp_arm[0]) - v_cp[0],
+                            (vi[1] + wp_arm[1]) - v_cp[1],
+                            (vi[2] + wp_arm[2]) - v_cp[2]
+                        };
                         real_t vn = dot3(v_rel, n);
                         real_t inv_ma = (ma > EPS_SAFE && ma < R(1e12)) ? (R(1.0) / ma) : R(0.0);
                         real_t inv_mb = (mb > EPS_SAFE && mb < R(1e12)) ? (R(1.0) / mb) : R(0.0);
-                        real_t m_eff = R(1.0) / (inv_m + wa * wa * inv_ma + wb * wb * inv_mb);
+                        real_t w_n = inv_m + wa * wa * inv_ma + wb * wb * inv_mb;
+                        real_t m_eff = R(1.0) / w_n;
+                        real_t m_eff_t = R(1.0) / (w_n + ri * ri * inv_I);
                         real_t v_bias = r_min(R(0.30) * pen / r_max(dt_sub, R(1e-9)), R(1.5));
                         real_t dv_n = v_bias - vn;
                         if (dv_n > R(0.0)) {
@@ -1499,11 +1629,10 @@ extern "C" __global__ void dem_smem_fused_kernel(
                             real_t vt_mag = norm3(vt);
                             real_t J[3] = {Jn * n[0], Jn * n[1], Jn * n[2]};
                             if (vt_mag > EPS_PIVOT && strip_mu > R(0.0)) {
-                                real_t sc_t = r_min(m_eff * vt_mag, strip_mu * Jn) / vt_mag;
+                                real_t sc_t = r_min(R(0.95) * m_eff_t * vt_mag, strip_mu * Jn) / vt_mag;
                                 J[0] -= sc_t * vt[0]; J[1] -= sc_t * vt[1]; J[2] -= sc_t * vt[2];
                             }
                             vi[0] += J[0] * inv_m; vi[1] += J[1] * inv_m; vi[2] += J[2] * inv_m;
-                            real_t arm_g[3] = {-ri * n[0], -ri * n[1], -ri * n[2]};
                             real_t dL[3]; cross3(arm_g, J, dL);
                             wi[0] += dL[0] * inv_I; wi[1] += dL[1] * inv_I; wi[2] += dL[2] * inv_I;
                             real_t F_neg[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};

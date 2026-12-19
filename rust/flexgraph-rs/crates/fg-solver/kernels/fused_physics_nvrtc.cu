@@ -309,6 +309,24 @@ __device__ __forceinline__ double subwarp_reduce_sum8(unsigned mask, double val)
     return val;
 }
 
+__device__ __forceinline__ int subwarp_reduce_or8(unsigned seg_mask, int flag) {
+    flag |= __shfl_down_sync(seg_mask, flag, 4, 8);
+    flag |= __shfl_down_sync(seg_mask, flag, 2, 8);
+    flag |= __shfl_down_sync(seg_mask, flag, 1, 8);
+    return __shfl_sync(seg_mask, flag, 0, 8);
+}
+
+__device__ __forceinline__ double takeup_raw_cuda(double sv, double radius, double guide, int crank_mode) {
+    double chord = sqrt(fmax(guide * guide + radius * radius - 2.0 * guide * radius * cos(sv), 0.0));
+    if (crank_mode) {
+        return chord;
+    }
+    double rg = fmin(fmax(radius / fmax(guide, 1e-9), -1.0), 1.0);
+    double alpha = acos(rg);
+    double tang_base = sqrt(fmax(guide * guide - radius * radius, 0.0));
+    return (sv <= alpha) ? chord : (tang_base + radius * (sv - alpha));
+}
+
 // ---------------------------------------------------------------------------
 // Sparse 16-scalar beam element assembly helpers
 // ---------------------------------------------------------------------------
@@ -365,7 +383,8 @@ __device__ __forceinline__ void compute_element_frame_and_rhs(
     const double* __restrict__ rest_loc,
     const double* __restrict__ K_pack,
     const double* __restrict__ M_pack,
-    double L, double h, double m_c, double k_c, double gravity_z,
+    double L, double h, double m_c, double k_c, double gravity_z, int E_cnt,
+    double strip_arc_len, int allow_kgeo_comp,
     double R[9], double off0[3], double off1[3], double rhs_e[12], double A_loc[16]
 ) {
     double q0[4], q1[4], p0[3], p1[3];
@@ -431,6 +450,41 @@ __device__ __forceinline__ void compute_element_frame_and_rhs(
         mp[k] = __ldg(M_pack + k);
         kp[k] = __ldg(K_pack + k);
         A_loc[k] = m_c * mp[k] + k_c * kp[k];
+    }
+
+    // Consistent Przemieniecki beam geometric stiffness K_geo(N_ax, L) for thin-strip buckling/tensioning.
+    // Reference compressive clamp uses the full discrete strip arc length L_tot (uniform across non-uniform
+    // elements of one strip): 0.8 * P_cr_clamped_strip = 0.8 * (4*pi^2 * EI_weak / L_tot^2) where
+    // EI_weak = kp[2] * L^3 / 12. If a Cholesky pivot fails with compression softening enabled, the caller
+    // retries with allow_kgeo_comp == 0 (retaining tension stiffening only).
+    // Tensile numerical overflow guard caps at 20.0 * kp[2] * L (~4 kN >> nominal cable load).
+    if (L > 1e-9 && E_cnt > 0) {
+        const double n_ax_raw = kp[0] * (du[6] - du[0]);
+        const double n_elem_ref = fmax(kp[2] * L, 0.0);
+        const double L_tot = (strip_arc_len > 1e-9) ? strip_arc_len : (L * (double)E_cnt);
+        const double l_ratio = L / L_tot;
+        const double n_comp_lim = allow_kgeo_comp
+            ? (0.8 * (4.0 * 9.869604401089358 / 12.0) * n_elem_ref * l_ratio * l_ratio)
+            : 0.0;
+        const double n_tens_lim = 20.0 * n_elem_ref;
+        const double n_ax = fmin(fmax(n_ax_raw, -n_comp_lim), n_tens_lim);
+        const double kc_n = k_c * n_ax;
+        const double g_tr = (6.0 / (5.0 * L)) * kc_n;
+        const double g_rot = (2.0 * L / 15.0) * kc_n;
+        const double g_rot_c = -(L / 30.0) * kc_n;
+        const double g_coup = 0.1 * kc_n;
+        A_loc[1]  += g_tr;
+        A_loc[2]  += g_tr;
+        A_loc[4]  += g_rot;
+        A_loc[5]  += g_rot;
+        A_loc[6]  += g_coup;
+        A_loc[7]  -= g_coup;
+        A_loc[9]  -= g_tr;
+        A_loc[10] -= g_tr;
+        A_loc[12] += g_rot_c;
+        A_loc[13] += g_rot_c;
+        A_loc[14] += g_coup;
+        A_loc[15] -= g_coup;
     }
 
     double floc[12] = {0.0};
@@ -1149,8 +1203,15 @@ extern "C" __global__ void external_kernel_v3(
     const bool* __restrict__ use_plate_terrain, // (B,)
     const double* __restrict__ obs_field,       // (B, 16): compound geometric obstacle field
     double tendon_rest_base,
-    double wheel_radius
+    double wheel_radius,
+    double servo_min_rad,
+    double servo_max_rad,
+    double yaw_hard_limit_rad,
+    double caster_radius,
+    const int* __restrict__ has_wheel,      // nullable (P,) i32: 0 = parked/no wheel, nullptr = all active
+    double servo_neutral_rad                // calibrated neutral horn angle for takeup reference (V2: pi/2, V1: 0)
 ) {
+    if (count < 1 || 2 * count > MAX_P) return;
     const int P = 2 * count;
     const int local_env = threadIdx.y;
     const int p = threadIdx.x;
@@ -1178,7 +1239,8 @@ extern "C" __global__ void external_kernel_v3(
 
         // 1. Each plate thread updates its own tendon servo & takeup in parallel (with deadband + Capstan pull load)
         const double radius = horn_r, guide = guide_d;
-        const double takeup_offset = guide - radius;
+        const double sv_ref = fmax(servo_neutral_rad, 0.0);
+        const double takeup_offset = takeup_raw_cuda(sv_ref, radius, guide, crank_mode);
         const double s_tlim = servo_torque_limit[b];
         const double s_slim = servo_speed_limit[b];
         double cap_mt = dyn[3];
@@ -1188,45 +1250,58 @@ extern "C" __global__ void external_kernel_v3(
         if (sv_db < 0.0) sv_db = 0.0;
 
         double sv = servo[b * P + p];
-        double chord = sqrt(guide * guide + radius * radius - 2.0 * guide * radius * cos(sv));
+        double chord = sqrt(fmax(guide * guide + radius * radius - 2.0 * guide * radius * cos(sv), 0.0));
         if (chord < 1e-9) chord = 1e-9;
         double lever;
         if (crank_mode) {
             lever = radius * guide * fabs(sin(sv)) / chord;
             if (lever > radius) lever = radius;
         } else {
-            const double alpha = acos(radius / guide);
-            lever = (sv <= alpha) ? (radius * guide * sin(sv) / chord) : radius;
+            double rg = fmin(fmax(radius / fmax(guide, 1e-9), -1.0), 1.0);
+            const double alpha = acos(rg);
+            lever = (sv <= alpha) ? (radius * guide * fabs(sin(sv)) / chord) : radius;
+            if (lever > radius) lever = radius;
         }
         int seg = p >> 1;
         int pair = p & 1;
         double tsum = tension[(b * count + seg) * 4 + 2 * pair] +
                       tension[(b * count + seg) * 4 + 2 * pair + 1];
         double load = tsum * lever * exp(cap_mt);
-        double raw_err = target[b * P + p] - sv;
+        const double sv_lo = (servo_max_rad > servo_min_rad) ? servo_min_rad : 0.0;
+        const double sv_hi = (servo_max_rad > servo_min_rad) ? servo_max_rad : 3.14159265358979323846;
+        const bool outside_stops = (sv < sv_lo) || (sv > sv_hi);
+        // Project target into legal range and bypass deadband while recovering from outside [sv_lo, sv_hi]
+        // (prevents stalling at 25.5 deg when recovering from 0 -> 26 deg with 0.5 deg deadband).
+        double tgt_eff = outside_stops ? fmin(fmax(target[b * P + p], sv_lo), sv_hi) : target[b * P + p];
+        double raw_err = tgt_eff - sv;
         double sgn_e = (raw_err > 0.0) ? 1.0 : ((raw_err < 0.0) ? -1.0 : 0.0);
-        double eff_err = sgn_e * fmax(fabs(raw_err) - sv_db, 0.0);
+        double eff_err = outside_stops ? raw_err : (sgn_e * fmax(fabs(raw_err) - sv_db, 0.0));
         double inc = eff_err;
         double max_inc = s_slim * h;
         if (inc > max_inc) inc = max_inc;
         if (inc < -max_inc) inc = -max_inc;
-        if (inc > 0.0) {
+        if (s_tlim <= 1e-12) {
+            inc = 0.0;
+        } else if (inc > 0.0) {
+            // Tension opposes pulling/shortening (inc > 0); payout (inc < 0) is assisted, never trapped.
             double scale = 1.0 - load / s_tlim;
             if (scale < 0.0) scale = 0.0;
             if (scale > 1.0) scale = 1.0;
             inc *= scale;
         }
-        sh_sv_vel[local_env][p] = inc / h;
-        sv += inc;
-        servo[b * P + p] = sv;
-        chord = sqrt(guide * guide + radius * radius - 2.0 * guide * radius * cos(sv));
-        if (crank_mode) {
-            sh_takeup[local_env][p] = chord - takeup_offset;
+        double sv_next = sv + inc;
+        if (sv >= sv_lo && sv <= sv_hi) {
+            sv_next = fmin(fmax(sv_next, sv_lo), sv_hi);
+        } else if (sv < sv_lo) {
+            sv_next = fmin(fmax(sv_next, sv), sv_hi);
         } else {
-            const double alpha = acos(radius / guide);
-            const double tang_base = sqrt(guide * guide - radius * radius);
-            sh_takeup[local_env][p] = ((sv <= alpha) ? chord : (tang_base + radius * (sv - alpha))) - takeup_offset;
+            sv_next = fmax(fmin(sv_next, sv), sv_lo);
         }
+        sv_next = fmin(fmax(sv_next, 0.0), 3.14159265358979323846);
+        sh_sv_vel[local_env][p] = (sv_next - sv) / h;
+        sv = sv_next;
+        servo[b * P + p] = sv;
+        sh_takeup[local_env][p] = takeup_raw_cuda(sv, radius, guide, crank_mode) - takeup_offset;
     }
     __syncthreads();
 
@@ -1276,8 +1351,9 @@ extern "C" __global__ void external_kernel_v3(
                     ten = k_ten * ext + c_eff * spd;
                     if (ten < 0.0) ten = 0.0;
                     if (cap_mt_t > 0.0) {
+                        // Strictly dissipative Capstan friction (never amplifies delivered tension > ten_raw).
                         double sv_v = sh_sv_vel[local_env][2 * seg + (k >> 1)];
-                        double pull_frac = (sv_v > 0.0) ? tanh(sv_v / 0.35) : 0.0;
+                        double pull_frac = tanh(fmax(sv_v, 0.0) / 0.35);
                         ten *= exp(-cap_mt_t * pull_frac);
                     }
                 }
@@ -1293,19 +1369,53 @@ extern "C" __global__ void external_kernel_v3(
                 }
             }
 
+            // 4-point damped rim-stop contact (r_stop = 0.055 m): identical total force when flat,
+            // exact balanced restoring rim moments & Kelvin-Voigt damping under plate tilt.
             double sep[3] = {xbp[0] - xa[0], xbp[1] - xa[1], xbp[2] - xa[2]};
             const double* Rpa = sh_Rp[local_env][pa];
+            const double* Rpb = sh_Rp[local_env][pb];
             double axis[3] = {-Rpa[0], -Rpa[3], -Rpa[6]};
-            double gap = dot3(sep, axis);
-            if (gap < stop_gap) {
-                double mag = 50000.0 * (stop_gap - gap);
-                double push[3] = {mag * axis[0], mag * axis[1], mag * axis[2]};
-                double tp[3]; cross3(sep, push, tp);
-                #pragma unroll
-                for (int c = 0; c < 3; ++c) {
-                    fbp[c] += push[c];
-                    fa[c] -= push[c];
-                    fa[3 + c] -= tp[c];
+            const double r_stop = 0.055;
+            const double k_rim = 12500.0;
+            const double c_rim = 20.0;
+            const double rim_pts[4][2] = {
+                { r_stop, 0.0},
+                {-r_stop, 0.0},
+                {0.0,  r_stop},
+                {0.0, -r_stop}
+            };
+            #pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                double ly = rim_pts[ri][0], lz = rim_pts[ri][1];
+                double rb[3] = {
+                    Rpb[1] * ly + Rpb[2] * lz,
+                    Rpb[4] * ly + Rpb[5] * lz,
+                    Rpb[7] * ly + Rpb[8] * lz
+                };
+                double dk[3] = {sep[0] + rb[0], sep[1] + rb[1], sep[2] + rb[2]};
+                double gap_k = dot3(dk, axis);
+                if (gap_k < stop_gap) {
+                    double crb[3], cra[3];
+                    cross3(vbp + 3, rb, crb);
+                    cross3(va + 3, dk, cra);
+                    double rv[3] = {
+                        (vbp[0] + crb[0]) - (va[0] + cra[0]),
+                        (vbp[1] + crb[1]) - (va[1] + cra[1]),
+                        (vbp[2] + crb[2]) - (va[2] + cra[2])
+                    };
+                    double rel_vn = dot3(rv, axis);
+                    double mag_k = fmax(k_rim * (stop_gap - gap_k) - c_rim * rel_vn, 0.0);
+                    double push_k[3] = {mag_k * axis[0], mag_k * axis[1], mag_k * axis[2]};
+                    double tb_k[3], ta_k[3];
+                    cross3(rb, push_k, tb_k);
+                    cross3(dk, push_k, ta_k);
+                    #pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        fbp[c] += push_k[c];
+                        fbp[3 + c] += tb_k[c];
+                        fa[c] -= push_k[c];
+                        fa[3 + c] -= ta_k[c];
+                    }
                 }
             }
             #pragma unroll
@@ -1376,10 +1486,33 @@ extern "C" __global__ void external_kernel_v3(
                 last_yaw_torque[b * (count - 1) + j] = yt;
                 last_yaw_cap[b * (count - 1) + j] = cap;
 
+                // Damped mechanical yaw hard bump stop (V2: 35 deg) using exact yaw gradient
+                // a = Ra * (-u_z*u_x/d, -u_z*u_y/d, 1) where u = Ra^T * Rb * e_x, d = u_x^2 + u_y^2.
+                double yaw_hard_lim = (yaw_hard_limit_rad > 0.0) ? yaw_hard_limit_rad : 0.6108652381980153;
+                double u_z = Rpa[2] * Rpb[0] + Rpa[5] * Rpb[3] + Rpa[8] * Rpb[6];
+                double d_xy = r00 * r00 + r10 * r10;
+                double a_yaw[3] = {axis[0], axis[1], axis[2]};
+                if (d_xy > 1e-6) {
+                    double alx = -u_z * r00 / d_xy;
+                    double aly = -u_z * r10 / d_xy;
+                    a_yaw[0] = Rpa[0] * alx + Rpa[1] * aly + Rpa[2];
+                    a_yaw[1] = Rpa[3] * alx + Rpa[4] * aly + Rpa[5];
+                    a_yaw[2] = Rpa[6] * alx + Rpa[7] * aly + Rpa[8];
+                }
+                double rate_yaw = dot3(omega, a_yaw);
+                double tau_bump = 0.0;
+                double abs_yaw = fabs(yaw_cur);
+                if (abs_yaw > yaw_hard_lim) {
+                    double sgn_y = (yaw_cur >= 0.0) ? 1.0 : -1.0;
+                    double pen_y = abs_yaw - yaw_hard_lim;
+                    double mag_y = fmax(60.0 * pen_y + 0.20 * (sgn_y * rate_yaw), 0.0);
+                    tau_bump = -sgn_y * mag_y;
+                }
+
                 double align_c[3]; cross3(axis_b, axis, align_c);
                 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    double tq = yt * axis[c] + 20.0 * align_c[c] - 0.1 * (omega[c] - axis[c] * rate);
+                    double tq = yt * axis[c] + tau_bump * a_yaw[c] + 20.0 * align_c[c] - 0.1 * (omega[c] - axis[c] * rate);
                     fbp[3 + c] += tq;
                     fa[3 + c] -= tq;
                 }
@@ -1395,7 +1528,11 @@ extern "C" __global__ void external_kernel_v3(
 
     // 3. Each plate thread computes its 2 passive wheels in parallel & writes plate_ext[b, p]
     if (active_thread) {
-        const double wrad = wheel_radius;
+        const bool is_v2_rig = (count == 6) && (mounts[1 * 6 + 2] > 0.4);
+        const bool is_omni_caster = is_v2_rig && (p == P - 1);
+        const bool plate_has_wheel = (has_wheel == nullptr) || (has_wheel[p] != 0);
+        const double pipe_node_r = is_v2_rig ? 0.0722 : 0.074;
+        const double wrad = (is_omni_caster && caster_radius > 0.0) ? caster_radius : wheel_radius;
         const double winertia = 0.5 * wheel_mass_kg * wrad * wrad;
         const double wstiff = 2000.0, wdamp = 8.0, wvisc = 2e-6;
         const double wgain = wstiff * h + wdamp;
@@ -1431,15 +1568,45 @@ extern "C" __global__ void external_kernel_v3(
         }
 
         double axle[3] = {Rpp[1], Rpp[4], Rpp[7]};
-        double rim_raw[3] = {-axle[0] * axle[2], -axle[1] * axle[2], 1.0 - axle[2] * axle[2]};
-        double rim_u[3]; unit3(rim_raw, rim_u);
-        double rim[3] = {-wrad * rim_u[0], -wrad * rim_u[1], -wrad * rim_u[2]};
 
         if (contact_model_id == 0 && !implicit_contact) {
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 int64_t wid = ((int64_t)b * P + p) * 2 + s;
+                if (!plate_has_wheel) {
+                    double* mem_w = memory + wid * 3;
+                    mem_w[0] = mem_w[1] = mem_w[2] = 0.0;
+                    spin[wid] = 0.0;
+                    support[wid] = 0.0;
+                    last_slip[wid * 2 + 0] = 0.0;
+                    last_slip[wid * 2 + 1] = 0.0;
+                    ratchet_play[wid] = 0.0;
+                    soil_sinkage[wid] = 0.0;
+                    continue;
+                }
                 double offset[3]; qrot(xp + 3, mounts + (p * 2 + s) * 3, offset);
+                // Determine slope-aware ground normal at wheel center before computing rim contact point.
+                double wcx = xp[0] + offset[0], wcy = xp[1] + offset[1];
+                double dz_dx_c = g_sx, dz_dy_c = g_sy, z_gc = g_sx * wcx + g_sy * wcy;
+                if (g_amp != 0.0) {
+                    double s_x = sin(g_kx * wcx), c_x = cos(g_kx * wcx);
+                    double s_y = sin(g_ky * wcy), c_y = cos(g_ky * wcy);
+                    z_gc += g_amp * s_x * c_y;
+                    dz_dx_c += g_amp * g_kx * c_x * c_y;
+                    dz_dy_c -= g_amp * g_ky * s_x * s_y;
+                }
+                eval_obs_field_d(wcx, wcy, obs_b, z_gc, dz_dx_c, dz_dy_c);
+                double up_c_raw[3] = {-dz_dx_c, -dz_dy_c, 1.0};
+                double up_c[3]; unit3(up_c_raw, up_c);
+                double rim[3];
+                if (is_omni_caster) {
+                    rim[0] = -wrad * up_c[0]; rim[1] = -wrad * up_c[1]; rim[2] = -wrad * up_c[2];
+                } else {
+                    double ax_up = dot3(axle, up_c);
+                    double rim_raw[3] = {up_c[0] - ax_up * axle[0], up_c[1] - ax_up * axle[1], up_c[2] - ax_up * axle[2]};
+                    double rim_u[3]; unit3(rim_raw, rim_u);
+                    rim[0] = -wrad * rim_u[0]; rim[1] = -wrad * rim_u[1]; rim[2] = -wrad * rim_u[2];
+                }
                 double arm[3] = {offset[0] + rim[0], offset[1] + rim[1], offset[2] + rim[2]};
                 double cr[3]; cross3(vp + 3, arm, cr);
                 double vel[3] = {vp[0] + cr[0], vp[1] + cr[1], vp[2] + cr[2]};
@@ -1475,19 +1642,32 @@ extern "C" __global__ void external_kernel_v3(
 
                 double b0 = -wstiff * m0 - wgain * tv0;
                 double b1 = -wstiff * m1 - wgain * tv1;
-                double limit = env_roll * normal * wrad;
-                double om = (winertia * sp / h - wrad * b0 - limit) / (winertia / h + wrad * wrad * wgain + wvisc);
-                if (om < 0.0) om = 0.0;
+                double limit = (is_omni_caster ? 0.005 : env_roll) * normal * wrad;
+                double om;
+                if (is_omni_caster) {
+                    double nd = winertia * sp / h - wrad * b0;
+                    double sgn_nd = (nd > 0.0) ? 1.0 : ((nd < 0.0) ? -1.0 : 0.0);
+                    om = sgn_nd * fmax(fabs(nd) - limit, 0.0) / (winertia / h + wrad * wrad * wgain + wvisc);
+                } else {
+                    om = (winertia * sp / h - wrad * b0 - limit) / (winertia / h + wrad * wrad * wgain + wvisc);
+                    if (om < 0.0) om = 0.0;
+                }
                 double f0 = b0 + wgain * wrad * om;
                 double f1 = b1;
                 double mag = hypot(f0, f1);
-                double cap = mu * normal;
+                double cap = (is_omni_caster ? 0.015 : mu) * normal;
                 bool sliding = mag > cap;
                 double scale = sliding ? (cap / (mag > 1e-15 ? mag : 1e-15)) : 1.0;
                 f0 *= scale; f1 *= scale;
 
-                om = (winertia * sp / h - wrad * f0 - limit) / (winertia / h + wvisc);
-                if (om < 0.0) om = 0.0;
+                if (is_omni_caster) {
+                    double nds = winertia * sp / h - wrad * f0;
+                    double sgn_nds = (nds > 0.0) ? 1.0 : ((nds < 0.0) ? -1.0 : 0.0);
+                    om = sgn_nds * fmax(fabs(nds) - limit, 0.0) / (winertia / h + wvisc);
+                } else {
+                    om = (winertia * sp / h - wrad * f0 - limit) / (winertia / h + wvisc);
+                    if (om < 0.0) om = 0.0;
+                }
                 double reaction = winertia * (om - sp) / h + wrad * f0;
                 double sl0 = tv0 - wrad * om;
                 double sl1 = tv1;
@@ -1534,7 +1714,7 @@ extern "C" __global__ void external_kernel_v3(
                 if (pc[0] > 0.5) {
                     double f_gp[3] = {0.0, 0.0, 0.0};
                     double k_unused[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                    eval_pipe_contact_cuda(xp, vp, pc, 0.074, h, 0, 1.0, 18.0, f_gp, k_unused, fn_w);
+                    eval_pipe_contact_cuda(xp, vp, pc, pipe_node_r, h, 0, 1.0, 18.0, f_gp, k_unused, fn_w);
                     fp[0] += f_gp[0]; fp[1] += f_gp[1]; fp[2] += f_gp[2];
                 } else {
                     const double* wc = wall_cfg + (int64_t)b * 5;
@@ -1576,7 +1756,39 @@ extern "C" __global__ void external_kernel_v3(
             #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 int64_t wid = ((int64_t)b * P + p) * 2 + s;
+                if (!plate_has_wheel) {
+                    double* mem_w = memory + wid * 3;
+                    mem_w[0] = mem_w[1] = mem_w[2] = 0.0;
+                    spin[wid] = 0.0;
+                    support[wid] = 0.0;
+                    last_slip[wid * 2 + 0] = 0.0;
+                    last_slip[wid * 2 + 1] = 0.0;
+                    ratchet_play[wid] = 0.0;
+                    soil_sinkage[wid] = 0.0;
+                    continue;
+                }
                 double offset[3]; qrot(xp + 3, mounts + (p * 2 + s) * 3, offset);
+                double wcx = xp[0] + offset[0], wcy = xp[1] + offset[1];
+                double dz_dx_c = g_sx, dz_dy_c = g_sy, z_gc = g_sx * wcx + g_sy * wcy;
+                if (g_amp != 0.0) {
+                    double s_x = sin(g_kx * wcx), c_x = cos(g_kx * wcx);
+                    double s_y = sin(g_ky * wcy), c_y = cos(g_ky * wcy);
+                    z_gc += g_amp * s_x * c_y;
+                    dz_dx_c += g_amp * g_kx * c_x * c_y;
+                    dz_dy_c -= g_amp * g_ky * s_x * s_y;
+                }
+                eval_obs_field_d(wcx, wcy, obs_b, z_gc, dz_dx_c, dz_dy_c);
+                double up_c_raw[3] = {-dz_dx_c, -dz_dy_c, 1.0};
+                double up_c[3]; unit3(up_c_raw, up_c);
+                double rim[3];
+                if (is_omni_caster) {
+                    rim[0] = -wrad * up_c[0]; rim[1] = -wrad * up_c[1]; rim[2] = -wrad * up_c[2];
+                } else {
+                    double ax_up = dot3(axle, up_c);
+                    double rim_raw[3] = {up_c[0] - ax_up * axle[0], up_c[1] - ax_up * axle[1], up_c[2] - ax_up * axle[2]};
+                    double rim_u[3]; unit3(rim_raw, rim_u);
+                    rim[0] = -wrad * rim_u[0]; rim[1] = -wrad * rim_u[1]; rim[2] = -wrad * rim_u[2];
+                }
                 double arm[3] = {offset[0] + rim[0], offset[1] + rim[1], offset[2] + rim[2]};
                 double cr[3]; cross3(vp + 3, arm, cr);
                 double vel[3] = {vp[0] + cr[0], vp[1] + cr[1], vp[2] + cr[2]};
@@ -1660,40 +1872,95 @@ extern "C" __global__ void external_kernel_v3(
 
                 double b0 = -wstiff * m0 - wgain * tv0;
                 double b1 = -wstiff * m1 - wgain * tv1;
-                double limit = env_roll * normal * wrad + env_clutch_drag;
-                double omega_min = (env_backlash > 0.0) ? (-play / h) : 0.0;
+                double eff_roll = is_omni_caster ? 0.005 : env_roll;
+                double eff_drag = is_omni_caster ? 0.0 : env_clutch_drag;
+                double eff_bl = is_omni_caster ? 0.0 : env_backlash;
+                double eff_mu_fwd = is_omni_caster ? 0.015 : mu;
+                double eff_mu_lat = is_omni_caster ? 0.015 : (mu * env_mu_lat_r);
+                double eff_rut_lat_k = is_omni_caster ? 0.0 : env_rut_lat_k;
+                double limit = eff_roll * normal * wrad + eff_drag;
+                double omega_min = is_omni_caster ? -1e12 : ((eff_bl > 0.0) ? (-play / h) : 0.0);
 
                 double n_drive = inv_dt_I * sp - wrad * b0;
                 double sgn_nd = (n_drive > 0.0) ? 1.0 : ((n_drive < 0.0) ? -1.0 : 0.0);
                 double drive_net = sgn_nd * fmax(fabs(n_drive) - limit, 0.0);
                 double omega_unc = drive_net / denom_coup;
-                double om = fmax(omega_unc, omega_min);
+                double om = is_omni_caster ? omega_unc : fmax(omega_unc, omega_min);
 
-                double f0 = b0 + wgain * wrad * om;
-                double f1 = b1;
+                double f0_raw = b0 + wgain * wrad * om;
+                double f1_raw = b1;
 
                 double stribeck = 1.0;
-                if (env_static_mu_r > 1.0) {
+                if (env_static_mu_r > 1.0 && !is_omni_caster) {
                     double vs_est = hypot(tv0 - wrad * om, tv1);
                     double ratio = vs_est / 0.03;
                     stribeck = 1.0 + (env_static_mu_r - 1.0) * exp(-(ratio * ratio));
                 }
 
-                double cap_fwd = mu * stribeck * normal;
-                double cap_lat = (mu * env_mu_lat_r) * stribeck * normal;
+                double cap_fwd = eff_mu_fwd * stribeck * normal;
+                double cap_lat = eff_mu_lat * stribeck * normal;
                 bool has_normal = (cap_fwd > 1e-15) && (cap_lat > 1e-15);
-                double u0 = has_normal ? (f0 / cap_fwd) : 0.0;
-                double u1 = has_normal ? (f1 / cap_lat) : 0.0;
+                double u0 = has_normal ? (f0_raw / cap_fwd) : 0.0;
+                double u1 = has_normal ? (f1_raw / cap_lat) : 0.0;
                 double ell = hypot(u0, u1);
                 bool sliding = (!has_normal) || (ell > 1.0);
                 double scale = has_normal ? fmin(1.0, 1.0 / fmax(ell, 1e-15)) : 0.0;
-                f0 *= scale;
-                f1 *= scale;
+                double f0 = f0_raw * scale;
+                double f1 = f1_raw * scale;
 
                 double n_drive_sat = inv_dt_I * sp - wrad * f0;
                 double sgn_nds = (n_drive_sat > 0.0) ? 1.0 : ((n_drive_sat < 0.0) ? -1.0 : 0.0);
                 double drive_sat_net = sgn_nds * fmax(fabs(n_drive_sat) - limit, 0.0);
-                om = fmax(drive_sat_net / denom_sat, omega_min);
+                om = is_omni_caster ? (drive_sat_net / denom_sat) : fmax(drive_sat_net / denom_sat, omega_min);
+
+                // Fixed-point Stribeck iteration so (f0, f1, om, stribeck) satisfy the exact friction cone
+                // evaluated at the final post-saturation slip speed (guaranteed zero cone overshoot).
+                if (env_static_mu_r > 1.0 && !is_omni_caster && has_normal) {
+                    for (int it = 0; it < 8; ++it) {
+                        double vs_post = hypot(tv0 - wrad * om, tv1);
+                        double ratio_p = vs_post / 0.03;
+                        double sb_new = 1.0 + (env_static_mu_r - 1.0) * exp(-(ratio_p * ratio_p));
+                        double sb_next = 0.5 * (stribeck + sb_new);
+                        bool converged = fabs(sb_new - stribeck) <= 1e-9;
+                        stribeck = converged ? sb_new : sb_next;
+                        cap_fwd = eff_mu_fwd * stribeck * normal;
+                        cap_lat = eff_mu_lat * stribeck * normal;
+                        has_normal = (cap_fwd > 1e-15) && (cap_lat > 1e-15);
+                        u0 = has_normal ? (f0_raw / cap_fwd) : 0.0;
+                        u1 = has_normal ? (f1_raw / cap_lat) : 0.0;
+                        ell = hypot(u0, u1);
+                        sliding = (!has_normal) || (ell > 1.0);
+                        scale = has_normal ? fmin(1.0, 1.0 / fmax(ell, 1e-15)) : 0.0;
+                        f0 = f0_raw * scale;
+                        f1 = f1_raw * scale;
+                        n_drive_sat = inv_dt_I * sp - wrad * f0;
+                        sgn_nds = (n_drive_sat > 0.0) ? 1.0 : ((n_drive_sat < 0.0) ? -1.0 : 0.0);
+                        drive_sat_net = sgn_nds * fmax(fabs(n_drive_sat) - limit, 0.0);
+                        om = fmax(drive_sat_net / denom_sat, omega_min);
+                        if (converged) break;
+                    }
+                    // Final conservative cone check at exact converged om.
+                    double vs_fin = hypot(tv0 - wrad * om, tv1);
+                    double ratio_f = vs_fin / 0.03;
+                    double sb_fin = 1.0 + (env_static_mu_r - 1.0) * exp(-(ratio_f * ratio_f));
+                    if (sb_fin < stribeck) {
+                        stribeck = sb_fin;
+                        cap_fwd = eff_mu_fwd * stribeck * normal;
+                        cap_lat = eff_mu_lat * stribeck * normal;
+                        has_normal = (cap_fwd > 1e-15) && (cap_lat > 1e-15);
+                        u0 = has_normal ? (f0_raw / cap_fwd) : 0.0;
+                        u1 = has_normal ? (f1_raw / cap_lat) : 0.0;
+                        ell = hypot(u0, u1);
+                        sliding = (!has_normal) || (ell > 1.0);
+                        scale = has_normal ? fmin(1.0, 1.0 / fmax(ell, 1e-15)) : 0.0;
+                        f0 = f0_raw * scale;
+                        f1 = f1_raw * scale;
+                        n_drive_sat = inv_dt_I * sp - wrad * f0;
+                        sgn_nds = (n_drive_sat > 0.0) ? 1.0 : ((n_drive_sat < 0.0) ? -1.0 : 0.0);
+                        drive_sat_net = sgn_nds * fmax(fabs(n_drive_sat) - limit, 0.0);
+                        om = fmax(drive_sat_net / denom_sat, omega_min);
+                    }
+                }
 
                 double reaction = inv_dt_I * (om - sp) + wrad * f0;
                 double sl0 = tv0 - wrad * om;
@@ -1702,29 +1969,44 @@ extern "C" __global__ void external_kernel_v3(
                 double nm0 = sliding ? -(f0 + wdamp * sl0) / wstiff : (m0 + h * sl0);
                 double nm1 = sliding ? -(f1 + wdamp * sl1) / wstiff : (m1 + h * sl1);
 
-                double new_play = (env_backlash > 0.0) ? fmin(fmax(play + om * h, 0.0), env_backlash) : 0.0;
+                double new_play = (eff_bl > 0.0) ? fmin(fmax(play + om * h, 0.0), eff_bl) : 0.0;
 
                 double f_rut_lat = 0.0, c_rut_lat = 0.0;
-                if (env_rut_lat_k > 0.0) {
+                if (eff_rut_lat_k > 0.0) {
                     double th_lat = tanh(tv1 / 0.02);
                     double rut_act = has_normal ? new_rut : 0.0;
-                    f_rut_lat = -(env_rut_lat_k * rut_act) * th_lat;
-                    c_rut_lat = (env_rut_lat_k * rut_act / 0.02) * fmax(1.0 - th_lat * th_lat, 0.0);
+                    f_rut_lat = -(eff_rut_lat_k * rut_act) * th_lat;
+                    c_rut_lat = (eff_rut_lat_k * rut_act / 0.02) * fmax(1.0 - th_lat * th_lat, 0.0);
                 }
                 double f1_tot = f1 + f_rut_lat;
 
-                double tau_z = 0.0, c_piv_tan = 0.0;
-                if ((env_patch_r > 0.0) && (wheel_pivot_mu > 0.0)) {
+                double tau_piv = 0.0, c_piv_tan = 0.0, wz_n = 0.0;
+                if ((env_patch_r > 0.0) && (wheel_pivot_mu > 0.0) && !is_omni_caster) {
                     double piv_cap = (2.0 / 3.0) * wheel_pivot_mu * env_patch_r * normal;
-                    double th_wz = tanh(vp[5] / 0.15);
-                    tau_z = -piv_cap * th_wz;
+                    wz_n = dot3(vp + 3, up_g);
+                    double th_wz = tanh(wz_n / 0.15);
+                    tau_piv = -piv_cap * th_wz;
                     c_piv_tan = (piv_cap / 0.15) * fmax(1.0 - th_wz * th_wz, 0.0);
                 }
 
-                bool free_rolling = (fabs(n_drive_sat) > limit) && (om > omega_min);
+                bool free_rolling = (fabs(n_drive_sat) > limit) && (is_omni_caster || (om > omega_min));
                 double g_fwd = free_rolling ? (wgain * (denom_sat / denom_coup)) : wgain;
                 double ct_fwd_tan = g_fwd * scale;
                 double ct_lat_tan = wgain * scale + c_rut_lat;
+                double ct_off_tan = 0.0;
+                if (sliding && has_normal && ell > 1.0) {
+                    double inv_ell = 1.0 / ell;
+                    double s0_n = u0 * inv_ell;
+                    double s1_n = u1 * inv_ell;
+                    double c00 = g_fwd * inv_ell * fmax(1.0 - s0_n * s0_n, 0.0);
+                    double c11 = wgain * inv_ell * fmax(1.0 - s1_n * s1_n, 0.0);
+                    double ar = cap_fwd / cap_lat;
+                    double raw_off = -0.5 * (s0_n * s1_n) * (wgain * inv_ell * ar + g_fwd * inv_ell / ar);
+                    double lim_off = 0.9 * sqrt(fmax(c00 * c11, 0.0));
+                    ct_fwd_tan = c00;
+                    ct_lat_tan = c11 + c_rut_lat;
+                    ct_off_tan = isfinite(raw_off) ? fmin(fmax(raw_off, -lim_off), lim_off) : 0.0;
+                }
 
                 last_slip[wid * 2 + 0] = sl0;
                 last_slip[wid * 2 + 1] = sl1;
@@ -1736,12 +2018,12 @@ extern "C" __global__ void external_kernel_v3(
                     ratchet_play[wid] = new_play;
                 } else {
                     mem_w[0] = mem_w[1] = mem_w[2] = 0.0;
-                    if (env_clutch_drag > 0.0) {
+                    if (eff_drag > 0.0) {
                         double n_air = inv_dt_I * sp;
                         double sgn_na = (n_air > 0.0) ? 1.0 : ((n_air < 0.0) ? -1.0 : 0.0);
-                        double sp_air = fmax(sgn_na * fmax(fabs(n_air) - env_clutch_drag, 0.0) / denom_sat, omega_min);
+                        double sp_air = fmax(sgn_na * fmax(fabs(n_air) - eff_drag, 0.0) / denom_sat, omega_min);
                         spin[wid] = sp_air;
-                        ratchet_play[wid] = (env_backlash > 0.0) ? fmin(fmax(play + sp_air * h, 0.0), env_backlash) : 0.0;
+                        ratchet_play[wid] = (eff_bl > 0.0) ? fmin(fmax(play + sp_air * h, 0.0), eff_bl) : 0.0;
                     } else {
                         spin[wid] = sp * coast_decay;
                     }
@@ -1762,9 +2044,8 @@ extern "C" __global__ void external_kernel_v3(
                     #pragma unroll
                     for (int c = 0; c < 3; ++c) {
                         fp[c] += Fw[c];
-                        fp[3 + c] += toff[c] + rt[c] - axle[c] * rt_ax + reaction * axle[c];
+                        fp[3 + c] += toff[c] + rt[c] - axle[c] * rt_ax + reaction * axle[c] + tau_piv * up_g[c];
                     }
-                    fp[5] += tau_z;
 
                     if (implicit_contact) {
                         double cr_j0[3], cr_j1[3], cr_j2[3];
@@ -1775,17 +2056,21 @@ extern "C" __global__ void external_kernel_v3(
                         double j1[6] = {lat[0], lat[1], lat[2], cr_j1[0], cr_j1[1], cr_j1[2]};
                         double j2[6] = {up_g[0], up_g[1], up_g[2], cr_j2[0], cr_j2[1], cr_j2[2]};
 
-                        double s0 = ct_fwd_tan * tv0;
-                        double s1 = ct_lat_tan * tv1;
+                        double s0 = ct_fwd_tan * tv0 + ct_off_tan * tv1;
+                        double s1 = ct_off_tan * tv0 + ct_lat_tan * tv1;
                         double s2 = cn_tan * vn;
                         #pragma unroll
                         for (int r = 0; r < 6; ++r) {
                             fp[r] += s0 * j0[r] + s1 * j1[r] + s2 * j2[r];
                         }
-                        fp[5] += c_piv_tan * vp[5];
+                        #pragma unroll
+                        for (int c = 0; c < 3; ++c) {
+                            fp[3 + c] += (c_piv_tan * wz_n) * up_g[c];
+                        }
 
                         double w0 = h * ct_fwd_tan;
                         double w1 = h * ct_lat_tan;
+                        double w01 = h * ct_off_tan;
                         double w2 = h * cn_tan + h * h * kn_tan;
                         double wp = h * c_piv_tan;
                         int k = 0;
@@ -1793,10 +2078,21 @@ extern "C" __global__ void external_kernel_v3(
                         for (int r = 0; r < 6; ++r) {
                             #pragma unroll
                             for (int c = 0; c <= r; ++c) {
-                                kc_tri[k++] += w0 * j0[r] * j0[c] + w1 * j1[r] * j1[c] + w2 * j2[r] * j2[c];
+                                kc_tri[k++] += w0 * j0[r] * j0[c]
+                                             + w1 * j1[r] * j1[c]
+                                             + w01 * (j0[r] * j1[c] + j1[r] * j0[c])
+                                             + w2 * j2[r] * j2[c];
                             }
                         }
-                        kc_tri[20] += wp;
+                        #pragma unroll
+                        for (int r = 0; r < 3; ++r) {
+                            int rr = 3 + r;
+                            int roff = (rr * (rr + 1)) >> 1;
+                            #pragma unroll
+                            for (int c = 0; c <= r; ++c) {
+                                kc_tri[roff + 3 + c] += wp * up_g[r] * up_g[c];
+                            }
+                        }
                     }
                 }
             }
@@ -1808,7 +2104,7 @@ extern "C" __global__ void external_kernel_v3(
                 if (pc[0] > 0.5) {
                     double f_gp[3] = {0.0, 0.0, 0.0};
                     double k_gp[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-                    eval_pipe_contact_cuda(xp, vp, pc, 0.074, h, implicit_contact, 1.0, 18.0, f_gp, k_gp, fn_w);
+                    eval_pipe_contact_cuda(xp, vp, pc, pipe_node_r, h, implicit_contact, 1.0, 18.0, f_gp, k_gp, fn_w);
                     fp[0] += f_gp[0]; fp[1] += f_gp[1]; fp[2] += f_gp[2];
                     if (implicit_contact) {
                         #pragma unroll
@@ -1884,9 +2180,9 @@ __device__ __forceinline__ void segment_solve_kernel_v3_impl(
     const double* __restrict__ K_pack,           // (S, E, 16)
     const double* __restrict__ M_pack,           // (S, E, 16)
     const double* __restrict__ A_pack,           // (S, E, 16)
-    const double* __restrict__ plate_inertia,    // (3,)
+    const double* __restrict__ plate_inertia,    // (3,) if !per_plate_inertia; (P, 3) I_O about plate origin if per_plate_inertia
     double* __restrict__ strip_buf,              // (E-2, 78, B*S) coalesced!
-    bool* __restrict__ failed,                   // (1,)
+    uint32_t* __restrict__ failed,               // (1,) aligned u32 written via atomicExch
     double rayleigh_alpha,
     const double* __restrict__ plate_masses,     // (B, P)
     const double* __restrict__ rayleigh_beta,    // (B,)
@@ -1897,7 +2193,10 @@ __device__ __forceinline__ void segment_solve_kernel_v3_impl(
     double* __restrict__ last_strip_wall_force,  // (B, S)
     double* __restrict__ last_strip_min_z,       // (B, S)
     double gravity_z,
-    const double* __restrict__ obs_field         // (B, 16)
+    const double* __restrict__ obs_field,        // (B, 16)
+    int per_plate_inertia,
+    const double* __restrict__ strip_arc_lengths,// nullable (S,) true discrete arc length sum_e L[s, e]
+    const double* __restrict__ plate_com_offsets // nullable (P, 3) body-frame CoM offset (already scaled by overhang_scale)
 ) {
     const int E = (E_FIXED > 0) ? E_FIXED : E_rt;
     const int N_int = E - 1;
@@ -1912,10 +2211,12 @@ __device__ __forceinline__ void segment_solve_kernel_v3_impl(
     const int64_t gtid = (int64_t)blockIdx.x * blockDim.x + tid;
     if (gtid >= total_strips) return;
 
-    // Exact active mask for this 32-thread warp (0xffffffffu on all full warps; safe on tail warps when B*S % 32 != 0)
+    // Exact active masks: warp_mask covers the whole warp; seg_mask covers this 8-lane segment so
+    // an independent retry on one segment never deadlocks sibling segments in the same warp.
     const int64_t warp_base = (int64_t)blockIdx.x * blockDim.x + (tid & ~31);
     const int64_t warp_rem = total_strips - warp_base;
     const unsigned warp_mask = (warp_rem >= 32) ? 0xffffffffu : ((1u << (int)warp_rem) - 1u);
+    const unsigned seg_mask = warp_mask & (0xffu << (tid & 24));
 
     const int lane = tid & 7;         // 0..7 strip lane within 8-lane segment sub-warp
     const int seg_in_blk = tid >> 3;  // 0..(SEGS_PER_BLOCK-1) segment within block
@@ -1929,505 +2230,599 @@ __device__ __forceinline__ void segment_solve_kernel_v3_impl(
     double* xb = x + (int64_t)b * D * 7;
     double* vb = v + (int64_t)b * D * 6;
     const int32_t* sn = strip_nodes + s * (E + 1);
+    const double strip_arc_len = (strip_arc_lengths != nullptr) ? __ldg(strip_arc_lengths + s) : 0.0;
     const double m_c = 1.0 + rayleigh_alpha * h;
     const double k_c = rayleigh_beta[b] * h + h * h;
     const double* gg_b = ground_geom + (int64_t)b * 5;
     const double* obs_b = obs_field ? (obs_field + (int64_t)b * 16) : nullptr;
     const double* pc_b = pipe_cfg + (int64_t)b * 12;
+
     double strip_wall_sum = 0.0;
     double strip_min_z = 1e6;
-
-    bool ok = true;
-
     double D_cur_tri[21];
     double r_cur[6];
     double G0_cur[6][6];
-
-    // -----------------------------------------------------------------------
-    // Stage 1 (Prologue): Element e = 0 (front plate p0 -> first interior node)
-    // -----------------------------------------------------------------------
-    {
-        int n0 = sn[0], n1 = sn[1];
-        double R[9], off0[3], off1_unused[3], rhs0[12], A0[16];
-        compute_element_frame_and_rhs<true, false>(
-            xb + n0 * 7, xb + n1 * 7, vb + n0 * 6, vb + n1 * 6,
-            transforms + ((s * E + 0) * 2 + 0) * 7,
-            nullptr,
-            rest_local + (s * E + 0) * 12,
-            K_pack + (s * E + 0) * 16,
-            M_pack + (s * E + 0) * 16,
-            __ldg(lengths + s * E + 0), h, m_c, k_c, gravity_z,
-            R, off0, off1_unused, rhs0, A0
-        );
-
-        #pragma unroll
-        for (int r = 0; r < 6; ++r) {
-            sh_end0[21 + r][tid] = rhs0[r];
-            r_cur[r] = rhs0[6 + r];
-        }
-
-        double Q00[3][3], Q11[3][3], Q01[3][3];
-        rot_diag_3x3(R, A0[0], A0[1], A0[2], Q00);
-        rot_diag_3x3(R, A0[3], A0[4], A0[5], Q11);
-        rot_two_3x3(R, A0[6], A0[7], Q01);
-
-        // Un-sheared A11_0 lower triangle -> D_cur_tri
-        {
-            int idx = 0;
-            #pragma unroll
-            for (int r = 0; r < 3; ++r) {
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) D_cur_tri[idx++] = Q00[r][c];
-            }
-            #pragma unroll
-            for (int r = 0; r < 3; ++r) {
-                #pragma unroll
-                for (int c = 0; c < 3; ++c) D_cur_tri[idx++] = -Q01[c][r];
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) D_cur_tri[idx++] = Q11[r][c];
-            }
-        }
-
-        // A00_0 with front-plate offset shear -> sh_end0[0..20]
-        {
-            double A00[6][6];
-            #pragma unroll
-            for (int r = 0; r < 3; ++r) {
-                #pragma unroll
-                for (int c = 0; c < 3; ++c) {
-                    A00[r][c]         = Q00[r][c];
-                    A00[r][3 + c]     = Q01[r][c];
-                    A00[3 + r][c]     = Q01[c][r];
-                    A00[3 + r][3 + c] = Q11[r][c];
-                }
-            }
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                double rlin[3] = {A00[r][0], A00[r][1], A00[r][2]};
-                double cr[3]; cross3(off0, rlin, cr);
-                A00[r][3] += cr[0]; A00[r][4] += cr[1]; A00[r][5] += cr[2];
-            }
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                double c0[3] = {A00[0][c], A00[1][c], A00[2][c]};
-                double cr0[3]; cross3(off0, c0, cr0);
-                A00[3][c] += cr0[0]; A00[4][c] += cr0[1]; A00[5][c] += cr0[2];
-            }
-            int k = 0;
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) sh_end0[k++][tid] = A00[r][c];
-            }
-        }
-
-        // A01_0 with front-plate left-shear -> G0_cur = A01_0^T
-        {
-            double A01[6][6];
-            build_A01_unsheared(R, A0, A01);
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                double c1[3] = {A01[0][c], A01[1][c], A01[2][c]};
-                double cr1[3]; cross3(off0, c1, cr1);
-                A01[3][c] += cr1[0]; A01[4][c] += cr1[1]; A01[5][c] += cr1[2];
-            }
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                #pragma unroll
-                for (int c = 0; c < 6; ++c) G0_cur[r][c] = A01[c][r];
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Stage 2 (Interior Sweep): i = 0 .. N_int - 2 (elements e_next = 1 .. E - 2)
-    // Pure interior elements: both has_off0 and has_off1 are compile-time false!
-    // -----------------------------------------------------------------------
-    #pragma unroll 1
-    for (int i = 0; i < N_int - 1; ++i) {
-        const int e_next = i + 1;
-        const int n0 = sn[e_next], n1 = sn[e_next + 1];
-
-        double R[9], off0_unused[3], off1_unused[3], rhs_n[12], rhs_tail[6], Ae[16];
-        compute_element_frame_and_rhs<false, false>(
-            xb + n0 * 7, xb + n1 * 7, vb + n0 * 6, vb + n1 * 6,
-            nullptr, nullptr,
-            rest_local + (s * E + e_next) * 12,
-            K_pack + (s * E + e_next) * 16,
-            M_pack + (s * E + e_next) * 16,
-            __ldg(lengths + s * E + e_next), h, m_c, k_c, gravity_z,
-            R, off0_unused, off1_unused, rhs_n, Ae
-        );
-
-        #pragma unroll
-        for (int r = 0; r < 6; ++r) {
-            r_cur[r] += rhs_n[r];
-            rhs_tail[r] = rhs_n[6 + r];
-        }
-        add_A00_unsheared_tri(R, Ae, D_cur_tri);
-        eval_strip_node_contact_cuda(
-            xb + n0 * 7, vb + n0 * 6, gg_b, obs_b, pc_b, ground_contact, strip_node_contact, h,
-            r_cur, D_cur_tri, strip_wall_sum, strip_min_z
-        );
-
-        if (!chol_6x6_packed(D_cur_tri)) ok = false;
-        solve_L_6x1_inplace(D_cur_tri, r_cur);
-        solve_L_6x6_inplace(D_cur_tri, G0_cur);
-
-        // On-the-fly front-plate Schur update: endA00 -= Y0_i^T @ Y0_i, endr0 -= Y0_i^T @ y_i
-        {
-            int tri_idx = 0;
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                double sr = 0.0;
-                #pragma unroll
-                for (int k = 0; k < 6; ++k) sr += G0_cur[k][r] * r_cur[k];
-                sh_end0[21 + r][tid] -= sr;
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) {
-                    double sa = 0.0;
-                    #pragma unroll
-                    for (int k = 0; k < 6; ++k) sa += G0_cur[k][r] * G0_cur[k][c];
-                    sh_end0[tri_idx++][tid] -= sa;
-                }
-            }
-        }
-
-        // Compute W_i = L_i^{-1} A01_n in-place and stream [b_tilde, C0_tilde, U_tilde] to strip_buf
-        double W_i[6][6];
-        build_A01_unsheared(R, Ae, W_i);
-        solve_L_6x6_inplace(D_cur_tri, W_i);
-
-        {
-            double* base = strip_buf + (int64_t)i * BUF_STRIDE * total_strips + gtid;
-            int idx = 0;
-            double col[6];
-
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) col[r] = r_cur[r];
-            solve_LT_6x1_inplace(D_cur_tri, col);
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) base[(int64_t)(idx++) * total_strips] = col[r];
-
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) col[r] = G0_cur[r][c];
-                solve_LT_6x1_inplace(D_cur_tri, col);
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) base[(int64_t)(idx++) * total_strips] = col[r];
-            }
-
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) col[r] = W_i[r][c];
-                solve_LT_6x1_inplace(D_cur_tri, col);
-                #pragma unroll
-                for (int r = 0; r < 6; ++r) base[(int64_t)(idx++) * total_strips] = col[r];
-            }
-        }
-
-        // Advance D_cur_tri, r_cur, and G0_cur to interior node i + 1
-        set_A11_minus_WtW_tri(R, Ae, W_i, D_cur_tri);
-
-        {
-            double r_next[6];
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                double sy = 0.0;
-                #pragma unroll
-                for (int k = 0; k < 6; ++k) sy += W_i[k][r] * r_cur[k];
-                r_next[r] = rhs_tail[r] - sy;
-            }
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) r_cur[r] = r_next[r];
-        }
-
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) {
-            double gcol[6];
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                double sg = 0.0;
-                #pragma unroll
-                for (int k = 0; k < 6; ++k) sg += W_i[k][r] * G0_cur[k][c];
-                gcol[r] = -sg;
-            }
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) G0_cur[r][c] = gcol[r];
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Stage 3 (Epilogue): Last interior node i = N_int - 1 (element e_last = E - 1)
-    // + Sub-warp register shuffle Schur reduction + 12x12 plate solve + broadcast
-    // -----------------------------------------------------------------------
     double A01_last[6][6];
-    {
-        const int e_last = E - 1;
-        const int n0 = sn[e_last], n1 = sn[e_last + 1];
+    double vp[12] = {0.0};
+    bool seg_ok = false;
 
-        double R[9], off0_unused[3], off1[3], rhs_n[12], rhs_tail[6], Al[16];
-        compute_element_frame_and_rhs<false, true>(
-            xb + n0 * 7, xb + n1 * 7, vb + n0 * 6, vb + n1 * 6,
-            nullptr,
-            transforms + ((s * E + e_last) * 2 + 1) * 7,
-            rest_local + (s * E + e_last) * 12,
-            K_pack + (s * E + e_last) * 16,
-            M_pack + (s * E + e_last) * 16,
-            __ldg(lengths + s * E + e_last), h, m_c, k_c, gravity_z,
-            R, off0_unused, off1, rhs_n, Al
-        );
+    // Attempt 0: full K_geo (compression clamped to 0.8 * P_cr_clamped_strip).
+    // Attempt 1 (only if any 6x6 or 12x12 Cholesky fails): drop compressive K_geo softening only.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int allow_kgeo_comp = (attempt == 0) ? 1 : 0;
+        bool ok = true;
+        strip_wall_sum = 0.0;
+        strip_min_z = 1e6;
 
-        #pragma unroll
-        for (int r = 0; r < 6; ++r) {
-            r_cur[r] += rhs_n[r];
-            rhs_tail[r] = rhs_n[6 + r];
-        }
-        add_A00_unsheared_tri(R, Al, D_cur_tri);
-        eval_strip_node_contact_cuda(
-            xb + n0 * 7, vb + n0 * 6, gg_b, obs_b, pc_b, ground_contact, strip_node_contact, h,
-            r_cur, D_cur_tri, strip_wall_sum, strip_min_z
-        );
-        if (strip_node_contact || (pc_b[0] > 0.5 && pc_b[10] > 0.0)) {
-            last_strip_wall_force[(int64_t)b * S + s] = strip_wall_sum;
-            last_strip_min_z[(int64_t)b * S + s] = strip_min_z;
-        }
-
-        if (!chol_6x6_packed(D_cur_tri)) ok = false;
-        solve_L_6x1_inplace(D_cur_tri, r_cur);
-        solve_L_6x6_inplace(D_cur_tri, G0_cur);
-
-        // Final front-plate Schur accumulation
+        // -----------------------------------------------------------------------
+        // Stage 1 (Prologue): Element e = 0 (front plate p0 -> first interior node)
+        // -----------------------------------------------------------------------
         {
-            int tri_idx = 0;
+            int n0 = sn[0], n1 = sn[1];
+            double R[9], off0[3], off1_unused[3], rhs0[12], A0[16];
+            compute_element_frame_and_rhs<true, false>(
+                xb + n0 * 7, xb + n1 * 7, vb + n0 * 6, vb + n1 * 6,
+                transforms + ((s * E + 0) * 2 + 0) * 7,
+                nullptr,
+                rest_local + (s * E + 0) * 12,
+                K_pack + (s * E + 0) * 16,
+                M_pack + (s * E + 0) * 16,
+                __ldg(lengths + s * E + 0), h, m_c, k_c, gravity_z, E,
+                strip_arc_len, allow_kgeo_comp,
+                R, off0, off1_unused, rhs0, A0
+            );
+
             #pragma unroll
             for (int r = 0; r < 6; ++r) {
-                double sr = 0.0;
+                sh_end0[21 + r][tid] = rhs0[r];
+                r_cur[r] = rhs0[6 + r];
+            }
+
+            double Q00[3][3], Q11[3][3], Q01[3][3];
+            rot_diag_3x3(R, A0[0], A0[1], A0[2], Q00);
+            rot_diag_3x3(R, A0[3], A0[4], A0[5], Q11);
+            rot_two_3x3(R, A0[6], A0[7], Q01);
+
+            {
+                int idx = 0;
                 #pragma unroll
-                for (int k = 0; k < 6; ++k) sr += G0_cur[k][r] * r_cur[k];
-                sh_end0[21 + r][tid] -= sr;
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) {
-                    double sa = 0.0;
+                for (int r = 0; r < 3; ++r) {
                     #pragma unroll
-                    for (int k = 0; k < 6; ++k) sa += G0_cur[k][r] * G0_cur[k][c];
-                    sh_end0[tri_idx++][tid] -= sa;
+                    for (int c = 0; c <= r; ++c) D_cur_tri[idx++] = Q00[r][c];
                 }
-            }
-        }
-
-        // Build A01_last with back-plate right-shear and solve Y1_last = L_last^{-1} A01_last in-place
-        build_A01_unsheared(R, Al, A01_last);
-        #pragma unroll
-        for (int r = 0; r < 6; ++r) {
-            double r0[3] = {A01_last[r][0], A01_last[r][1], A01_last[r][2]};
-            double cr0[3]; cross3(off1, r0, cr0);
-            A01_last[r][3] += cr0[0]; A01_last[r][4] += cr0[1]; A01_last[r][5] += cr0[2];
-        }
-        solve_L_6x6_inplace(D_cur_tri, A01_last);
-
-        double* seg_sm = sh_seg[seg_in_blk];
-
-        // Sub-warp shuffle reduction (1/2): rows 0..5 (endA00_tri[0..20] and endr0[0..5])
-        {
-            int t0 = 0;
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                int row_off = (r * (r + 1)) >> 1;
                 #pragma unroll
-                for (int c = 0; c <= r; ++c) {
-                    double v_sum = subwarp_reduce_sum8(warp_mask, sh_end0[t0++][tid]);
-                    if (lane == 0) seg_sm[row_off + c] = v_sum;
+                for (int r = 0; r < 3; ++r) {
+                    #pragma unroll
+                    for (int c = 0; c < 3; ++c) D_cur_tri[idx++] = -Q01[c][r];
+                    #pragma unroll
+                    for (int c = 0; c <= r; ++c) D_cur_tri[idx++] = Q11[r][c];
                 }
-                double r_sum = subwarp_reduce_sum8(warp_mask, sh_end0[21 + r][tid]);
-                if (lane == 0) seg_sm[78 + r] = r_sum;
             }
-        }
 
-        // Sub-warp shuffle reduction (2/2): rows 6..11 (endA10, endr1, and stash Y1^T Y1 in freed sh_end0)
-        {
-            int t1 = 0;
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                int row_idx = 6 + r;
-                int row_off = (row_idx * (row_idx + 1)) >> 1;
+            {
+                double A00[6][6];
+                #pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    #pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        A00[r][c]         = Q00[r][c];
+                        A00[r][3 + c]     = Q01[r][c];
+                        A00[3 + r][c]     = Q01[c][r];
+                        A00[3 + r][3 + c] = Q11[r][c];
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    double rlin[3] = {A00[r][0], A00[r][1], A00[r][2]};
+                    double cr[3]; cross3(off0, rlin, cr);
+                    A00[r][3] += cr[0]; A00[r][4] += cr[1]; A00[r][5] += cr[2];
+                }
                 #pragma unroll
                 for (int c = 0; c < 6; ++c) {
-                    double sa10 = 0.0;
-                    #pragma unroll
-                    for (int k = 0; k < 6; ++k) sa10 += A01_last[k][r] * G0_cur[k][c];
-                    double v_sum = subwarp_reduce_sum8(warp_mask, -sa10);
-                    if (lane == 0) seg_sm[row_off + c] = v_sum;
+                    double c0[3] = {A00[0][c], A00[1][c], A00[2][c]};
+                    double cr0[3]; cross3(off0, c0, cr0);
+                    A00[3][c] += cr0[0]; A00[4][c] += cr0[1]; A00[5][c] += cr0[2];
                 }
-                double sr1 = 0.0;
+                int k = 0;
                 #pragma unroll
-                for (int k = 0; k < 6; ++k) sr1 += A01_last[k][r] * r_cur[k];
-                double r_sum = subwarp_reduce_sum8(warp_mask, rhs_tail[r] - sr1);
-                if (lane == 0) seg_sm[78 + 6 + r] = r_sum;
-
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) {
-                    double sa11 = 0.0;
+                for (int r = 0; r < 6; ++r) {
                     #pragma unroll
-                    for (int k = 0; k < 6; ++k) sa11 += A01_last[k][r] * A01_last[k][c];
-                    sh_end0[t1++][tid] = sa11;
+                    for (int c = 0; c <= r; ++c) sh_end0[k++][tid] = A00[r][c];
+                }
+            }
+
+            {
+                double A01[6][6];
+                build_A01_unsheared(R, A0, A01);
+                #pragma unroll
+                for (int c = 0; c < 6; ++c) {
+                    double c1[3] = {A01[0][c], A01[1][c], A01[2][c]};
+                    double cr1[3]; cross3(off0, c1, cr1);
+                    A01[3][c] += cr1[0]; A01[4][c] += cr1[1]; A01[5][c] += cr1[2];
+                }
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    #pragma unroll
+                    for (int c = 0; c < 6; ++c) G0_cur[r][c] = A01[c][r];
                 }
             }
         }
 
-        // Convert y_last -> b_last, Y0_last -> C0_last, Y1_last -> C1_last in-place (frees D_cur_tri)
-        solve_LT_6x1_inplace(D_cur_tri, r_cur);
-        solve_LT_6x6_inplace(D_cur_tri, G0_cur);
-        solve_LT_6x6_inplace(D_cur_tri, A01_last);
+        // -----------------------------------------------------------------------
+        // Stage 2 (Interior Sweep): i = 0 .. N_int - 2 (elements e_next = 1 .. E - 2)
+        // -----------------------------------------------------------------------
+        #pragma unroll 1
+        for (int i = 0; i < N_int - 1; ++i) {
+            const int e_next = i + 1;
+            const int n0 = sn[e_next], n1 = sn[e_next + 1];
 
-        // Assemble A11_last with back-plate shear and shuffle-reduce endA11_tri = A11_last - Y1^T Y1
-        {
-            double Q00[3][3], Q11[3][3], Q01[3][3], A11_last[6][6];
-            rot_diag_3x3(R, Al[0], Al[1], Al[2], Q00);
-            rot_diag_3x3(R, Al[3], Al[4], Al[5], Q11);
-            rot_two_3x3(R, Al[6], Al[7], Q01);
+            double R[9], off0_unused[3], off1_unused[3], rhs_n[12], rhs_tail[6], Ae[16];
+            compute_element_frame_and_rhs<false, false>(
+                xb + n0 * 7, xb + n1 * 7, vb + n0 * 6, vb + n1 * 6,
+                nullptr, nullptr,
+                rest_local + (s * E + e_next) * 12,
+                K_pack + (s * E + e_next) * 16,
+                M_pack + (s * E + e_next) * 16,
+                __ldg(lengths + s * E + e_next), h, m_c, k_c, gravity_z, E,
+                strip_arc_len, allow_kgeo_comp,
+                R, off0_unused, off1_unused, rhs_n, Ae
+            );
 
             #pragma unroll
-            for (int r = 0; r < 3; ++r) {
+            for (int r = 0; r < 6; ++r) {
+                r_cur[r] += rhs_n[r];
+                rhs_tail[r] = rhs_n[6 + r];
+            }
+            add_A00_unsheared_tri(R, Ae, D_cur_tri);
+            eval_strip_node_contact_cuda(
+                xb + n0 * 7, vb + n0 * 6, gg_b, obs_b, pc_b, ground_contact, strip_node_contact, h,
+                r_cur, D_cur_tri, strip_wall_sum, strip_min_z
+            );
+
+            if (ok && chol_6x6_packed(D_cur_tri)) {
+                solve_L_6x1_inplace(D_cur_tri, r_cur);
+                solve_L_6x6_inplace(D_cur_tri, G0_cur);
+
+                {
+                    int tri_idx = 0;
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) {
+                        double sr = 0.0;
+                        #pragma unroll
+                        for (int k = 0; k < 6; ++k) sr += G0_cur[k][r] * r_cur[k];
+                        sh_end0[21 + r][tid] -= sr;
+                        #pragma unroll
+                        for (int c = 0; c <= r; ++c) {
+                            double sa = 0.0;
+                            #pragma unroll
+                            for (int k = 0; k < 6; ++k) sa += G0_cur[k][r] * G0_cur[k][c];
+                            sh_end0[tri_idx++][tid] -= sa;
+                        }
+                    }
+                }
+
+                double W_i[6][6];
+                build_A01_unsheared(R, Ae, W_i);
+                solve_L_6x6_inplace(D_cur_tri, W_i);
+
+                {
+                    double* base = strip_buf + (int64_t)i * BUF_STRIDE * total_strips + gtid;
+                    int idx = 0;
+                    double col[6];
+
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) col[r] = r_cur[r];
+                    solve_LT_6x1_inplace(D_cur_tri, col);
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) base[(int64_t)(idx++) * total_strips] = col[r];
+
+                    #pragma unroll
+                    for (int c = 0; c < 6; ++c) {
+                        #pragma unroll
+                        for (int r = 0; r < 6; ++r) col[r] = G0_cur[r][c];
+                        solve_LT_6x1_inplace(D_cur_tri, col);
+                        #pragma unroll
+                        for (int r = 0; r < 6; ++r) base[(int64_t)(idx++) * total_strips] = col[r];
+                    }
+
+                    #pragma unroll
+                    for (int c = 0; c < 6; ++c) {
+                        #pragma unroll
+                        for (int r = 0; r < 6; ++r) col[r] = W_i[r][c];
+                        solve_LT_6x1_inplace(D_cur_tri, col);
+                        #pragma unroll
+                        for (int r = 0; r < 6; ++r) base[(int64_t)(idx++) * total_strips] = col[r];
+                    }
+                }
+
+                set_A11_minus_WtW_tri(R, Ae, W_i, D_cur_tri);
+
+                {
+                    double r_next[6];
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) {
+                        double sy = 0.0;
+                        #pragma unroll
+                        for (int k = 0; k < 6; ++k) sy += W_i[k][r] * r_cur[k];
+                        r_next[r] = rhs_tail[r] - sy;
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) r_cur[r] = r_next[r];
+                }
+
+                #pragma unroll
+                for (int c = 0; c < 6; ++c) {
+                    double gcol[6];
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) {
+                        double sg = 0.0;
+                        #pragma unroll
+                        for (int k = 0; k < 6; ++k) sg += W_i[k][r] * G0_cur[k][c];
+                        gcol[r] = -sg;
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) G0_cur[r][c] = gcol[r];
+                }
+            } else {
+                ok = false;
+            }
+        }
+
+        // -----------------------------------------------------------------------
+        // Stage 3 (Epilogue): Last interior node i = N_int - 1 (element e_last = E - 1)
+        // + Sub-warp register shuffle Schur reduction + 12x12 plate solve
+        // -----------------------------------------------------------------------
+        {
+            const int e_last = E - 1;
+            const int n0 = sn[e_last], n1 = sn[e_last + 1];
+
+            double R[9], off0_unused[3], off1[3], rhs_n[12], rhs_tail[6], Al[16];
+            compute_element_frame_and_rhs<false, true>(
+                xb + n0 * 7, xb + n1 * 7, vb + n0 * 6, vb + n1 * 6,
+                nullptr,
+                transforms + ((s * E + e_last) * 2 + 1) * 7,
+                rest_local + (s * E + e_last) * 12,
+                K_pack + (s * E + e_last) * 16,
+                M_pack + (s * E + e_last) * 16,
+                __ldg(lengths + s * E + e_last), h, m_c, k_c, gravity_z, E,
+                strip_arc_len, allow_kgeo_comp,
+                R, off0_unused, off1, rhs_n, Al
+            );
+
+            #pragma unroll
+            for (int r = 0; r < 6; ++r) {
+                r_cur[r] += rhs_n[r];
+                rhs_tail[r] = rhs_n[6 + r];
+            }
+            add_A00_unsheared_tri(R, Al, D_cur_tri);
+            eval_strip_node_contact_cuda(
+                xb + n0 * 7, vb + n0 * 6, gg_b, obs_b, pc_b, ground_contact, strip_node_contact, h,
+                r_cur, D_cur_tri, strip_wall_sum, strip_min_z
+            );
+
+            if (ok && chol_6x6_packed(D_cur_tri)) {
+                solve_L_6x1_inplace(D_cur_tri, r_cur);
+                solve_L_6x6_inplace(D_cur_tri, G0_cur);
+
+                {
+                    int tri_idx = 0;
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) {
+                        double sr = 0.0;
+                        #pragma unroll
+                        for (int k = 0; k < 6; ++k) sr += G0_cur[k][r] * r_cur[k];
+                        sh_end0[21 + r][tid] -= sr;
+                        #pragma unroll
+                        for (int c = 0; c <= r; ++c) {
+                            double sa = 0.0;
+                            #pragma unroll
+                            for (int k = 0; k < 6; ++k) sa += G0_cur[k][r] * G0_cur[k][c];
+                            sh_end0[tri_idx++][tid] -= sa;
+                        }
+                    }
+                }
+
+                build_A01_unsheared(R, Al, A01_last);
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    double r0[3] = {A01_last[r][0], A01_last[r][1], A01_last[r][2]};
+                    double cr0[3]; cross3(off1, r0, cr0);
+                    A01_last[r][3] += cr0[0]; A01_last[r][4] += cr0[1]; A01_last[r][5] += cr0[2];
+                }
+                solve_L_6x6_inplace(D_cur_tri, A01_last);
+            } else {
+                ok = false;
+            }
+
+            // Reduce interior Cholesky health across all 8 lanes in this segment BEFORE trusting seg_sm.
+            int any_int_fail = subwarp_reduce_or8(seg_mask, ok ? 0 : 1);
+
+            double* seg_sm = sh_seg[seg_in_blk];
+            {
+                int t0 = 0;
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    int row_off = (r * (r + 1)) >> 1;
+                    #pragma unroll
+                    for (int c = 0; c <= r; ++c) {
+                        double v_sum = subwarp_reduce_sum8(seg_mask, ok ? sh_end0[t0][tid] : 0.0);
+                        ++t0;
+                        if (lane == 0) seg_sm[row_off + c] = v_sum;
+                    }
+                    double r_sum = subwarp_reduce_sum8(seg_mask, ok ? sh_end0[21 + r][tid] : 0.0);
+                    if (lane == 0) seg_sm[78 + r] = r_sum;
+                }
+            }
+
+            {
+                int t1 = 0;
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    int row_idx = 6 + r;
+                    int row_off = (row_idx * (row_idx + 1)) >> 1;
+                    #pragma unroll
+                    for (int c = 0; c < 6; ++c) {
+                        double sa10 = 0.0;
+                        if (ok) {
+                            #pragma unroll
+                            for (int k = 0; k < 6; ++k) sa10 += A01_last[k][r] * G0_cur[k][c];
+                        }
+                        double v_sum = subwarp_reduce_sum8(seg_mask, -sa10);
+                        if (lane == 0) seg_sm[row_off + c] = v_sum;
+                    }
+                    double sr1 = 0.0;
+                    if (ok) {
+                        #pragma unroll
+                        for (int k = 0; k < 6; ++k) sr1 += A01_last[k][r] * r_cur[k];
+                    }
+                    double r_sum = subwarp_reduce_sum8(seg_mask, ok ? (rhs_tail[r] - sr1) : 0.0);
+                    if (lane == 0) seg_sm[78 + 6 + r] = r_sum;
+
+                    #pragma unroll
+                    for (int c = 0; c <= r; ++c) {
+                        double sa11 = 0.0;
+                        if (ok) {
+                            #pragma unroll
+                            for (int k = 0; k < 6; ++k) sa11 += A01_last[k][r] * A01_last[k][c];
+                        }
+                        sh_end0[t1++][tid] = sa11;
+                    }
+                }
+            }
+
+            if (ok) {
+                solve_LT_6x1_inplace(D_cur_tri, r_cur);
+                solve_LT_6x6_inplace(D_cur_tri, G0_cur);
+                solve_LT_6x6_inplace(D_cur_tri, A01_last);
+            }
+
+            {
+                double Q00[3][3], Q11[3][3], Q01[3][3], A11_last[6][6];
+                rot_diag_3x3(R, Al[0], Al[1], Al[2], Q00);
+                rot_diag_3x3(R, Al[3], Al[4], Al[5], Q11);
+                rot_two_3x3(R, Al[6], Al[7], Q01);
+
+                #pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    #pragma unroll
+                    for (int c = 0; c < 3; ++c) {
+                        A11_last[r][c]         = Q00[r][c];
+                        A11_last[r][3 + c]     = -Q01[r][c];
+                        A11_last[3 + r][c]     = -Q01[c][r];
+                        A11_last[3 + r][3 + c] = Q11[r][c];
+                    }
+                }
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    double r1[3] = {A11_last[r][0], A11_last[r][1], A11_last[r][2]};
+                    double cr1[3]; cross3(off1, r1, cr1);
+                    A11_last[r][3] += cr1[0]; A11_last[r][4] += cr1[1]; A11_last[r][5] += cr1[2];
+                }
+                #pragma unroll
+                for (int c = 0; c < 6; ++c) {
+                    double c1[3] = {A11_last[0][c], A11_last[1][c], A11_last[2][c]};
+                    double cr1[3]; cross3(off1, c1, cr1);
+                    A11_last[3][c] += cr1[0]; A11_last[4][c] += cr1[1]; A11_last[5][c] += cr1[2];
+                }
+
+                int t1 = 0;
+                #pragma unroll
+                for (int r = 0; r < 6; ++r) {
+                    int row_idx = 6 + r;
+                    int row_off = (row_idx * (row_idx + 1)) >> 1;
+                    #pragma unroll
+                    for (int c = 0; c <= r; ++c) {
+                        double v_sum = subwarp_reduce_sum8(seg_mask, ok ? (A11_last[r][c] - sh_end0[t1][tid]) : 0.0);
+                        ++t1;
+                        if (lane == 0) seg_sm[row_off + 6 + c] = v_sum;
+                    }
+                }
+            }
+
+            // Lane 0 assembles exact 6x6 eccentric spatial inertia M_O for both plates + solves 12x12 SPD.
+            // Does NOT write vb or call se3_integrate until all 8 lanes confirm seg_ok!
+            int lane0_ok = 0;
+            if (lane == 0 && any_int_fail == 0) {
+                const double ms = mass_scale[b];
+                const double m0 = plate_masses[(int64_t)b * P + p0] * ms;
+                const double m1 = plate_masses[(int64_t)b * P + p1] * ms;
+                const double ray = 1.0 + rayleigh_alpha * h;
+                double R0[9], R1[9];
+                qmat(xb + p0 * 7 + 3, R0);
+                qmat(xb + p1 * 7 + 3, R1);
+                double I0_diag[3], I1_diag[3];
+                if (per_plate_inertia != 0) {
+                    const double* pi0 = plate_inertia + p0 * 3;
+                    const double* pi1 = plate_inertia + p1 * 3;
+                    I0_diag[0] = pi0[0] * ms; I0_diag[1] = pi0[1] * ms; I0_diag[2] = pi0[2] * ms;
+                    I1_diag[0] = pi1[0] * ms; I1_diag[1] = pi1[1] * ms; I1_diag[2] = pi1[2] * ms;
+                } else {
+                    const double s0 = m0 / 0.28;
+                    const double s1 = m1 / 0.28;
+                    I0_diag[0] = plate_inertia[0] * s0; I0_diag[1] = plate_inertia[1] * s0; I0_diag[2] = plate_inertia[2] * s0;
+                    I1_diag[0] = plate_inertia[0] * s1; I1_diag[1] = plate_inertia[1] * s1; I1_diag[2] = plate_inertia[2] * s1;
+                }
+                double I0w[3][3], I1w[3][3];
+                rot_diag_3x3(R0, I0_diag[0], I0_diag[1], I0_diag[2], I0w);
+                rot_diag_3x3(R1, I1_diag[0], I1_diag[1], I1_diag[2], I1w);
+
+                const double* vp0_old = vb + p0 * 6;
+                const double* vp1_old = vb + p1 * 6;
+                const double* ep0 = plate_ext + ((int64_t)b * P + p0) * 6;
+                const double* ep1 = plate_ext + ((int64_t)b * P + p1) * 6;
+
                 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    A11_last[r][c]         = Q00[r][c];
-                    A11_last[r][3 + c]     = -Q01[r][c];
-                    A11_last[3 + r][c]     = -Q01[c][r];
-                    A11_last[3 + r][3 + c] = Q11[r][c];
+                    double gc = (c == 2) ? gravity_z * h : 0.0;
+                    int d0_idx = ((c * (c + 1)) >> 1) + c;
+                    int c1 = 6 + c;
+                    int d1_idx = ((c1 * (c1 + 1)) >> 1) + c1;
+                    seg_sm[d0_idx] += ray * m0;
+                    seg_sm[d1_idx] += ray * m1;
+                    seg_sm[78 + c] += h * ep0[c] + m0 * (vp0_old[c] + gc);
+                    seg_sm[78 + 6 + c] += h * ep1[c] + m1 * (vp1_old[c] + gc);
                 }
-            }
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                double r1[3] = {A11_last[r][0], A11_last[r][1], A11_last[r][2]};
-                double cr1[3]; cross3(off1, r1, cr1);
-                A11_last[r][3] += cr1[0]; A11_last[r][4] += cr1[1]; A11_last[r][5] += cr1[2];
-            }
-            #pragma unroll
-            for (int c = 0; c < 6; ++c) {
-                double c1[3] = {A11_last[0][c], A11_last[1][c], A11_last[2][c]};
-                double cr1[3]; cross3(off1, c1, cr1);
-                A11_last[3][c] += cr1[0]; A11_last[4][c] += cr1[1]; A11_last[5][c] += cr1[2];
+                #pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    int row0 = 3 + r;
+                    int row1 = 9 + r;
+                    int row0_off = (row0 * (row0 + 1)) >> 1;
+                    int row1_off = (row1 * (row1 + 1)) >> 1;
+                    #pragma unroll
+                    for (int c = 0; c <= r; ++c) {
+                        seg_sm[row0_off + 3 + c] += ray * I0w[r][c];
+                        seg_sm[row1_off + 9 + c] += ray * I1w[r][c];
+                    }
+                }
+                double w0[3] = {vp0_old[3], vp0_old[4], vp0_old[5]};
+                double w1[3] = {vp1_old[3], vp1_old[4], vp1_old[5]};
+                double Iw0[3], Iw1[3];
+                #pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    Iw0[r] = I0w[r][0] * w0[0] + I0w[r][1] * w0[1] + I0w[r][2] * w0[2];
+                    Iw1[r] = I1w[r][0] * w1[0] + I1w[r][1] * w1[1] + I1w[r][2] * w1[2];
+                }
+                double g0[3], g1[3];
+                cross3(w0, Iw0, g0);
+                cross3(w1, Iw1, g1);
+                #pragma unroll
+                for (int r = 0; r < 3; ++r) {
+                    seg_sm[78 + 3 + r] += h * (ep0[3 + r] - g0[r]) + Iw0[r];
+                    seg_sm[78 + 9 + r] += h * (ep1[3 + r] - g1[r]) + Iw1[r];
+                }
+
+                // Exact eccentric 6x6 spatial inertia coupling M_O = [[m*I, -m*[r_w]x], [+m*[r_w]x, I_O_w]]
+                // with bias terms (-m*w x (w x r_w), +m*r_w x g): gives alpha == 0 identically in free fall
+                // and exact cantilevered overhang pitch moment when supported at casters/strips/joints.
+                if (per_plate_inertia != 0 && plate_com_offsets != nullptr) {
+                    const double* ps[2] = {plate_com_offsets + p0 * 3, plate_com_offsets + p1 * 3};
+                    const double* Rs[2] = {R0, R1};
+                    const double ms_arr[2] = {m0, m1};
+                    const double* v_old_arr[2] = {vp0_old, vp1_old};
+                    const double* w_arr[2] = {w0, w1};
+                    #pragma unroll
+                    for (int pi = 0; pi < 2; ++pi) {
+                        const double cl0 = ps[pi][0], cl1 = ps[pi][1], cl2 = ps[pi][2];
+                        if (cl0 == 0.0 && cl1 == 0.0 && cl2 == 0.0) continue;
+                        const double* Rp = Rs[pi];
+                        const double rw[3] = {
+                            Rp[0] * cl0 + Rp[1] * cl1 + Rp[2] * cl2,
+                            Rp[3] * cl0 + Rp[4] * cl1 + Rp[5] * cl2,
+                            Rp[6] * cl0 + Rp[7] * cl1 + Rp[8] * cl2
+                        };
+                        const double mp = ms_arr[pi];
+                        const double rm = ray * mp;
+                        const int off = 6 * pi;
+                        const double S[3][3] = {
+                            {    0.0, -rw[2],  rw[1]},
+                            {  rw[2],    0.0, -rw[0]},
+                            { -rw[1],  rw[0],    0.0}
+                        };
+                        #pragma unroll
+                        for (int r = 0; r < 3; ++r) {
+                            const int row_idx = off + 3 + r;
+                            const int row_off = (row_idx * (row_idx + 1)) >> 1;
+                            #pragma unroll
+                            for (int c = 0; c < 3; ++c) {
+                                seg_sm[row_off + off + c] += rm * S[r][c];
+                            }
+                        }
+                        double wxr[3], cent[3], rxvg[3];
+                        cross3(w_arr[pi], rw, wxr);
+                        cross3(w_arr[pi], wxr, cent);
+                        const double vg_old[3] = {
+                            v_old_arr[pi][0],
+                            v_old_arr[pi][1],
+                            v_old_arr[pi][2] + gravity_z * h
+                        };
+                        cross3(rw, vg_old, rxvg);
+                        #pragma unroll
+                        for (int c = 0; c < 3; ++c) {
+                            seg_sm[78 + off + c] += mp * wxr[c] - h * mp * cent[c];
+                            seg_sm[78 + off + 3 + c] += mp * rxvg[c];
+                        }
+                    }
+                }
+
+                if (implicit_contact) {
+                    const double* kc0 = plate_K_contact + ((int64_t)b * P + p0) * 21;
+                    const double* kc1 = plate_K_contact + ((int64_t)b * P + p1) * 21;
+                    int k = 0;
+                    #pragma unroll
+                    for (int r = 0; r < 6; ++r) {
+                        const int row1 = 6 + r;
+                        const int row1_off = (row1 * (row1 + 1)) >> 1;
+                        #pragma unroll
+                        for (int c = 0; c <= r; ++c) {
+                            seg_sm[k] += kc0[k];
+                            seg_sm[row1_off + 6 + c] += kc1[k];
+                            ++k;
+                        }
+                    }
+                }
+
+                if (chol_solve_12x12_packed(seg_sm)) {
+                    bool sol_ok = true;
+                    #pragma unroll
+                    for (int c = 0; c < 12; ++c) {
+                        double vc = seg_sm[78 + c];
+                        if (!isfinite(vc)) sol_ok = false;
+                        vp[c] = vc;
+                    }
+                    lane0_ok = sol_ok ? 1 : 0;
+                }
             }
 
-            int t1 = 0;
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                int row_idx = 6 + r;
-                int row_off = (row_idx * (row_idx + 1)) >> 1;
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) {
-                    double v_sum = subwarp_reduce_sum8(warp_mask, A11_last[r][c] - sh_end0[t1++][tid]);
-                    if (lane == 0) seg_sm[row_off + 6 + c] = v_sum;
-                }
-            }
+            lane0_ok = __shfl_sync(seg_mask, lane0_ok, 0, 8);
+            seg_ok = (any_int_fail == 0) && (lane0_ok != 0);
+            if (seg_ok) break;
         }
     }
 
-    // Lane 0 adds plate mass/inertia + external loads, solves 12x12 SPD Cholesky in-place, and integrates plates
-    double vp[12] = {0.0};
-    int lane0_ok = 1;
+    if (strip_node_contact || (pc_b[0] > 0.5 && pc_b[10] > 0.0)) {
+        last_strip_wall_force[(int64_t)b * S + s] = strip_wall_sum;
+        last_strip_min_z[(int64_t)b * S + s] = strip_min_z;
+    }
+
+    if (!seg_ok) {
+        if (lane == 0) atomicExch(failed, 1u);
+        return;
+    }
+
+    // Broadcast validated plate velocities from lane 0 across this 8-lane segment and commit state.
+    #pragma unroll
+    for (int c = 0; c < 12; ++c) {
+        vp[c] = __shfl_sync(seg_mask, vp[c], 0, 8);
+    }
     if (lane == 0) {
-        double* seg_sm = sh_seg[seg_in_blk];
-        const double ms = mass_scale[b];
-        const double m0 = plate_masses[(int64_t)b * P + p0] * ms;
-        const double m1 = plate_masses[(int64_t)b * P + p1] * ms;
-        const double s0 = m0 / 0.28;
-        const double s1 = m1 / 0.28;
-        const double ray = 1.0 + rayleigh_alpha * h;
-        double R0[9], R1[9];
-        qmat(xb + p0 * 7 + 3, R0);
-        qmat(xb + p1 * 7 + 3, R1);
-        double I0w[3][3], I1w[3][3];
-        rot_diag_3x3(R0, plate_inertia[0] * s0, plate_inertia[1] * s0, plate_inertia[2] * s0, I0w);
-        rot_diag_3x3(R1, plate_inertia[0] * s1, plate_inertia[1] * s1, plate_inertia[2] * s1, I1w);
-
-        const double* vp0_old = vb + p0 * 6;
-        const double* vp1_old = vb + p1 * 6;
-        const double* ep0 = plate_ext + ((int64_t)b * P + p0) * 6;
-        const double* ep1 = plate_ext + ((int64_t)b * P + p1) * 6;
-
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            double gc = (c == 2) ? gravity_z * h : 0.0;
-            int d0_idx = ((c * (c + 1)) >> 1) + c;
-            int c1 = 6 + c;
-            int d1_idx = ((c1 * (c1 + 1)) >> 1) + c1;
-            seg_sm[d0_idx] += ray * m0;
-            seg_sm[d1_idx] += ray * m1;
-            seg_sm[78 + c] += h * ep0[c] + m0 * (vp0_old[c] + gc);
-            seg_sm[78 + 6 + c] += h * ep1[c] + m1 * (vp1_old[c] + gc);
-        }
-        #pragma unroll
-        for (int r = 0; r < 3; ++r) {
-            int row0 = 3 + r;
-            int row1 = 9 + r;
-            int row0_off = (row0 * (row0 + 1)) >> 1;
-            int row1_off = (row1 * (row1 + 1)) >> 1;
-            #pragma unroll
-            for (int c = 0; c <= r; ++c) {
-                seg_sm[row0_off + 3 + c] += ray * I0w[r][c];
-                seg_sm[row1_off + 9 + c] += ray * I1w[r][c];
-            }
-        }
-        double w0[3] = {vp0_old[3], vp0_old[4], vp0_old[5]};
-        double w1[3] = {vp1_old[3], vp1_old[4], vp1_old[5]};
-        double Iw0[3], Iw1[3];
-        #pragma unroll
-        for (int r = 0; r < 3; ++r) {
-            Iw0[r] = I0w[r][0] * w0[0] + I0w[r][1] * w0[1] + I0w[r][2] * w0[2];
-            Iw1[r] = I1w[r][0] * w1[0] + I1w[r][1] * w1[1] + I1w[r][2] * w1[2];
-        }
-        double g0[3], g1[3];
-        cross3(w0, Iw0, g0);
-        cross3(w1, Iw1, g1);
-        #pragma unroll
-        for (int r = 0; r < 3; ++r) {
-            seg_sm[78 + 3 + r] += h * (ep0[3 + r] - g0[r]) + Iw0[r];
-            seg_sm[78 + 9 + r] += h * (ep1[3 + r] - g1[r]) + Iw1[r];
-        }
-
-        if (implicit_contact) {
-            const double* kc0 = plate_K_contact + ((int64_t)b * P + p0) * 21;
-            const double* kc1 = plate_K_contact + ((int64_t)b * P + p1) * 21;
-            int k = 0;
-            #pragma unroll
-            for (int r = 0; r < 6; ++r) {
-                const int row1 = 6 + r;
-                const int row1_off = (row1 * (row1 + 1)) >> 1;
-                #pragma unroll
-                for (int c = 0; c <= r; ++c) {
-                    seg_sm[k] += kc0[k];
-                    seg_sm[row1_off + 6 + c] += kc1[k];
-                    ++k;
-                }
-            }
-        }
-
-        if (!chol_solve_12x12_packed(seg_sm)) lane0_ok = 0;
-
         #pragma unroll
         for (int c = 0; c < 6; ++c) {
-            double v0c = seg_sm[78 + c];
-            double v1c = seg_sm[78 + 6 + c];
-            vp[c] = v0c;
-            vp[6 + c] = v1c;
-            vb[p0 * 6 + c] = v0c;
-            vb[p1 * 6 + c] = v1c;
+            vb[p0 * 6 + c] = vp[c];
+            vb[p1 * 6 + c] = vp[6 + c];
         }
         se3_integrate(xb + p0 * 7, vp, h);
         se3_integrate(xb + p1 * 7, vp + 6, h);
     }
-
-    // Register-level sub-warp broadcast of vp[0..11] + seg_ok from lane 0 to all 8 strip lanes!
-    #pragma unroll
-    for (int c = 0; c < 12; ++c) {
-        vp[c] = __shfl_sync(warp_mask, vp[c], 0, 8);
-    }
-    lane0_ok = __shfl_sync(warp_mask, lane0_ok, 0, 8);
-    const bool seg_ok = ok && (lane0_ok != 0);
 
     // Back-substitute interior velocities from i = N_int - 1 down to 0 and integrate SE(3)
     double v_cur[6];
@@ -2479,10 +2874,6 @@ __device__ __forceinline__ void segment_solve_kernel_v3_impl(
         }
         se3_integrate(xb + nid * 7, v_cur, h);
     }
-
-    if (!seg_ok) {
-        *failed = true;
-    }
 }
 
 
@@ -2502,9 +2893,9 @@ void segment_solve_kernel_v3_e16(
     const double* __restrict__ K_pack,
     const double* __restrict__ M_pack,
     const double* __restrict__ A_pack,
-    const double* __restrict__ plate_inertia,
+    const double* __restrict__ plate_inertia,    // (3,) if !per_plate_inertia; (P, 3) I_O if per_plate_inertia
     double* __restrict__ strip_buf,
-    bool* __restrict__ failed,
+    uint32_t* __restrict__ failed,
     double rayleigh_alpha,
     const double* __restrict__ plate_masses,
     const double* __restrict__ rayleigh_beta,
@@ -2515,14 +2906,18 @@ void segment_solve_kernel_v3_e16(
     double* __restrict__ last_strip_wall_force,
     double* __restrict__ last_strip_min_z,
     double gravity_z,
-    const double* __restrict__ obs_field
+    const double* __restrict__ obs_field,
+    int per_plate_inertia,
+    const double* __restrict__ strip_arc_lengths,
+    const double* __restrict__ plate_com_offsets
 ) {
     segment_solve_kernel_v3_impl<16>(
         B, count, S, E_rt, D, h, implicit_contact, x, v, plate_ext, plate_K_contact,
         mass_scale, strip_nodes, lengths, transforms, rest_local, K_pack, M_pack, A_pack,
         plate_inertia, strip_buf, failed, rayleigh_alpha, plate_masses, rayleigh_beta,
         ground_contact, strip_node_contact, ground_geom, pipe_cfg,
-        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field
+        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field, per_plate_inertia,
+        strip_arc_lengths, plate_com_offsets
     );
 }
 
@@ -2542,9 +2937,9 @@ void segment_solve_kernel_v3_e8(
     const double* __restrict__ K_pack,
     const double* __restrict__ M_pack,
     const double* __restrict__ A_pack,
-    const double* __restrict__ plate_inertia,
+    const double* __restrict__ plate_inertia,    // (3,) if !per_plate_inertia; (P, 3) I_O if per_plate_inertia
     double* __restrict__ strip_buf,
-    bool* __restrict__ failed,
+    uint32_t* __restrict__ failed,
     double rayleigh_alpha,
     const double* __restrict__ plate_masses,
     const double* __restrict__ rayleigh_beta,
@@ -2555,14 +2950,18 @@ void segment_solve_kernel_v3_e8(
     double* __restrict__ last_strip_wall_force,
     double* __restrict__ last_strip_min_z,
     double gravity_z,
-    const double* __restrict__ obs_field
+    const double* __restrict__ obs_field,
+    int per_plate_inertia,
+    const double* __restrict__ strip_arc_lengths,
+    const double* __restrict__ plate_com_offsets
 ) {
     segment_solve_kernel_v3_impl<8>(
         B, count, S, E_rt, D, h, implicit_contact, x, v, plate_ext, plate_K_contact,
         mass_scale, strip_nodes, lengths, transforms, rest_local, K_pack, M_pack, A_pack,
         plate_inertia, strip_buf, failed, rayleigh_alpha, plate_masses, rayleigh_beta,
         ground_contact, strip_node_contact, ground_geom, pipe_cfg,
-        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field
+        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field, per_plate_inertia,
+        strip_arc_lengths, plate_com_offsets
     );
 }
 
@@ -2582,9 +2981,9 @@ void segment_solve_kernel_v3_e0(
     const double* __restrict__ K_pack,
     const double* __restrict__ M_pack,
     const double* __restrict__ A_pack,
-    const double* __restrict__ plate_inertia,
+    const double* __restrict__ plate_inertia,    // (3,) if !per_plate_inertia; (P, 3) I_O if per_plate_inertia
     double* __restrict__ strip_buf,
-    bool* __restrict__ failed,
+    uint32_t* __restrict__ failed,
     double rayleigh_alpha,
     const double* __restrict__ plate_masses,
     const double* __restrict__ rayleigh_beta,
@@ -2595,13 +2994,17 @@ void segment_solve_kernel_v3_e0(
     double* __restrict__ last_strip_wall_force,
     double* __restrict__ last_strip_min_z,
     double gravity_z,
-    const double* __restrict__ obs_field
+    const double* __restrict__ obs_field,
+    int per_plate_inertia,
+    const double* __restrict__ strip_arc_lengths,
+    const double* __restrict__ plate_com_offsets
 ) {
     segment_solve_kernel_v3_impl<0>(
         B, count, S, E_rt, D, h, implicit_contact, x, v, plate_ext, plate_K_contact,
         mass_scale, strip_nodes, lengths, transforms, rest_local, K_pack, M_pack, A_pack,
         plate_inertia, strip_buf, failed, rayleigh_alpha, plate_masses, rayleigh_beta,
         ground_contact, strip_node_contact, ground_geom, pipe_cfg,
-        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field
+        last_strip_wall_force, last_strip_min_z, gravity_z, obs_field, per_plate_inertia,
+        strip_arc_lengths, plate_com_offsets
     );
 }

@@ -7,6 +7,9 @@ pub const GRANULAR_DEM_BODY_CU: &str = include_str!("../kernels/granular_dem_bod
 pub const GRANULAR_MPM_BODY_CU: &str = include_str!("../kernels/granular_mpm_body.cu");
 pub const GRASS_TURF_BODY_CU: &str = include_str!("../kernels/grass_turf_body.cu");
 pub const V2_COUPLING_SRC: &str = include_str!("../kernels/v2_coupling.cu");
+pub const TERRAIN_TELEMETRY_SRC: &str = include_str!("../kernels/terrain_telemetry.cu");
+pub const POLICY_INFER_GPU_SRC: &str = include_str!("../kernels/policy_infer_gpu.cu");
+pub const V2_PBR_RENDER_SRC: &str = include_str!("../kernels/v2_pbr_render.cu");
 
 /// Full NVRTC CUDA C++ source for `fused_physics.cu` (`external_kernel_v3` + `segment_solve_kernel_v3_*`).
 pub fn build_fused_physics_source() -> &'static str {
@@ -16,6 +19,21 @@ pub fn build_fused_physics_source() -> &'static str {
 /// NVRTC CUDA C source for PA12 v2 GPU-resident coupling kernels (`v2_coupling.cu`).
 pub fn build_v2_coupling_source() -> &'static str {
     V2_COUPLING_SRC
+}
+
+/// NVRTC CUDA C source for GPU-resident terrain telemetry & heightfield reconstruction.
+pub fn build_terrain_telemetry_source() -> &'static str {
+    TERRAIN_TELEMETRY_SRC
+}
+
+/// NVRTC CUDA C source for GPU-resident EstNet+PPO policy inference & actuator stepping.
+pub fn build_policy_infer_gpu_source() -> &'static str {
+    POLICY_INFER_GPU_SRC
+}
+
+/// NVRTC CUDA C source for pure-Rust CUDA visibility-buffer PBR rendering.
+pub fn build_v2_pbr_render_source() -> &'static str {
+    V2_PBR_RENDER_SRC
 }
 
 /// Empty SDF evaluator (`sdf_empty`) used by GrassTurf and empty-world tests.

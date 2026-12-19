@@ -164,6 +164,31 @@ fn ensure_finite_scalar(val: f64, name: &str) -> Result<f64, String> {
     }
 }
 
+fn ensure_aligned_f64_ptr(ptr: *const f64, len: usize, name: &str) -> Result<(), String> {
+    if len == 0 || ptr.is_null() {
+        return Ok(());
+    }
+    if !ptr.is_aligned() {
+        return Err(format!(
+            "unaligned pointer '{name}' (expected {}-byte alignment)",
+            align_of::<f64>()
+        ));
+    }
+    Ok(())
+}
+
+fn check_f64_byte_len(len: usize, name: &str) -> Result<(), String> {
+    let byte_len = len
+        .checked_mul(size_of::<f64>())
+        .ok_or_else(|| format!("integer overflow computing byte length for {name}"))?;
+    if byte_len > isize::MAX as usize {
+        return Err(format!(
+            "byte length ({byte_len}) for {name} exceeds isize::MAX"
+        ));
+    }
+    Ok(())
+}
+
 unsafe fn checked_f64_slice<'a>(
     ptr: *const f64,
     len: usize,
@@ -172,9 +197,11 @@ unsafe fn checked_f64_slice<'a>(
     if len == 0 {
         return Ok(&[]);
     }
+    check_f64_byte_len(len, name)?;
     if ptr.is_null() {
         return Err(format!("null pointer '{name}' with nonzero length {len}"));
     }
+    ensure_aligned_f64_ptr(ptr, len, name)?;
     let slice = std::slice::from_raw_parts(ptr, len);
     if slice.iter().any(|x| !x.is_finite()) {
         return Err(format!("non-finite value encountered in '{name}'"));
@@ -190,9 +217,11 @@ unsafe fn checked_f64_mut_slice<'a>(
     if len == 0 {
         return Ok(&mut []);
     }
+    check_f64_byte_len(len, name)?;
     if ptr.is_null() {
         return Err(format!("null output pointer '{name}' with nonzero length {len}"));
     }
+    ensure_aligned_f64_ptr(ptr as *const f64, len, name)?;
     Ok(std::slice::from_raw_parts_mut(ptr, len))
 }
 
@@ -2937,16 +2966,24 @@ pub unsafe extern "C" fn fg_batch_step_into(
             let _ = checked_f64_slice(actions_ptr, total_act, "actions_ptr")?;
         }
         if !out_poses.is_null() && n_b > 0 {
-            let _ = checked_mul_slice_len(&[b, n_b, 7], "out_poses")?;
+            let n = checked_mul_slice_len(&[b, n_b, 7], "out_poses")?;
+            check_f64_byte_len(n, "out_poses")?;
+            ensure_aligned_f64_ptr(out_poses as *const f64, n, "out_poses")?;
         }
         if !out_vels.is_null() && n_b > 0 {
-            let _ = checked_mul_slice_len(&[b, n_b, 6], "out_vels")?;
+            let n = checked_mul_slice_len(&[b, n_b, 6], "out_vels")?;
+            check_f64_byte_len(n, "out_vels")?;
+            ensure_aligned_f64_ptr(out_vels as *const f64, n, "out_vels")?;
         }
         if !out_act_state.is_null() && n_act > 0 {
-            let _ = checked_mul_slice_len(&[b, n_act, 3], "out_act_state")?;
+            let n = checked_mul_slice_len(&[b, n_act, 3], "out_act_state")?;
+            check_f64_byte_len(n, "out_act_state")?;
+            ensure_aligned_f64_ptr(out_act_state as *const f64, n, "out_act_state")?;
         }
         if !out_contact_summary.is_null() {
-            let _ = checked_mul_slice_len(&[b, 7], "out_contact_summary")?;
+            let n = checked_mul_slice_len(&[b, 7], "out_contact_summary")?;
+            check_f64_byte_len(n, "out_contact_summary")?;
+            ensure_aligned_f64_ptr(out_contact_summary as *const f64, n, "out_contact_summary")?;
         }
 
         let actions_addr = actions_ptr as usize;
@@ -4519,60 +4556,44 @@ unsafe fn copy_rom_telemetry_impl(
         Ok(())
     };
     if !out_servo.is_null() {
-        check_cap(
-            cap_servo,
-            checked_mul_slice_len(&[b, d.n_tendon_servos], "out_servo")?,
-            "out_servo",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_tendon_servos], "out_servo")?;
+        check_cap(cap_servo, need, "out_servo")?;
+        ensure_aligned_f64_ptr(out_servo as *const f64, need, "out_servo")?;
     }
     if !out_tension.is_null() {
-        check_cap(
-            cap_tension,
-            checked_mul_slice_len(&[b, d.n_tendons], "out_tension")?,
-            "out_tension",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_tendons], "out_tension")?;
+        check_cap(cap_tension, need, "out_tension")?;
+        ensure_aligned_f64_ptr(out_tension as *const f64, need, "out_tension")?;
     }
     if !out_support.is_null() {
-        check_cap(
-            cap_support,
-            checked_mul_slice_len(&[b, d.n_sites], "out_support")?,
-            "out_support",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_sites], "out_support")?;
+        check_cap(cap_support, need, "out_support")?;
+        ensure_aligned_f64_ptr(out_support as *const f64, need, "out_support")?;
     }
     if !out_spin.is_null() {
-        check_cap(
-            cap_spin,
-            checked_mul_slice_len(&[b, d.n_sites], "out_spin")?,
-            "out_spin",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_sites], "out_spin")?;
+        check_cap(cap_spin, need, "out_spin")?;
+        ensure_aligned_f64_ptr(out_spin as *const f64, need, "out_spin")?;
     }
     if !out_slip.is_null() {
-        check_cap(
-            cap_slip,
-            checked_mul_slice_len(&[b, d.n_sites, 2], "out_slip")?,
-            "out_slip",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_sites, 2], "out_slip")?;
+        check_cap(cap_slip, need, "out_slip")?;
+        ensure_aligned_f64_ptr(out_slip as *const f64, need, "out_slip")?;
     }
     if !out_yaw_torque.is_null() {
-        check_cap(
-            cap_yaw,
-            checked_mul_slice_len(&[b, d.n_joint_actuators], "out_yaw_torque")?,
-            "out_yaw_torque",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_joint_actuators], "out_yaw_torque")?;
+        check_cap(cap_yaw, need, "out_yaw_torque")?;
+        ensure_aligned_f64_ptr(out_yaw_torque as *const f64, need, "out_yaw_torque")?;
     }
     if !out_strip_wall.is_null() {
-        check_cap(
-            cap_sw,
-            checked_mul_slice_len(&[b, d.n_segments], "out_strip_wall")?,
-            "out_strip_wall",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_segments], "out_strip_wall")?;
+        check_cap(cap_sw, need, "out_strip_wall")?;
+        ensure_aligned_f64_ptr(out_strip_wall as *const f64, need, "out_strip_wall")?;
     }
     if !out_strip_minz.is_null() {
-        check_cap(
-            cap_smz,
-            checked_mul_slice_len(&[b, d.n_segments], "out_strip_minz")?,
-            "out_strip_minz",
-        )?;
+        let need = checked_mul_slice_len(&[b, d.n_segments], "out_strip_minz")?;
+        check_cap(cap_smz, need, "out_strip_minz")?;
+        ensure_aligned_f64_ptr(out_strip_minz as *const f64, need, "out_strip_minz")?;
     }
 
     let copy_env = |i: usize,
@@ -4797,8 +4818,11 @@ pub unsafe extern "C" fn fg_rom_batch_get_extra_telemetry_into(
         let d = h.dims();
 
         let check_out = |ptr: *mut f64, cap: usize, req: usize, name: &str| -> Result<(), String> {
-            if !ptr.is_null() && cap < req {
-                return Err(format!("{name} capacity {cap} < required {req}"));
+            if !ptr.is_null() {
+                if cap < req {
+                    return Err(format!("{name} capacity {cap} < required {req}"));
+                }
+                ensure_aligned_f64_ptr(ptr as *const f64, req, name)?;
             }
             Ok(())
         };

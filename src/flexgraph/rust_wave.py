@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 from pathlib import Path
+import threading
 from typing import Any, Sequence
 
 import numpy as np
@@ -786,18 +788,30 @@ class _WaveFns:
         )
 
 
-_WAVE_CACHE: dict[int, tuple[ctypes.CDLL, _WaveFns]] = {}
+_WAVE_LOCK = threading.RLock()
+_WAVE_CACHE: dict[str, tuple[ctypes.CDLL, _WaveFns]] = {}
+
+
+def _wave_lib_key(lib: ctypes.CDLL) -> str:
+    name = getattr(lib, '_name', None)
+    if isinstance(name, (str, os.PathLike)) and str(name):
+        try:
+            return os.path.normcase(str(Path(name).resolve()))
+        except OSError:
+            return os.path.normcase(str(name))
+    return f'id:{id(lib)}'
 
 
 def _get_wave_fns(lib_path: str | Path | None = None) -> _WaveFns:
     lib = load_rust_core_ffi(lib_path)
-    key = id(lib)
-    cached = _WAVE_CACHE.get(key)
-    if cached is not None and cached[0] is lib:
-        return cached[1]
-    fns = _WaveFns(lib)
-    _WAVE_CACHE[key] = (lib, fns)
-    return fns
+    key = _wave_lib_key(lib)
+    with _WAVE_LOCK:
+        cached = _WAVE_CACHE.get(key)
+        if cached is not None and cached[0] is lib:
+            return cached[1]
+        fns = _WaveFns(lib)
+        _WAVE_CACHE[key] = (lib, fns)
+        return fns
 
 
 def _require_fn(fn: Any, name: str) -> Any:
@@ -913,19 +927,29 @@ def _tensor_ptr(t: Any) -> int:
 
 
 def is_rust_wave_available(lib_path: str | Path | None = None) -> bool:
-    """Return True if ``fg_ffi`` is built and exports all Wave 1-16 CPU C-ABI symbols."""
+    """Return True if ``fg_ffi`` is built and exports all Wave 1-16 CPU C-ABI symbols.
+
+    Returns ``False`` only when the native library file is missing; binding/symbol
+    errors propagate so broken libraries are not silently masked.
+    """
     try:
-        return _get_wave_fns(lib_path).has_cpu_wave()
-    except Exception:
+        fns = _get_wave_fns(lib_path)
+    except FileNotFoundError:
         return False
+    return fns.has_cpu_wave()
 
 
 def is_rust_wave_gpu_available(lib_path: str | Path | None = None) -> bool:
-    """Return True if ``fg_ffi`` exports the zero-Python ``fg_wavegpu_*`` CUDA engine symbols."""
+    """Return True if ``fg_ffi`` exports the zero-Python ``fg_wavegpu_*`` CUDA engine symbols.
+
+    Returns ``False`` only when the native library file is missing; binding/symbol
+    errors propagate so broken libraries are not silently masked.
+    """
     try:
-        return _get_wave_fns(lib_path).has_gpu_wave()
-    except Exception:
+        fns = _get_wave_fns(lib_path)
+    except FileNotFoundError:
         return False
+    return fns.has_gpu_wave()
 
 
 def probe_wave_gpu_compile_rust(

@@ -579,18 +579,123 @@ impl ElectroMechModel {
         }
     }
 
-    /// Advance one actuator substep using an externally provided bus voltage `v_bus`,
-    /// returning `(tau_substep, p_elec, step_out)`.
+    /// Battery-side power (W) for net motor electrical power `p_elec_sum`:
+    /// positive discharge draws `p_elec_sum / eta_inverter`;
+    /// negative regeneration returns `p_elec_sum * eta_inverter`.
+    #[inline]
+    fn battery_power_from_elec(&self, p_elec_sum: f64) -> f64 {
+        let c = &self.cfg;
+        let eta = if c.eta_inverter.is_finite() {
+            c.eta_inverter.clamp(1e-6, 1.0)
+        } else {
+            1.0
+        };
+        let p_q = if c.p_quiescent_w.is_finite() {
+            c.p_quiescent_w
+        } else {
+            0.0
+        };
+        let p_mot = if p_elec_sum >= 0.0 {
+            p_elec_sum / eta
+        } else {
+            p_elec_sum * eta
+        };
+        p_mot + p_q
+    }
+
+    /// Maximum feasible net motor electrical power (W) at open-circuit voltage `voc`
+    /// satisfying the battery Thevenin limit `P_bat <= V_oc^2 / (4 * R_bat)`.
+    #[inline]
+    fn max_feasible_motor_power(&self, soc: f64) -> f64 {
+        let c = &self.cfg;
+        if !(c.r_bat_ohm.is_finite() && c.r_bat_ohm > 0.0) {
+            return f64::INFINITY;
+        }
+        let voc = c.n_series as f64 * lipo_ocv_per_cell(soc, &c.ocv_table);
+        let p_bat_max = (voc * voc) / (4.0 * c.r_bat_ohm);
+        let p_q = if c.p_quiescent_w.is_finite() {
+            c.p_quiescent_w
+        } else {
+            0.0
+        };
+        let eta = if c.eta_inverter.is_finite() {
+            c.eta_inverter.clamp(1e-6, 1.0)
+        } else {
+            1.0
+        };
+        ((p_bat_max - p_q) * eta).max(0.0)
+    }
+
+    /// Clamp phase current `ic` into the feasible quadratic band
+    /// `rt * i^2 + back_emf * i <= p_elec_max`.
+    #[inline]
+    fn clamp_current_to_elec_power(ic: f64, rt: f64, back_emf: f64, p_elec_max: f64) -> f64 {
+        if !p_elec_max.is_finite() || !(rt.is_finite() && rt > 0.0) {
+            return ic;
+        }
+        let pe = (rt * ic + back_emf) * ic;
+        if pe <= p_elec_max {
+            return ic;
+        }
+        let disc = (back_emf * back_emf + 4.0 * rt * p_elec_max).max(0.0);
+        let sqrt_d = disc.sqrt();
+        let inv_2r = 0.5 / rt;
+        let i_lo = (-back_emf - sqrt_d) * inv_2r;
+        let i_hi = (-back_emf + sqrt_d) * inv_2r;
+        ic.clamp(i_lo, i_hi)
+    }
+
+    /// Compute candidate post-current-loop electrical state before battery feasibility clamping.
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn substep_core(
+    fn prepare_substep(
         &self,
-        state: &mut ElectroMechState,
+        state: &ElectroMechState,
         i_cmd: f64,
-        qd: f64,
         h: f64,
         ex: f64,
         wc: f64,
+        v_bus_in: f64,
+    ) -> (f64, f64, f64, f64, f64, f64, f64, f64) {
+        let c = &self.cfg;
+        let rt = c.winding_resistance(state.temp);
+        let der = if c.thermal_derating {
+            thermal_derate(state.temp, c.t_warn, c.t_max)
+        } else {
+            1.0
+        };
+        let wmot = c.gear_ratio * state.omega_m;
+        let vmax = c.k_mod * v_bus_in.max(0.0);
+        let imd = c.i_max_a * der;
+
+        let i_hi = ((vmax - c.ke * wmot) / rt).clamp(-imd, imd);
+        let i_lo = ((-vmax - c.ke * wmot) / rt).clamp(-imd, imd);
+        let iref = i_cmd.max(i_lo).min(i_hi);
+
+        // Exact critically-damped 2nd-order closed-loop q-axis current integration
+        let x0 = state.i_q - iref;
+        let v0 = state.di_q;
+        let ic = iref + (x0 + (v0 + wc * x0) * h) * ex;
+        let dic = (v0 - wc * (v0 + wc * x0) * h) * ex;
+        let back_emf = c.ke * wmot;
+        (ic, dic, iref, rt, der, back_emf, vmax, (rt * ic + back_emf) * ic)
+    }
+
+    /// Commit torque, gearbox backlash, thermal ODE, and output snapshot for a feasible `ic`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn commit_substep(
+        &self,
+        state: &mut ElectroMechState,
+        ic: f64,
+        dic: f64,
+        iref: f64,
+        rt: f64,
+        der: f64,
+        back_emf: f64,
+        vmax: f64,
+        qd: f64,
+        h: f64,
         kl: f64,
         j_out: f64,
         hb: f64,
@@ -600,29 +705,8 @@ impl ElectroMechModel {
         let ng = c.gear_ratio;
         let eta = c.efficiency;
         let kt = c.kt;
-        let ke = c.ke;
 
-        let rt = c.winding_resistance(state.temp);
-        let der = if c.thermal_derating {
-            thermal_derate(state.temp, c.t_warn, c.t_max)
-        } else {
-            1.0
-        };
-        let wmot = ng * state.omega_m;
-        let vmax = c.k_mod * v_bus_in.max(0.0);
-        let imd = c.i_max_a * der;
-
-        let i_hi = ((vmax - ke * wmot) / rt).clamp(-imd, imd);
-        let i_lo = ((-vmax - ke * wmot) / rt).clamp(-imd, imd);
-        let iref = i_cmd.max(i_lo).min(i_hi);
-        let v_cmd = (rt * iref + ke * wmot).clamp(-vmax, vmax);
-
-        // Exact critically-damped 2nd-order closed-loop q-axis current integration
-        let x0 = state.i_q - iref;
-        let v0 = state.di_q;
-        let ic = iref + (x0 + (v0 + wc * x0) * h) * ex;
-        let dic = (v0 - wc * (v0 + wc * x0) * h) * ex;
-
+        let v_cmd = (rt * ic + back_emf).clamp(-vmax, vmax);
         let taum = ng * kt * eta * ic;
         let tnet = taum - self.stribeck(state.omega_m);
         const ENG_TOL: f64 = 1e-7;
@@ -646,7 +730,7 @@ impl ElectroMechModel {
             }
         };
 
-        let pe = (rt * ic + ke * wmot) * ic;
+        let pe = (rt * ic + back_emf) * ic;
         let i2 = ic * ic;
         let r0 = c.r_phase_ohm;
         let al = c.alpha_cu;
@@ -684,8 +768,14 @@ impl ElectroMechModel {
     #[inline]
     fn update_battery(&self, soc: f64, p_elec_sum: f64, h: f64) -> (f64, f64, f64) {
         let c = &self.cfg;
-        let ptot = p_elec_sum / c.eta_inverter + c.p_quiescent_w;
+        let ptot_raw = self.battery_power_from_elec(p_elec_sum);
         let voc = c.n_series as f64 * lipo_ocv_per_cell(soc, &c.ocv_table);
+        let ptot = if c.r_bat_ohm.is_finite() && c.r_bat_ohm > 0.0 {
+            let p_max = (voc * voc) / (4.0 * c.r_bat_ohm);
+            ptot_raw.min(p_max)
+        } else {
+            ptot_raw
+        };
         let disc = (voc * voc - 4.0 * c.r_bat_ohm * ptot).max(0.0);
         let vb = (0.5 * (voc + disc.sqrt())).max(1e-6);
         let ib = ptot / vb;
@@ -741,8 +831,18 @@ impl ElectroMechModel {
         let mut last = self.snapshot_zero(state);
 
         for _ in 0..n_sub {
-            let (tsub, pe, sub_out) =
-                self.substep_core(state, i_cmd, qd, h, ex, wc, kl, j_out, hb, vb);
+            let p_elec_max = self.max_feasible_motor_power(sc);
+            let (mut ic, mut dic, mut iref, rt, der, back_emf, vmax, _pe_raw) =
+                self.prepare_substep(state, i_cmd, h, ex, wc, vb);
+            let ic_feas = Self::clamp_current_to_elec_power(ic, rt, back_emf, p_elec_max);
+            if ic_feas != ic {
+                ic = ic_feas;
+                dic = 0.0;
+                iref = Self::clamp_current_to_elec_power(iref, rt, back_emf, p_elec_max);
+            }
+            let (tsub, pe, sub_out) = self.commit_substep(
+                state, ic, dic, iref, rt, der, back_emf, vmax, qd, h, kl, j_out, hb, vb,
+            );
             let (vb_n, ib_n, sc_n) = self.update_battery(sc, pe, h);
             vb = vb_n;
             ib = ib_n;
@@ -762,6 +862,51 @@ impl ElectroMechModel {
         last
     }
 
+    /// Advance a batch of independent actuator channels in parallel using Rayon,
+    /// returning an explicit error if any input slice length differs from `states.len()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_step_batch(
+        &self,
+        states: &mut [ElectroMechState],
+        q: &[f64],
+        qd: &[f64],
+        q_des: &[f64],
+        qd_des: Option<&[f64]>,
+        tau_ff: Option<&[f64]>,
+        dt: f64,
+    ) -> Result<Vec<ElectroMechStepOut>, String> {
+        let n = states.len();
+        if q.len() != n {
+            return Err(format!("q length {} != states length {n}", q.len()));
+        }
+        if qd.len() != n {
+            return Err(format!("qd length {} != states length {n}", qd.len()));
+        }
+        if q_des.len() != n {
+            return Err(format!("q_des length {} != states length {n}", q_des.len()));
+        }
+        if let Some(s) = qd_des {
+            if s.len() != n {
+                return Err(format!("qd_des length {} != states length {n}", s.len()));
+            }
+        }
+        if let Some(s) = tau_ff {
+            if s.len() != n {
+                return Err(format!("tau_ff length {} != states length {n}", s.len()));
+            }
+        }
+
+        Ok(states
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, st)| {
+                let qdd_i = qd_des.map_or(0.0, |s| s[i]);
+                let ff_i = tau_ff.map_or(0.0, |s| s[i]);
+                self.step(st, q[i], qd[i], q_des[i], qdd_i, ff_i, dt)
+            })
+            .collect())
+    }
+
     /// Advance a batch of independent actuator channels in parallel using Rayon.
     ///
     /// Execution is deterministic and matches serial [`Self::step`] bit-for-bit.
@@ -776,31 +921,8 @@ impl ElectroMechModel {
         tau_ff: Option<&[f64]>,
         dt: f64,
     ) -> Vec<ElectroMechStepOut> {
-        let n = states.len();
-        assert_eq!(q.len(), n, "q length {} != states length {n}", q.len());
-        assert_eq!(qd.len(), n, "qd length {} != states length {n}", qd.len());
-        assert_eq!(
-            q_des.len(),
-            n,
-            "q_des length {} != states length {n}",
-            q_des.len()
-        );
-        if let Some(s) = qd_des {
-            assert_eq!(s.len(), n, "qd_des length {} != states length {n}", s.len());
-        }
-        if let Some(s) = tau_ff {
-            assert_eq!(s.len(), n, "tau_ff length {} != states length {n}", s.len());
-        }
-
-        states
-            .par_iter_mut()
-            .enumerate()
-            .map(|(i, st)| {
-                let qdd_i = qd_des.map_or(0.0, |s| s[i]);
-                let ff_i = tau_ff.map_or(0.0, |s| s[i]);
-                self.step(st, q[i], qd[i], q_des[i], qdd_i, ff_i, dt)
-            })
-            .collect()
+        self.try_step_batch(states, q, qd, q_des, qd_des, tau_ff, dt)
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Advance a bank of actuators sharing a single robot battery bus over `dt`,
@@ -879,14 +1001,59 @@ impl ElectroMechModel {
         let mut sc = states[0].soc;
         let mut ib = states[0].i_bus;
 
+        let mut cands = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); n];
         for _ in 0..n_sub {
+            let p_elec_max = self.max_feasible_motor_power(sc);
+            let mut p_pos = 0.0_f64;
+            let mut p_neg = 0.0_f64;
+            for i in 0..n {
+                if !valid[i] {
+                    continue;
+                }
+                let cand = self.prepare_substep(&states[i], i_cmds[i], h, ex, wc, vb);
+                if cand.7 > 0.0 {
+                    p_pos += cand.7;
+                } else {
+                    p_neg += cand.7;
+                }
+                cands[i] = cand;
+            }
+            let pos_scale = if p_elec_max.is_finite() && p_pos + p_neg > p_elec_max && p_pos > 0.0 {
+                ((p_elec_max - p_neg).max(0.0) / p_pos).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let mut psum = 0.0;
             for i in 0..n {
                 if !valid[i] {
                     continue;
                 }
-                let (tsub, pe, sub_out) =
-                    self.substep_core(&mut states[i], i_cmds[i], qd[i], h, ex, wc, kl, j_out, hb, vb);
+                let (mut ic, mut dic, mut iref, rt, der, back_emf, vmax, pe_raw) = cands[i];
+                if pos_scale < 1.0 && pe_raw > 0.0 {
+                    let budget = pe_raw * pos_scale;
+                    let ic_feas = Self::clamp_current_to_elec_power(ic, rt, back_emf, budget);
+                    if ic_feas != ic {
+                        ic = ic_feas;
+                        dic = 0.0;
+                        iref = Self::clamp_current_to_elec_power(iref, rt, back_emf, budget);
+                    }
+                }
+                let (tsub, pe, sub_out) = self.commit_substep(
+                    &mut states[i],
+                    ic,
+                    dic,
+                    iref,
+                    rt,
+                    der,
+                    back_emf,
+                    vmax,
+                    qd[i],
+                    h,
+                    kl,
+                    j_out,
+                    hb,
+                    vb,
+                );
                 tau_acc[i] += tsub * inv_sub;
                 psum += pe;
                 outs[i] = sub_out;
@@ -1181,5 +1348,95 @@ mod tests {
         // Serde default deserialization from empty JSON object
         let parsed: ElectroMechActuatorCfg = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, ElectroMechActuatorCfg::default());
+    }
+
+    #[test]
+    fn test_battery_regen_efficiency_and_power_feasibility_clamp() {
+        let cfg = ElectroMechActuatorCfg {
+            n_series: 6,
+            r_bat_ohm: 0.0,
+            eta_inverter: 0.90,
+            p_quiescent_w: 0.0,
+            capacity_ah: 10.0,
+            soc0: 0.5,
+            ..lossless_no_backlash_cfg()
+        };
+        let model = ElectroMechModel::new(cfg.clone());
+        let voc = cfg.nominal_v_bus();
+
+        // Regeneration: -100 W motor power at 90% inverter efficiency delivers -90 W to battery
+        // (never -111.11 W from dividing by eta_inverter).
+        let (vb_r, ib_r, sc_r) = model.update_battery(0.5, -100.0, 1.0);
+        assert!((vb_r - voc).abs() < 1e-12);
+        assert!((ib_r * vb_r - (-90.0)).abs() < 1e-12);
+        assert!(sc_r > 0.5);
+
+        // Positive discharge: +100 W motor power draws +111.111... W from battery.
+        let (vb_d, ib_d, sc_d) = model.update_battery(0.5, 100.0, 1.0);
+        assert!((vb_d - voc).abs() < 1e-12);
+        assert!((ib_d * vb_d - (100.0 / 0.90)).abs() < 1e-9);
+        assert!(sc_d < 0.5);
+
+        // Extreme internal resistance: motor current/power clamped so V_bus == V_oc - I_bus * R_bat
+        // and P_bat <= V_oc^2 / (4 * R_bat) strictly (both single and shared-bus paths).
+        let cfg_hi_r = ElectroMechActuatorCfg {
+            r_bat_ohm: 2.0,
+            i_max_a: 200.0,
+            eta_inverter: 0.90,
+            p_quiescent_w: 0.0,
+            n_substeps: 4,
+            ..lossless_no_backlash_cfg()
+        };
+        let model_r = ElectroMechModel::new(cfg_hi_r.clone());
+        let mut st_r = model_r.reset_state();
+        let voc_r = cfg_hi_r.n_series as f64 * lipo_ocv_per_cell(st_r.soc, &cfg_hi_r.ocv_table);
+        let p_max = (voc_r * voc_r) / (4.0 * cfg_hi_r.r_bat_ohm);
+        let out_r = model_r.step(&mut st_r, 0.0, 0.0, 100.0, 0.0, 0.0, 0.002);
+        let p_bat = out_r.v_bus * out_r.i_bus;
+        assert!(p_bat <= p_max + 1e-9, "p_bat {p_bat} exceeded V_oc^2/(4R) = {p_max}");
+        let voc_post = cfg_hi_r.n_series as f64 * lipo_ocv_per_cell(st_r.soc, &cfg_hi_r.ocv_table);
+        assert!(
+            (out_r.v_bus - (voc_post - out_r.i_bus * cfg_hi_r.r_bat_ohm)).abs() < 1e-2,
+            "Thevenin relation violated: vb={}, voc-i*R={}",
+            out_r.v_bus,
+            voc_post - out_r.i_bus * cfg_hi_r.r_bat_ohm
+        );
+        // Check exact pre-update Thevenin identity on a single substep
+        let mut cfg_1 = cfg_hi_r;
+        cfg_1.n_substeps = 1;
+        cfg_1.capacity_ah = 1.0e9;
+        let model_1 = ElectroMechModel::new(cfg_1.clone());
+        let mut st_1 = model_1.reset_state();
+        let voc_1 = cfg_1.n_series as f64 * lipo_ocv_per_cell(st_1.soc, &cfg_1.ocv_table);
+        let out_1 = model_1.step(&mut st_1, 0.0, 0.0, 100.0, 0.0, 0.0, 0.002);
+        assert!((out_1.v_bus - (voc_1 - out_1.i_bus * cfg_1.r_bat_ohm)).abs() < 1e-9);
+
+        // Shared bus also satisfies Thevenin feasibility across multiple motors.
+        let mut st_sh = vec![model_1.reset_state(), model_1.reset_state()];
+        let out_sh = model_1.step_shared_bus(
+            &mut st_sh,
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[100.0, 100.0],
+            None,
+            None,
+            0.002,
+        );
+        assert!((out_sh[0].v_bus - (voc_1 - out_sh[0].i_bus * cfg_1.r_bat_ohm)).abs() < 1e-9);
+        assert!(out_sh[0].v_bus * out_sh[0].i_bus <= (voc_1 * voc_1) / (4.0 * cfg_1.r_bat_ohm) + 1e-9);
+
+        // try_step_batch returns clean Err on mismatched array lengths.
+        assert!(model_1
+            .try_step_batch(&mut st_sh, &[0.0], &[0.0, 0.0], &[0.0, 0.0], None, None, 0.002)
+            .is_err());
+        assert!(model_1
+            .try_step_batch(&mut st_sh, &[0.0, 0.0], &[0.0], &[0.0, 0.0], None, None, 0.002)
+            .is_err());
+        assert!(model_1
+            .try_step_batch(&mut st_sh, &[0.0, 0.0], &[0.0, 0.0], &[0.0], None, None, 0.002)
+            .is_err());
+        assert!(model_1
+            .try_step_batch(&mut st_sh, &[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0], None, Some(&[1.0]), 0.002)
+            .is_err());
     }
 }

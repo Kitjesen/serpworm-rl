@@ -68,6 +68,213 @@ __device__ __forceinline__ real_t grass_query_soil_z(
 
 // Query outward contact geometry from point px against OBB (circular tire arc when hz >= hx).
 // n_out points OUTWARD from OBB surface toward px.
+// Exact overflow-free & underflow-free projection onto elliptic Coulomb cone (jx/lx)^2 + (jy/ly)^2 <= 1.
+__device__ __forceinline__ void grass_project_elliptic_cone_safe(
+    real_t fx_des, real_t fy_des,
+    real_t lx, real_t ly,
+    real_t& fx_out, real_t& fy_out
+) {
+    if (!r_isfinite(fx_des) || !r_isfinite(fy_des) || !r_isfinite(lx) || !r_isfinite(ly)) {
+        fx_out = R(0.0); fy_out = R(0.0);
+        return;
+    }
+    lx = r_max(lx, R(0.0));
+    ly = r_max(ly, R(0.0));
+    if (lx <= R(0.0) && ly <= R(0.0)) {
+        fx_out = R(0.0); fy_out = R(0.0);
+        return;
+    }
+    if (lx <= R(0.0)) {
+        fx_out = R(0.0);
+        fy_out = r_clamp(fy_des, -ly, ly);
+        return;
+    }
+    if (ly <= R(0.0)) {
+        fy_out = R(0.0);
+        fx_out = r_clamp(fx_des, -lx, lx);
+        return;
+    }
+    real_t s_f = r_max(r_abs(fx_des), r_abs(fy_des));
+    if (s_f <= R(0.0)) {
+        fx_out = R(0.0); fy_out = R(0.0);
+        return;
+    }
+    real_t ufx = fx_des / s_f;
+    real_t ufy = fy_des / s_f;
+    real_t s_l = r_max(lx, ly);
+    real_t ulx = lx / s_l;
+    real_t uly = ly / s_l;
+    if (ulx <= R(0.0)) {
+        fx_out = R(0.0);
+        fy_out = r_clamp(fy_des, -ly, ly);
+        return;
+    }
+    if (uly <= R(0.0)) {
+        fy_out = R(0.0);
+        fx_out = r_clamp(fx_des, -lx, lx);
+        return;
+    }
+    real_t a = ufx * uly;
+    real_t b = ufy * ulx;
+    real_t m_ab = r_max(r_abs(a), r_abs(b));
+    if (m_ab <= R(0.0)) {
+        fx_out = R(0.0); fy_out = R(0.0);
+        return;
+    }
+    real_t am = a / m_ab;
+    real_t bm = b / m_ab;
+    real_t p = r_sqrt(am * am + bm * bm);
+    real_t fx_proj = lx * (am / p);
+    real_t fy_proj = ly * (bm / p);
+    if (r_abs(fx_des) > r_abs(fx_proj) || r_abs(fy_des) > r_abs(fy_proj)) {
+        fx_out = fx_proj;
+        fy_out = fy_proj;
+    } else {
+        fx_out = fx_des;
+        fy_out = fy_des;
+    }
+}
+
+// Compute exact lower-envelope intersection of vertical soil column (xc, yc) with sphere,
+// finite wheel cylinder, or flat OBB. Guarantees n_out.z <= 0 so soil support (-n_out)
+// always pushes upward even when the wheel/caster center sinks below z_eq.
+__device__ __forceinline__ bool grass_obb_lower_envelope_hit(
+    real_t xc, real_t yc, real_t z_eq,
+    const real_t box_p[3], const real_t box_q[4], const real_t box_h[3],
+    real_t n_out[3], real_t p_surf[3], real_t* pen_out,
+    real_t tx_out[3], real_t ty_out[3], bool* has_x_tan_out
+) {
+    real_t qn[4], R_m[9];
+    unit4(box_q, qn);
+    qto_mat(qn, R_m);
+
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+
+    real_t z_bot = R(0.0);
+    if (is_sphere) {
+        real_t R_sph = box_h[0];
+        real_t dx = xc - box_p[0];
+        real_t dy = yc - box_p[1];
+        real_t dh2 = dx * dx + dy * dy;
+        if (!r_isfinite(dh2) || dh2 >= R_sph * R_sph) return false;
+        real_t dz = r_sqrt(r_max(R_sph * R_sph - dh2, R(0.0)));
+        z_bot = box_p[2] - dz;
+        real_t inv_r = R(1.0) / R_sph;
+        n_out[0] = dx * inv_r;
+        n_out[1] = dy * inv_r;
+        n_out[2] = -dz * inv_r;
+    } else {
+        // Ray p(t) = (xc, yc, t) in body local frame: o_l = R^T * ((xc, yc, 0) - box_p), d_l = R^T * e_z
+        real_t rx = xc - box_p[0], ry = yc - box_p[1], rz = -box_p[2];
+        real_t o_l[3] = {
+            R_m[0] * rx + R_m[3] * ry + R_m[6] * rz,
+            R_m[1] * rx + R_m[4] * ry + R_m[7] * rz,
+            R_m[2] * rx + R_m[5] * ry + R_m[8] * rz
+        };
+        real_t d_l[3] = { R_m[6], R_m[7], R_m[8] };
+        real_t t_min = R(-1e30), t_max = R(1e30);
+        real_t nl[3] = { R(0.0), R(0.0), R(-1.0) };
+
+        if (box_h[2] >= box_h[0]) {
+            real_t R_arc = box_h[0];
+            real_t z_ax = -box_h[2] + R_arc;
+            real_t oz = o_l[2] - z_ax;
+            // Side-cap slab: |o_l[1] + t * d_l[1]| <= box_h[1]
+            real_t ty_lo = R(-1e30), ty_hi = R(1e30), ny_sgn = R(-1.0);
+            if (r_abs(d_l[1]) > R(1e-12)) {
+                real_t inv_d = R(1.0) / d_l[1];
+                real_t t0 = (-box_h[1] - o_l[1]) * inv_d;
+                real_t t1 = ( box_h[1] - o_l[1]) * inv_d;
+                if (t0 <= t1) { ty_lo = t0; ty_hi = t1; ny_sgn = R(-1.0); }
+                else          { ty_lo = t1; ty_hi = t0; ny_sgn = R(1.0); }
+            } else if (r_abs(o_l[1]) > box_h[1]) {
+                return false;
+            }
+            // Radial cylinder: (o_l[0] + t*d_l[0])^2 + (oz + t*d_l[2])^2 <= R_arc^2
+            real_t A = d_l[0] * d_l[0] + d_l[2] * d_l[2];
+            real_t B_half = o_l[0] * d_l[0] + oz * d_l[2];
+            real_t C = o_l[0] * o_l[0] + oz * oz - R_arc * R_arc;
+            real_t tc_lo = R(-1e30), tc_hi = R(1e30);
+            bool hit_cyl = false;
+            if (A > R(1e-12)) {
+                real_t disc = B_half * B_half - A * C;
+                if (disc < R(0.0)) return false;
+                real_t sq = r_sqrt(disc);
+                tc_lo = (-B_half - sq) / A;
+                tc_hi = (-B_half + sq) / A;
+                hit_cyl = true;
+            } else if (C > R(0.0)) {
+                return false;
+            }
+            t_min = r_max(ty_lo, tc_lo);
+            t_max = r_min(ty_hi, tc_hi);
+            if (!r_isfinite(t_min) || !r_isfinite(t_max) || t_min > t_max) return false;
+            if (hit_cyl && tc_lo >= ty_lo) {
+                real_t hx = o_l[0] + t_min * d_l[0];
+                real_t hz = oz + t_min * d_l[2];
+                real_t inv_r = R(1.0) / r_max(r_sqrt(hx * hx + hz * hz), EPS_SAFE);
+                nl[0] = hx * inv_r; nl[1] = R(0.0); nl[2] = hz * inv_r;
+            } else {
+                nl[0] = R(0.0); nl[1] = ny_sgn; nl[2] = R(0.0);
+            }
+        } else {
+            // Flat OBB slab intersection
+            int hit_axis = 2;
+            real_t hit_sgn = R(-1.0);
+            #pragma unroll
+            for (int a = 0; a < 3; ++a) {
+                if (r_abs(d_l[a]) > R(1e-12)) {
+                    real_t inv_d = R(1.0) / d_l[a];
+                    real_t t0 = (-box_h[a] - o_l[a]) * inv_d;
+                    real_t t1 = ( box_h[a] - o_l[a]) * inv_d;
+                    real_t sgn_lo = R(-1.0);
+                    if (t0 > t1) { real_t tmp = t0; t0 = t1; t1 = tmp; sgn_lo = R(1.0); }
+                    if (t0 > t_min) { t_min = t0; hit_axis = a; hit_sgn = sgn_lo; }
+                    if (t1 < t_max) { t_max = t1; }
+                    if (t_min > t_max) return false;
+                } else if (r_abs(o_l[a]) > box_h[a]) {
+                    return false;
+                }
+            }
+            nl[0] = (hit_axis == 0) ? hit_sgn : R(0.0);
+            nl[1] = (hit_axis == 1) ? hit_sgn : R(0.0);
+            nl[2] = (hit_axis == 2) ? hit_sgn : R(0.0);
+        }
+        z_bot = t_min;
+        n_out[0] = R_m[0] * nl[0] + R_m[1] * nl[1] + R_m[2] * nl[2];
+        n_out[1] = R_m[3] * nl[0] + R_m[4] * nl[1] + R_m[5] * nl[2];
+        n_out[2] = R_m[6] * nl[0] + R_m[7] * nl[1] + R_m[8] * nl[2];
+    }
+
+    real_t pen = z_eq - z_bot;
+    if (!r_isfinite(pen) || pen <= R(0.0)) return false;
+    p_surf[0] = xc; p_surf[1] = yc; p_surf[2] = z_bot;
+    *pen_out = pen;
+
+    real_t ax_x[3] = {R_m[0], R_m[3], R_m[6]};
+    real_t ax_dn = dot3(ax_x, n_out);
+    real_t tx_raw[3] = {ax_x[0] - ax_dn * n_out[0], ax_x[1] - ax_dn * n_out[1], ax_x[2] - ax_dn * n_out[2]};
+    real_t tx_mag = norm3(tx_raw);
+    if (tx_mag > R(1e-4)) {
+        real_t inv_tx = R(1.0) / tx_mag;
+        tx_out[0] = tx_raw[0] * inv_tx;
+        tx_out[1] = tx_raw[1] * inv_tx;
+        tx_out[2] = tx_raw[2] * inv_tx;
+        cross3(n_out, tx_out, ty_out);
+        *has_x_tan_out = true;
+    } else {
+        real_t ax_y[3] = {R_m[1], R_m[4], R_m[7]};
+        real_t ay_dn = dot3(ax_y, n_out);
+        real_t ty_raw[3] = {ax_y[0] - ay_dn * n_out[0], ax_y[1] - ay_dn * n_out[1], ax_y[2] - ay_dn * n_out[2]};
+        unit3(ty_raw, ty_out);
+        cross3(ty_out, n_out, tx_out);
+        *has_x_tan_out = false;
+    }
+    return true;
+}
+
 __device__ __forceinline__ bool grass_obb_closest_hit(
     const real_t px[3], real_t r_p,
     const real_t box_p[3], const real_t box_q[4], const real_t box_h[3],
@@ -97,7 +304,24 @@ __device__ __forceinline__ bool grass_obb_closest_hit(
     real_t ql_surf[3] = {ql[0], ql[1], ql[2]};
     real_t pen = R(0.0);
 
-    if (box_h[2] >= box_h[0] && pl[2] < (-box_h[2] + box_h[0])) {
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    if (is_sphere) {
+        real_t R_sph = box_h[0];
+        real_t d_c = norm3(pl);
+        if (!r_isfinite(d_c) || d_c >= R_sph + r_p) return false;
+        if (d_c > EPS_PIVOT) {
+            real_t inv_dc = R(1.0) / d_c;
+            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        } else {
+            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+        }
+        ql_surf[0] = R_sph * nl[0];
+        ql_surf[1] = R_sph * nl[1];
+        ql_surf[2] = R_sph * nl[2];
+        pen = R_sph + r_p - d_c;
+    } else if (box_h[2] >= box_h[0]) {
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
         real_t dx_c = pl[0];
@@ -129,7 +353,7 @@ __device__ __forceinline__ bool grass_obb_closest_hit(
             real_t d_tread = -sd_xz;
             real_t d_side = -sd_y;
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-            if (d_tread <= d_side * R(1.8)) {
+            if (d_tread <= d_side) {
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
                 ql_surf[0] = R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
                 pen = r_p + d_tread;
@@ -269,7 +493,6 @@ extern "C" __global__ void grass_rootmat_soil_kernel(
     }
 
     real_t w_avg_scale = dt_sub / r_max(dt_wrench, R(1e-12));
-    real_t p_eval[3] = {xc, yc, z_eq};
     real_t lowest_dep_z = z_eq;
     bool loaded = false;
 
@@ -286,8 +509,8 @@ extern "C" __global__ void grass_rootmat_soil_kernel(
             real_t n_out[3], p_surf[3], tx[3], ty[3];
             real_t pen = R(0.0);
             bool x_tan = true;
-            if (!grass_obb_closest_hit(
-                    p_eval, R(0.0), bp, box_q + k_idx * 4, bh,
+            if (!grass_obb_lower_envelope_hit(
+                    xc, yc, z_eq, bp, box_q + k_idx * 4, bh,
                     n_out, p_surf, &pen, tx, ty, &x_tan)) {
                 continue;
             }
@@ -340,29 +563,13 @@ extern "C" __global__ void grass_rootmat_soil_kernel(
             real_t fy_t = -k_vis_t * vy_b;
             real_t lx = mu_x * fn;
             real_t ly = mu_y * fn;
-            if (lx <= EPS_SAFE && ly <= EPS_SAFE) {
-                fx_t = R(0.0); fy_t = R(0.0);
-            } else if (lx <= EPS_SAFE) {
-                fx_t = R(0.0);
-                fy_t = r_clamp(fy_t, -ly, ly);
-            } else if (ly <= EPS_SAFE) {
-                fy_t = R(0.0);
-                fx_t = r_clamp(fx_t, -lx, lx);
-            } else if (lx < R(0.25) * ly) {
-                fx_t = r_clamp(fx_t, -lx, lx);
-                fy_t = r_clamp(fy_t, -ly, ly);
-            } else {
-                real_t rx = fx_t / lx, ry = fy_t / ly;
-                real_t r2 = rx * rx + ry * ry;
-                if (r2 > R(1.0)) {
-                    real_t inv_r = R(1.0) / r_sqrt(r2);
-                    fx_t *= inv_r; fy_t *= inv_r;
-                }
-            }
+            grass_project_elliptic_cone_safe(fx_t, fy_t, lx, ly, fx_t, fy_t);
 
+            // Attenuate discrete column-edge horizontal plowing on compliant root-mat while
+            // preserving 100% vertical bearing and 100% anisotropic Coulomb tangential traction.
             real_t F_to_body[3] = {
-                (fn * n_to_body[0] + fx_t * tx[0] + fy_t * ty[0]) * w_avg_scale,
-                (fn * n_to_body[1] + fx_t * tx[1] + fy_t * ty[1]) * w_avg_scale,
+                (fn * R(0.25) * n_to_body[0] + fx_t * tx[0] + fy_t * ty[0]) * w_avg_scale,
+                (fn * R(0.25) * n_to_body[1] + fx_t * tx[1] + fy_t * ty[1]) * w_avg_scale,
                 (fn * n_to_body[2] + fx_t * tx[2] + fy_t * ty[2]) * w_avg_scale
             };
             grass_accum_body_wrench(body_wrench, b_idx, bx, p_surf, F_to_body);
@@ -555,7 +762,7 @@ extern "C" __global__ void grass_blades_kernel(
 
         F_node[k + 1][0] = R(0.0);
         F_node[k + 1][1] = R(0.0);
-        F_node[k + 1][2] = R(0.0);
+        F_node[k + 1][2] = -(blade_mass_kg / (real_t)GRASS_M) * R(9.81);
     }
 
     if (has_ext_tip && ext_tip_force != nullptr) {
@@ -613,7 +820,7 @@ extern "C" __global__ void grass_blades_kernel(
                     (dist > EPS_PIVOT) ? (d_v[1] / dist) : R(0.0),
                     (dist > EPS_PIVOT) ? (d_v[2] / dist) : R(1.0)
                 };
-                real_t pen = r_sum - dist;
+                real_t pen = r_min(r_sum - dist, r_sum);
                 const real_t* bv = body_v + b_idx * 6;
                 real_t p_surf[3] = {bx[0] + rb * n[0], bx[1] + rb * n[1], bx[2] + rb * n[2]};
                 real_t r_lev[3] = {p_surf[0] - bx[0], p_surf[1] - bx[1], p_surf[2] - bx[2]};
@@ -662,7 +869,7 @@ extern "C" __global__ void grass_blades_kernel(
                     (dist > EPS_PIVOT) ? (d_v[1] / dist) : R(0.0),
                     (dist > EPS_PIVOT) ? (d_v[2] / dist) : R(1.0)
                 };
-                real_t pen = r_sum - dist;
+                real_t pen = r_min(r_sum - dist, r_sum);
                 int b_idx = e * N_b + owner;
                 const real_t* bx = body_x + b_idx * 3;
                 const real_t* bv = body_v + b_idx * 6;
@@ -724,10 +931,32 @@ extern "C" __global__ void grass_blades_kernel(
                 real_t vt[3] = {vrel[0] - vn * n[0], vrel[1] - vn * n[1], vrel[2] - vn * n[2]};
                 real_t vt_mag = norm3(vt);
                 real_t F_c[3] = {fn * n[0], fn * n[1], fn * n[2]};
+                const bool is_sphere = (bh[0] > R(0.0))
+                    && (r_abs(bh[0] - bh[1]) <= R(1e-6) * r_max(bh[0], R(1.0)))
+                    && (r_abs(bh[0] - bh[2]) <= R(1e-6) * r_max(bh[0], R(1.0)));
+                const bool is_wheel_cyl = (!is_sphere) && (bh[2] >= bh[0]);
                 if (vt_mag > EPS_PIVOT && mu_stem > R(0.0)) {
-                    real_t ft_mag = r_min(mu_stem * fn, c_contact * R(0.8) * vt_mag);
-                    real_t sc = -ft_mag / vt_mag;
-                    F_c[0] += sc * vt[0]; F_c[1] += sc * vt[1]; F_c[2] += sc * vt[2];
+                    if (is_wheel_cyl && x_tan) {
+                        // Directional elliptic Coulomb friction for free-rolling wheel cylinders:
+                        // blade moving toward wheel +local_x (vt_x >= 0) corresponds to forward roll (-X).
+                        real_t vt_x = dot3(vt, tx);
+                        real_t vt_y = dot3(vt, ty);
+                        real_t mu_x = (vt_x >= R(0.0)) ? (R(0.20) * mu_stem) : mu_stem;
+                        real_t mu_y = mu_stem;
+                        real_t kv_t = c_contact * R(0.8);
+                        real_t fx_t = -kv_t * vt_x;
+                        real_t fy_t = -kv_t * vt_y;
+                        real_t lx = mu_x * fn;
+                        real_t ly = mu_y * fn;
+                        grass_project_elliptic_cone_safe(fx_t, fy_t, lx, ly, fx_t, fy_t);
+                        F_c[0] += fx_t * tx[0] + fy_t * ty[0];
+                        F_c[1] += fx_t * tx[1] + fy_t * ty[1];
+                        F_c[2] += fx_t * tx[2] + fy_t * ty[2];
+                    } else {
+                        real_t ft_mag = r_min(mu_stem * fn, c_contact * R(0.8) * vt_mag);
+                        real_t sc = -ft_mag / vt_mag;
+                        F_c[0] += sc * vt[0]; F_c[1] += sc * vt[1]; F_c[2] += sc * vt[2];
+                    }
                 }
                 F_node[m][0] += F_c[0]; F_node[m][1] += F_c[1]; F_node[m][2] += F_c[2];
                 real_t F_to_b[3] = {-F_c[0] * w_avg_scale, -F_c[1] * w_avg_scale, -F_c[2] * w_avg_scale};
@@ -766,7 +995,7 @@ extern "C" __global__ void grass_blades_kernel(
                     (dist > EPS_PIVOT) ? (d_v[1] / dist) : R(0.0),
                     (dist > EPS_PIVOT) ? (d_v[2] / dist) : R(1.0)
                 };
-                real_t pen = r_sum - dist;
+                real_t pen = r_min(r_sum - dist, r_sum);
                 real_t u = sc_u0[c] + u_seg * (sc_u1[c] - sc_u0[c]);
                 real_t wa = R(1.0) - u, wb = u;
                 int ba_idx = e * N_b + oa, bb_idx = e * N_b + ob;
@@ -1012,7 +1241,7 @@ extern "C" __global__ __launch_bounds__(64, 4) void grass_blades_fused_kernel(
         real_t Rf0 = f_ext0, Rf1 = f_ext1, Rf2 = f_ext2;
         real_t acc_qx = R(0.0), acc_qy = R(0.0);
         for (int k = GRASS_M - 1; k >= 0; --k) {
-            Rf2 += Fz_node[k];
+            Rf2 += Fz_node[k] - m_node * R(9.81);
             acc_qx += l_seg * (j00[k] * Rf0 + j01[k] * Rf1 + j02[k] * Rf2);
             acc_qy += l_seg * (j01[k] * Rf0 + j11[k] * Rf1 + j12[k] * Rf2);
             Qx[k] = acc_qx;

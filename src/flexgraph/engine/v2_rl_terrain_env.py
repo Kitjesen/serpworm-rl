@@ -24,10 +24,15 @@ from torch import nn
 from torch.nn import functional as F
 
 from flexgraph.engine.integrated_head_v2 import (
+    V2_CASTER_RADIUS_M,
     V2_MESH_DIR,
+    V2_OVERHANG_COM_X_M,
     _apply_overhang_gravity_torques,
     _load_v2_assets,
     _make_v2_hardware,
+    compute_tendon_takeup,
+    compute_v2_plate_inertia_diag,
+    safe_core_gravity_z,
 )
 from flexgraph.sensors.v2_lidar_heightmap import V2Mid360HeightmapSensor
 from serpworm.config import DomainRandConfig, HardwareConfig
@@ -70,11 +75,13 @@ V2_TERRAIN_LABELS_ZH: dict[str, str] = {
 }
 
 # Columns: [wheel_rolling, hc_k, soil_unload_ratio, rut_lat_k, mu_lat_ratio, wheel_mu, wave_amp_m, wave_kx, wave_ky]
+# Unified with V2_TERRAIN_ANISO_MU (integrated_head_v2.py) and Rust v2_coupled_gpu.rs:
+# wheel_rolling = C_rr_tire (T_0 clutch drag added inside ARPC separately); ALL mu_lat_ratio >= 1.0.
 V2_TERRAIN_PROFILES: dict[str, tuple[float, ...]] = {
-    'sand':   (0.035, 1.6e4, 4.20, 180.0, 0.85, 0.88, 0.0015, 14.0, 10.0),
+    'sand':   (0.035, 1.6e4, 4.20, 180.0, 1.05, 0.88, 0.0015, 14.0, 10.0),
     'soil':   (0.070, 2.0e4, 3.60, 650.0, 1.15, 0.92, 0.0020, 11.0, 12.0),
-    'mud':    (0.120, 9.0e3, 4.60, 420.0, 0.80, 0.58, 0.0022,  9.0, 11.0),
-    'gravel': (0.095, 3.8e4, 1.80,  60.0, 0.55, 0.80, 0.0075, 30.0, 26.0),
+    'mud':    (0.120, 9.0e3, 4.60, 420.0, 1.05, 0.58, 0.0022,  9.0, 11.0),
+    'gravel': (0.095, 3.8e4, 1.80,  60.0, 1.10, 0.80, 0.0075, 30.0, 26.0),
     'grass':  (0.025, 2.8e4, 1.15, 260.0, 1.10, 0.95, 0.0016, 12.0, 12.0),
 }
 
@@ -469,8 +476,12 @@ class V2MultiTerrainRLEnv:
         c.guides[:, 0] = 0.0
         c.env_dynamics[:, 4] = float(self.hw.tendon_slack_m)
 
-        # Match exact CAD wheel contact bottom (-0.07823 m) with calibrated wheel_radius_m (0.0115 m)
+        # Match exact CAD wheel contact bottom (-0.07823 m) with calibrated wheel_radius_m (0.0115 m).
+        # [P1-4] Architectural note: RL env rigidly mounts the 12 wheels on even plates (omitting spring-steel
+        # mid-node vertical suspension present in integrated_head_v2.py) to preserve fused_cuda CUDA Graph throughput;
+        # lateral position uses symmetric mean wheel_track_half_y_m=0.02748 vs CAD L/R dy=1.847 mm, dz=0.766 mm.
         wheel_r = float(self.hw.wheel_radius_m)
+        caster_r = float(manifest.get('front_caster_radius_m', V2_CASTER_RADIUS_M))
         z_mount = float(manifest['wheel_bot_z_rel_plate_m']) + wheel_r
         y_half = float(manifest.get('wheel_track_half_y_m', 0.02748))
         new_mounts = torch.zeros((12, 2, 3), device=self.device, dtype=self.dtype)
@@ -482,15 +493,54 @@ class V2MultiTerrainRLEnv:
                 # Park unused odd-plate mounts above ground so only the 12 real wheels + 2 casters contact
                 new_mounts[p, 0] = c.tensor([0.0, +y_half, 0.50])
                 new_mounts[p, 1] = c.tensor([0.0, -y_half, 0.50])
-        # Head PA12 integrated bracket twin CY-15A omni ball casters (p=11)
+        # Head PA12 integrated bracket twin CY-15A omni ball casters (p=11, r=0.0079375 m)
         casters = manifest.get(
             'front_casters_rel_p11_m',
             [[-0.11120, 0.03000, -0.070607], [-0.11120, -0.03000, -0.070607]],
         )
-        z_front = float(manifest.get('front_caster_bot_z_rel_plate_m', manifest['wheel_bot_z_rel_plate_m'])) + wheel_r
+        bot_front = float(manifest.get('front_caster_bot_z_rel_plate_m', manifest['wheel_bot_z_rel_plate_m']))
+        use_per_plate_overrides = (
+            self.physics_backend != 'rom_hyper'
+            and hasattr(c, 'caster_plate_mask')
+        )
+        if use_per_plate_overrides:
+            # Exact caster sphere radius (0.0079375 m), bidirectional free rolling (clutch exemption,
+            # rolling=0.005 < mu=0.015), parked odd-plate wheel masking, and exact 6x6 spatial CoM inertia
+            # (alpha==0 in free fall) across both segment_lu and fused_cuda V3 73/36 ABI.
+            z_front = bot_front + caster_r
+            c.caster_plate_mask.zero_()
+            c.caster_plate_mask[11] = True
+            c.caster_radius = caster_r
+            radii = torch.full((12,), wheel_r, device=self.device, dtype=self.dtype)
+            radii[11] = caster_r
+            c.plate_wheel_radii = radii
+            c.plate_inertia_per_plate = compute_v2_plate_inertia_diag(c.plate_masses_base[None], c.plate_inertia_diag)[0]
+            com_off = torch.zeros((12, 3), device=self.device, dtype=self.dtype)
+            com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
+            com_off[11, 0] = V2_OVERHANG_COM_X_M[1]
+            c.plate_com_offsets = com_off
+            has_wh = torch.zeros((12,), device=self.device, dtype=torch.bool)
+            has_wh[[0, 2, 4, 6, 8, 10, 11]] = True
+            c.plate_has_wheel = has_wh
+        else:
+            # Scalar wheel_radius backend (rom_hyper) keeps contact bottom at exact -0.078545 m.
+            z_front = bot_front + wheel_r
         new_mounts[11, 0] = c.tensor([float(casters[0][0]), float(casters[0][1]), z_front])
         new_mounts[11, 1] = c.tensor([float(casters[1][0]), float(casters[1][1]), z_front])
         c.mounts.copy_(new_mounts)
+        self._horn_r = float(getattr(c, 'horn_radius', 0.0250))
+        self._guide_d = float(getattr(c, 'guide_dist', 0.0360))
+        self._crank_mode = bool(getattr(c, 'tendon_crank_mode', True))
+        self._neutral_ref_rad = float(getattr(c, 'tendon_neutral_ref_rad', 0.0))
+        if self.physics_backend == 'rom_hyper':
+            # Lumped-mass ROM plate_masses already include the segment spring-steel strip mass!
+            self._strip_mass_kg = 0.0
+        elif hasattr(c, 'lengths') and hasattr(c, 'parameters'):
+            area_s = float(c.parameters['strip_width_m']) * float(c.parameters['strip_thickness_m'])
+            self._strip_mass_kg = float(c.lengths.sum().item()) * area_s * float(c.parameters['steel_density_kg_m3'])
+        else:
+            # Exact nominal V2 48-strip steel mass fallback (kg)
+            self._strip_mass_kg = 0.167363
         if hasattr(c, '_mounts_c'):
             c._mounts_c = c.mounts.contiguous()
             c._anchors_c = c.anchors.contiguous()
@@ -503,15 +553,23 @@ class V2MultiTerrainRLEnv:
         c.rest[..., 2].add_(-rest_bot_z)
         c.x.copy_(c.rest)
 
-        # Neutral tendon pre-tension settle for clean initial posture
+        # Neutral tendon pre-tension settle for clean initial posture.
+        # On CPU, PyTorch OpenMP spin-waits thrash ~38x slower on tiny batched 6x6 inv_ex solves.
         c.target.fill_(math.radians(float(self.hw.servo_neutral_deg)))
         c.servo.copy_(c.target)
-        for _ in range(80):
-            if self.physics_backend == 'rom_hyper':
-                c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
-            else:
-                c.advance_steps(self.steps_per_tick)
-            _apply_overhang_gravity_torques(c, self.sensor_dt)
+        _prev_threads = torch.get_num_threads() if self.device.type == 'cpu' else 0
+        if _prev_threads > 1:
+            torch.set_num_threads(1)
+        try:
+            for _ in range(80):
+                if self.physics_backend == 'rom_hyper':
+                    c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
+                else:
+                    c.advance_steps(self.steps_per_tick)
+                _apply_overhang_gravity_torques(c, self.sensor_dt)
+        finally:
+            if _prev_threads > 1:
+                torch.set_num_threads(_prev_threads)
         c.v.zero_()
         c.spin.zero_()
         c.angle.zero_()
@@ -524,6 +582,14 @@ class V2MultiTerrainRLEnv:
         self._settled_ten0 = c.tension[0].clone()
         if self.device.type == 'cuda' and c.plate_solver == 'fused_cuda':
             c.capture(self.steps_per_tick)
+
+    @property
+    def env_weight_n(self) -> torch.Tensor:
+        """Live per-env total robot weight (N), tracking plate_masses, mass_scale, strip mass, and gravity_z."""
+        c = self.core
+        g_abs = abs(safe_core_gravity_z(c))
+        m_plates = (c.plate_masses * c.mass_scale[:, None]).sum(dim=-1)
+        return ((m_plates + self._strip_mass_kg) * max(g_abs, 1e-6)).clamp_min(1e-4)
 
     def set_dr_scale(self, alpha: float) -> None:
         """Set linear DR curriculum ramp factor in [0.0, 1.0]."""
@@ -895,6 +961,10 @@ class V2MultiTerrainRLEnv:
         alpha = float(self._dr_scale)
         if self.domain_rand and alpha > 0.0:
             jitter = 1.0 + (0.12 * alpha) * (2.0 * torch.rand((self.n, 9), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
+            if self.dr_mode == 'full':
+                wr_lo = 1.0 + (0.85 - 1.0) * alpha
+                wr_hi = 1.0 + (1.45 - 1.0) * alpha
+                jitter[:, 0] = self._rand_u((self.n,), wr_lo, wr_hi)
             self.dr_terr_scale.copy_(torch.where(m2, jitter, self.dr_terr_scale))
             if self.dr_mode == 'full':
                 lo_m, hi_m = self.dr_cfg.mass_scale_range
@@ -1290,6 +1360,12 @@ class V2MultiTerrainRLEnv:
                 self._update_training_spatial_plate_terrain()
             self._step_actuator_tick(ten_des, yaw_des)
 
+            # Snapshot true physical servo & relative-yaw angles BEFORE advancing (no stale filtered EMA in power/work)
+            sv_before = c.servo.clone()
+            R_bef = matrix(c.x[:, :12, 3:7])
+            rel_bef = R_bef[:, 1:10:2].transpose(-1, -2) @ R_bef[:, 2:11:2]
+            yw_before = torch.atan2(rel_bef[..., 1, 0], rel_bef[..., 0, 0])
+
             if self.physics_backend == 'rom_hyper':
                 c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
             else:
@@ -1300,8 +1376,24 @@ class V2MultiTerrainRLEnv:
             slip_acc.add_(slip_plate.index_select(1, self._active_plates_t).mean(dim=(1, 2)))
             slip_f_acc.add_(slip_plate.index_select(1, self._front_plates_t).mean(dim=(1, 2)))
             slip_r_acc.add_(slip_plate.index_select(1, self._rear_plates_t).mean(dim=(1, 2)))
-            ten_p = (c.tension.reshape(self.n, 12, 2).sum(dim=-1) * self.dq_ten.abs() * 0.0235).sum(dim=-1)
-            yaw_p = (c.last_yaw_torque.abs() * self.dq_yaw.abs()).sum(dim=-1)
+
+            R_aft = matrix(c.x[:, :12, 3:7])
+            rel_aft = R_aft[:, 1:10:2].transpose(-1, -2) @ R_aft[:, 2:11:2]
+            yw_after = torch.atan2(rel_aft[..., 1, 0], rel_aft[..., 0, 0])
+            d_yw = torch.atan2(torch.sin(yw_after - yw_before), torch.cos(yw_after - yw_before))
+            d_tu = (
+                compute_tendon_takeup(
+                    c.servo, self._horn_r, self._guide_d,
+                    crank_mode=self._crank_mode, neutral_ref_rad=self._neutral_ref_rad,
+                )
+                - compute_tendon_takeup(
+                    sv_before, self._horn_r, self._guide_d,
+                    crank_mode=self._crank_mode, neutral_ref_rad=self._neutral_ref_rad,
+                )
+            ).clamp_min(0.0)
+            ten_p = (c.tension.reshape(self.n, 12, 2).sum(dim=-1) * d_tu / self.sensor_dt).sum(dim=-1)
+            # Signed yaw power (positive motor work only; braking dissipation does not inflate CoT)
+            yaw_p = (c.last_yaw_torque * d_yw / self.sensor_dt).clamp_min(0.0).sum(dim=-1)
             power_acc.add_(ten_p + yaw_p)
 
             self._update_dq_only()
@@ -1411,12 +1503,13 @@ class V2MultiTerrainRLEnv:
                 - 2.20 * (dq_ten_mag + dq_yaw_mag)
                 - 1.20 * act_delta_sq
                 - 0.40 * (self.prev_yaw / self.yaw_span).square().mean(dim=-1)
+                - 0.55 * a_eff.square().mean(dim=-1)
             )
             r_task = torch.where(is_stop, r_stop, r_vx + r_wz + straight_yaw_pen)
 
             r_vy = -1.20 * (long_vy / 0.06).square().clamp_max(2.0)
             vx_for_cot = torch.minimum(vx_eff, vx_cmd).clamp_min(0.04)
-            cot_inst = (power_w / (36.76 * vx_for_cot)).clamp(0.0, 12.0)
+            cot_inst = (power_w / (self.env_weight_n * vx_for_cot)).clamp(0.0, 12.0)
             p_clamped = power_w.clamp(0.0, 45.0)
             r_cot = torch.where(
                 is_stop,
@@ -1424,18 +1517,16 @@ class V2MultiTerrainRLEnv:
                 -0.30 * cot_inst - 0.010 * p_clamped,
             )
             r_slip = torch.where(is_stop, torch.zeros_like(slip_ratio), -0.35 * slip_ratio)
-            sat_pen = (
-                (a_eff.abs() - 0.84).clamp_min(0.0).square().mean(dim=-1)
-                + 0.35 * (a_eff.abs() - 0.90).clamp_min(0.0).square().max(dim=-1).values
-            )
+            sat_ex = ((a_eff.abs() - 0.78) / 0.22).clamp_min(0.0)
+            sat_pen = sat_ex.square().mean(dim=-1) + 0.35 * sat_ex.square().max(dim=-1).values
             r_reg = (
                 -0.14 * act_delta_sq
-                - 2.60 * sat_pen
+                - 1.60 * sat_pen
                 - 0.60 * (1.0 - up_z).clamp_min(0.0)
             )
             reward = (0.25 * (r_task + r_vy + r_cot + r_slip + r_reg + 0.20)).float()
         elif self.reward_mode == 'min_cot':
-            cot_inst = (power_w / (36.76 * vx_fwd.clamp_min(0.05))).clamp(0.0, 12.0)
+            cot_inst = (power_w / (self.env_weight_n * vx_fwd.clamp_min(0.05))).clamp(0.0, 12.0)
             cot_pen = torch.where(vx_fwd > 0.03, cot_inst, torch.full_like(cot_inst, 6.0))
             sat_pen = (a_eff.abs() - 0.84).clamp_min(0.0).square().mean(dim=-1)
             reward = (0.25 * (
@@ -1679,7 +1770,7 @@ def evaluate_v2_compound_suite(
         entry: dict[str, Any] = {
             'dist_m': round(-(x1 - x0), 4),
             'vx_cm_s': round(vx_m * 100.0, 2),
-            'cot': round(pow_m / max(36.76 * max(vx_m, 0.01), 1e-4), 3),
+            'cot': round(pow_m / max(float(ev.env_weight_n[0].item()) * max(vx_m, 0.01), 1e-4), 3),
             'survival': alive,
         }
         if gate_cnt > 0:
@@ -1758,7 +1849,7 @@ def benchmark_rom_vs_fullfem(
             per_t[name] = {
                 'vx_cm_s': round(vx_i * 100.0, 2),
                 'dist_m': round(float(-(x1[i] - x0[i]).item()), 4),
-                'cot': round(pow_i / max(36.76 * max(vx_i, 0.01), 1e-4), 3),
+                'cot': round(pow_i / max(float(ev.env_weight_n[i].item()) * max(vx_i, 0.01), 1e-4), 3),
                 'rut_mm': round(rut_mm, 3),
             }
         # Spatial per-plate crossing check
@@ -1987,7 +2078,7 @@ def evaluate_v2_tracking_and_paths(
             v_i = float(vx_mean_c[idx])
             w_i = float(wz_mean_c[idx])
             p_i = float(pow_mean_c[idx])
-            cot_i = p_i / max(36.76 * max(v_i, 0.01), 1e-4)
+            cot_i = p_i / max(float(ev_c.env_weight_n[idx].item()) * max(v_i, 0.01), 1e-4)
             t_dict[cname] = {
                 'vx_cm_s': round(v_i * 100.0, 2),
                 'wz_rad_s': round(w_i, 4),
@@ -2122,7 +2213,7 @@ def evaluate_v2_tracking_and_paths(
     for pi, (tn, pk) in enumerate(path_cases):
         vx_pi = float(vx_acc_p[pi] / n_pe)
         pw_pi = float(pow_acc_p[pi] / n_pe)
-        cot_pi = pw_pi / max(36.76 * max(vx_pi, 0.01), 1e-4)
+        cot_pi = pw_pi / max(float(ev_p.env_weight_n[pi].item()) * max(vx_pi, 0.01), 1e-4)
         per_path[f'{tn}_{pk}'] = {
             'cte_mean_cm': round(float(cte_hist[:, pi].mean()), 2),
             'cte_p95_cm': round(float(np.percentile(cte_hist[:, pi], 95)), 2),
@@ -2212,7 +2303,7 @@ def evaluate_v2_dissertation_suite(
     spatial_res = {
         'dist_m': round(-(x1 - x0), 4),
         'vx_cm_s': round(sp_vx_mean * 100.0, 2),
-        'cot': round(sp_pow_mean / max(36.76 * max(sp_vx_mean, 0.01), 1e-4), 3),
+        'cot': round(sp_pow_mean / max(float(ev_sp.env_weight_n[0].item()) * max(sp_vx_mean, 0.01), 1e-4), 3),
         'zones_reached': len(zones_seen),
         'max_front_rear_roll_diff': round(sp_max_fr_diff, 4),
     }
@@ -2232,31 +2323,42 @@ def evaluate_v2_dissertation_suite(
     alive = torch.ones(n_s, device=ev_st.device, dtype=torch.bool)
     vx_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
     pow_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
+    work_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float64)
+    wdist_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float64)
     slip_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
     cnt_acc = torch.zeros(n_s, device=ev_st.device, dtype=torch.float32)
+    dt_p = float(ev_st.policy_dt)
     for st in range(st_steps):
+        # Capture live per-env weights BEFORE step() auto-resets terminated/truncated envs!
+        w_env_pre = ev_st.env_weight_n.to(torch.float64).clone()
         act_st = _policy_action(model, obs_st, hm_st)
         obs_st, _, _, _, term_st, _, info_st = ev_st.step(act_st)
         if use_lidar:
             hm_st = info_st['heightmap']
         if st >= sp_warmup:
             af = alive.float()
-            vx_acc += info_st['vx_fwd'].float() * af
-            pow_acc += info_st['power_w'].float() * af
+            af64 = alive.to(torch.float64)
+            vx_step = info_st['vx_fwd'].to(torch.float64)
+            pw_step = info_st['power_w'].to(torch.float64)
+            vx_acc += vx_step.float() * af
+            pow_acc += pw_step.float() * af
+            work_acc += pw_step * dt_p * af64
+            wdist_acc += w_env_pre * vx_step.clamp_min(0.01) * dt_p * af64
             slip_acc += info_st['slip_ratio'].float() * af
             cnt_acc += af
         alive &= (~term_st)
     denom = cnt_acc.clamp_min(1.0)
     vx_per = vx_acc / denom
-    pow_per = pow_acc / denom
     slip_per = slip_acc / denom
+    valid_cot = cnt_acc > 0.0
+    cot_per = work_acc / wdist_acc.clamp_min(1e-4)
+    mean_cot_val = float(cot_per[valid_cot].mean().item()) if bool(valid_cot.any()) else 0.0
     st_vx_mean = float(vx_per.mean().item())
-    st_pow_mean = float(pow_per.mean().item())
     stress_res = {
         'envs': n_s,
         'survival_pct': round(float(alive.float().mean().item()) * 100.0, 2),
         'mean_vx_cm_s': round(st_vx_mean * 100.0, 2),
-        'mean_cot': round(st_pow_mean / max(36.76 * max(st_vx_mean, 0.01), 1e-4), 3),
+        'mean_cot': round(mean_cot_val, 3),
         'mean_slip_pct': round(float(slip_per.mean().item()) * 100.0, 2),
     }
 
@@ -2334,7 +2436,7 @@ def evaluate_v2_4terrains(
         vx_i = float(vx_sum[i].item() / n_eval)
         dist_i = float(-(x_end[i] - x_start[i]).item())
         pow_i = float(pow_sum[i].item() / n_eval)
-        mg = 36.76
+        mg = float(ev.env_weight_n[i].item())
         cot_i = pow_i / max(mg * max(vx_i, 0.01), 1e-4)
         freq_i, amp_i = compute_gait_metrics(ten_arr[:, i, :], ev.policy_dt)
         yaw_rms_i = math.sqrt(float(yaw_sq_sum[i].item() / n_eval))
@@ -2382,7 +2484,7 @@ def evaluate_v2_4terrains(
         vx_r_mean = vx_r_acc / float(n_eval)
         pow_r_mean = pow_r_acc / float(n_eval)
         out_eval['rigid_floor_vx_cm_s'] = round(vx_r_mean * 100.0, 2)
-        out_eval['rigid_floor_cot'] = round(pow_r_mean / max(36.76 * max(vx_r_mean, 0.01), 1e-4), 3)
+        out_eval['rigid_floor_cot'] = round(pow_r_mean / max(float(ev_r.env_weight_n[0].item()) * max(vx_r_mean, 0.01), 1e-4), 3)
 
     model.train()
     return out_eval

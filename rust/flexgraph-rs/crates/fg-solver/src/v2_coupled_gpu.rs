@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serpworm_deploy_rs::{
     compute_actual_yaws_12, make_circle_path, make_figure8_path, make_scurve_path,
     make_straight_path, make_uturn_path, make_z_path, robot_pose_2d_12_ex, PathTracker,
-    PathTrackerConfig, V2PolicyController,
+    PathTrackerConfig,
 };
 
 use crate::fused_gpu_core::RustFusedGpuCore;
@@ -38,6 +38,9 @@ use crate::terrain_gpu::{
     FgDemGpuStepParams, FgGrassGpuStepParams, FgMpmGpuStepParams, RustDemGpuEngine,
     RustGrassGpuEngine, RustMpmGpuEngine,
 };
+use crate::v2_policy_gpu::GpuV2PolicyRunner;
+use crate::v2_renderer::{V2CudaRenderer, V2RenderConfig, V2RenderFrameInput};
+use crate::v2_telemetry_gpu::TerrainTelemetryGpu;
 
 /// Terrain family supported by [`RustV2CoupledEngine`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,9 +170,15 @@ impl V2TerrainConfig {
             substeps: 12,
             bed_x_range: (-2.55, 0.30),
             bed_y_range: (-0.42, 0.42),
-            wheel_half_extents: [0.0205, 0.0145, 0.034],
-            aniso_mu: [0.005, 1.0, 0.95],
-            strip_capsule_radius_m: 0.004,
+            // Real CAD wheel cylinder (radius 11.5 mm, hub+tire half-width 9.5 mm) — zero upper wall plow.
+            // Twin front CY-15A omni casters override box_half to exact [0.0079375; 3] spheres below.
+            wheel_half_extents: [0.0115, 0.0095, 0.0115],
+            // Mechanical needle-clutch + tire bearing rolling drag (3D MPM/DEM/root-mat already
+            // generates physical sinkage/bulldozing resistance via contact normal; no double-count).
+            aniso_mu: [0.032, 0.88, 0.924],
+            // Reduced from 4 mm (8 mm dia) to 1.5 mm (matches MPM r_p_strip=0.12*dx=1.5 mm) to cut phantom
+            // thickness >2x while preventing inter-particle tunneling.
+            strip_capsule_radius_m: 0.0015,
             strip_mu: 0.025,
             rope_amp_deg: 54.0,
             yaw_amp_deg: 14.0,
@@ -197,13 +206,15 @@ impl V2TerrainConfig {
             mesh_hf_nx: 320,
             mesh_hf_ny: 124,
             settle_mpm_ticks: 32,
-            bed_z_bottom: -0.023,
-            n_layers: 2,
+            bed_z_bottom: -0.0365,
+            n_layers: 3,
             xy_spacing_m: 0.0168,
-            z_spacing_m: 0.0138,
+            z_spacing_m: 0.0132,
             radius_range_m: (0.0062, 0.0082),
             restitution: 0.22,
             mu_pp: 0.86,
+            // Spherical DEM gravel rolling resistance (0.60 models angular crushed-stone interlock;
+            // matches Python V2GravelCfg.mu_roll).
             mu_roll: 0.60,
             mu_wall: 0.90,
             linear_damp: 1.6,
@@ -237,8 +248,8 @@ impl V2TerrainConfig {
                 cfg.sdf_mu = 0.95;
                 cfg.body_k = 160.0;
                 cfg.body_c = 1.4;
-                cfg.wheel_half_extents = [0.0165, 0.012, 0.034];
-                cfg.aniso_mu = [0.006, 1.0, 0.95];
+                cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
+                cfg.aniso_mu = [0.042, 0.92, 1.058];
                 cfg.strip_mu = 0.03;
                 cfg.settle_mpm_ticks = 42;
             }
@@ -254,8 +265,8 @@ impl V2TerrainConfig {
                 cfg.sdf_mu = 0.85;
                 cfg.body_k = 140.0;
                 cfg.body_c = 1.8;
-                cfg.wheel_half_extents = [0.0185, 0.0135, 0.034];
-                cfg.aniso_mu = [0.015, 0.70, 0.64];
+                cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
+                cfg.aniso_mu = [0.055, 0.58, 0.609];
                 cfg.strip_mu = 0.055;
                 cfg.settle_mpm_ticks = 44;
             }
@@ -268,16 +279,16 @@ impl V2TerrainConfig {
                 cfg.body_k = 3000.0;
                 cfg.body_c = 24.0;
                 cfg.strip_mu = 0.03;
-                cfg.wheel_half_extents = [0.021, 0.0145, 0.036];
-                cfg.aniso_mu = [0.008, 1.0, 0.95];
+                cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
+                cfg.aniso_mu = [0.038, 0.80, 0.880];
                 cfg.yaw_amp_deg = 12.0;
             }
             V2TerrainKind::Grass => {
                 cfg.substeps = 8;
                 cfg.bed_x_range = (-2.75, 0.30);
                 cfg.strip_mu = 0.04;
-                cfg.wheel_half_extents = [0.022, 0.016, 0.036];
-                cfg.aniso_mu = [0.01, 0.96, 0.92];
+                cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
+                cfg.aniso_mu = [0.028, 0.95, 1.045];
                 cfg.yaw_amp_deg = 15.0;
                 cfg.seed = 2026;
             }
@@ -798,7 +809,8 @@ impl V2RigGpuBuffers {
         let d_box_local_off = rt.alloc_slice(&box_local_off)?;
 
         let fc = &topo.manifest.front_casters_rel_p11_m;
-        let fc_z = topo.manifest.front_caster_bot_z_rel_plate_m as f32 + hz;
+        let caster_r = topo.manifest.front_caster_radius_m as f32;
+        let fc_z = topo.manifest.front_caster_bot_z_rel_plate_m as f32 + caster_r;
         let front_box_off: [f32; 6] = [
             fc[0][0] as f32,
             fc[0][1] as f32,
@@ -817,9 +829,14 @@ impl V2RigGpuBuffers {
         box_owner.push(11);
         let d_box_owner = rt.alloc_slice(&box_owner)?;
 
+        // Boxes 0..11: real 11.5 mm radius wheel cylinders; boxes 12..13: exact CY-15A omni spheres
+        // (hx == hy == hz == 0.0079375 triggers sphere SDF branch inside MPM/DEM/Grass kernels).
         let mut box_half = Vec::with_capacity(14 * 3);
-        for _ in 0..14 {
+        for _ in 0..12 {
             box_half.extend_from_slice(&cfg.wheel_half_extents);
+        }
+        for _ in 0..2 {
+            box_half.extend_from_slice(&[caster_r, caster_r, caster_r]);
         }
         let d_box_half = rt.alloc_slice(&box_half)?;
 
@@ -876,6 +893,8 @@ impl V2RigGpuBuffers {
                 body_m.push(pm as f32);
             }
             for _ in 0..12 {
+                // Virtual coupling mass (0.22 kg vs physical wheel_mass_kg=0.0179 kg) stabilizes explicit
+                // MPM/DEM/Grass impulse exchange at dt_c=2 ms; matches Python integrated_head_v2.py.
                 body_m.push(0.22_f32);
             }
         }
@@ -1621,6 +1640,7 @@ impl GrassTerrainState {
             soil_mu: 0.85,
             strip_mu: cfg.strip_mu,
             blade_radius: cfg.blade_radius,
+            // Matches grass_gpu.py default (0.35 g tufted blade cluster mass; single blade ~0.08 g).
             blade_mass_kg: 0.00035,
             hinge_damp_ratio: 1.15,
             k_contact: 42.0,
@@ -1690,11 +1710,13 @@ fn quantile_sorted_f32(vals: &mut [f32], q: f64) -> f64 {
     (vals[lo] as f64) * (1.0 - frac) + (vals[hi] as f64) * frac
 }
 
+#[cfg(test)]
 fn median9(arr: &mut [f32; 9]) -> f32 {
     arr.sort_by(|a, b| a.total_cmp(b));
     arr[4]
 }
 
+#[cfg(test)]
 fn compute_clean_sand_hf(
     pts: &[f32],
     vels: &[f32],
@@ -1894,19 +1916,6 @@ fn compute_clean_sand_hf(
     (vals_out, hx, hy)
 }
 
-#[inline]
-fn quat_rotate_f64(q: &[f64; 4], v: &[f64; 3]) -> [f64; 3] {
-    let (qx, qy, qz, qw) = (q[0], q[1], q[2], q[3]);
-    let tx = 2.0 * (qy * v[2] - qz * v[1]);
-    let ty = 2.0 * (qz * v[0] - qx * v[2]);
-    let tz = 2.0 * (qx * v[1] - qy * v[0]);
-    [
-        v[0] + qw * tx + (qy * tz - qz * ty),
-        v[1] + qw * ty + (qz * tx - qx * tz),
-        v[2] + qw * tz + (qx * ty - qy * tx),
-    ]
-}
-
 // ============================================================================
 // RustV2CoupledEngine
 // ============================================================================
@@ -1916,10 +1925,12 @@ pub struct RustV2CoupledEngine {
     pub cfg: V2TerrainConfig,
     pub core: RustFusedGpuCore,
     pub stream: CudaStream,
+    assets_dir: Option<PathBuf>,
     coupling: V2CouplingKernels,
     rig: V2RigGpuBuffers,
+    telemetry: TerrainTelemetryGpu,
     backend: TerrainBackend,
-    policy: Option<V2PolicyController>,
+    gpu_policy: Option<GpuV2PolicyRunner>,
     command_source: V2CommandSource,
     path_tracker: Option<PathTracker>,
     init_plate_x: [[f64; 7]; 12],
@@ -1937,11 +1948,6 @@ pub struct RustV2CoupledEngine {
     pub init_mean_x: f64,
     pub init_tail_x: f64,
     pub top_z0_dem: f64,
-    pub init_hf: Vec<f32>,
-    pub hf_x: Vec<f32>,
-    pub hf_y: Vec<f32>,
-    last_mpm_hf: Vec<f32>,
-    last_mpm_hy: Vec<f32>,
     last_mpm_finite: bool,
 
     pub active_steps_recorded: usize,
@@ -1955,8 +1961,6 @@ pub struct RustV2CoupledEngine {
     max_actual_yaw_deg: f64,
     yaw_sq_sum_deg2: f64,
     yaw_samples: usize,
-    last_host_target: [f64; V2_NUM_PLATES],
-    last_host_yaw_tgt: [f64; V2_NUM_SEGMENTS - 1],
     traj_frames_x: Vec<f32>,
 }
 
@@ -1978,9 +1982,24 @@ impl RustV2CoupledEngine {
         let max_steps = ((max_duration_s / dt_tick).ceil() as usize) + 64;
 
         let core = RustFusedGpuCore::new(Arc::clone(&rt), topo.clone(), cfg.batch, false)?;
+        core.set_plate_com_offsets_scale(cfg.overhang_gravity_scale)?;
         let stream = rt.create_stream()?;
         let coupling = V2CouplingKernels::compile(&rt)?;
         let rig = V2RigGpuBuffers::new(&rt, &topo, &cfg, max_steps)?;
+
+        let inset = 0.005;
+        let (hf_nx, hf_ny) = match cfg.terrain_kind {
+            V2TerrainKind::Grass => (cfg.soil_grid_dims.0, cfg.soil_grid_dims.1),
+            _ => (cfg.mesh_hf_nx, cfg.mesh_hf_ny),
+        };
+        let telemetry = TerrainTelemetryGpu::new(
+            Arc::clone(&rt),
+            hf_nx,
+            hf_ny,
+            (cfg.bed_x_range.0 + inset, cfg.bed_x_range.1 - inset),
+            (cfg.bed_y_range.0 + inset, cfg.bed_y_range.1 - inset),
+            cfg.dx,
+        )?;
 
         let backend = match cfg.terrain_kind {
             V2TerrainKind::Sand | V2TerrainKind::Soil | V2TerrainKind::Mud => {
@@ -1991,19 +2010,21 @@ impl RustV2CoupledEngine {
             V2TerrainKind::Grass => TerrainBackend::Grass(GrassTerrainState::new(&rt, &cfg)?),
         };
 
-        let policy = match policy_src {
+        let gpu_policy = match policy_src {
             V2PolicySource::OpenLoop => None,
-            V2PolicySource::SwbFile(p) => Some(V2PolicyController::from_swb_file(p)?),
+            V2PolicySource::SwbFile(p) => Some(GpuV2PolicyRunner::from_swb_file(Arc::clone(&rt), p)?),
         };
 
         let mut engine = Self {
             cfg,
             core,
             stream,
+            assets_dir: assets_dir.map(Path::to_path_buf),
             coupling,
             rig,
+            telemetry,
             backend,
-            policy,
+            gpu_policy,
             command_source: V2CommandSource::Default,
             path_tracker: None,
             init_plate_x: [[0.0; 7]; 12],
@@ -2020,11 +2041,6 @@ impl RustV2CoupledEngine {
             init_mean_x: 0.0,
             init_tail_x: 0.0,
             top_z0_dem: 0.0,
-            init_hf: Vec::new(),
-            hf_x: Vec::new(),
-            hf_y: Vec::new(),
-            last_mpm_hf: Vec::new(),
-            last_mpm_hy: Vec::new(),
             last_mpm_finite: true,
             active_steps_recorded: 0,
             min_head_clearance_mm: f64::INFINITY,
@@ -2035,8 +2051,6 @@ impl RustV2CoupledEngine {
             max_actual_yaw_deg: 0.0,
             yaw_sq_sum_deg2: 0.0,
             yaw_samples: 0,
-            last_host_target: [0.0; V2_NUM_PLATES],
-            last_host_yaw_tgt: [0.0; V2_NUM_SEGMENTS - 1],
             traj_frames_x: Vec::new(),
         };
         engine.reset()?;
@@ -2190,7 +2204,9 @@ impl RustV2CoupledEngine {
         let mut fc = 120.0_f64;
         let mut tc = 12.0_f64;
         let mut mdl = 1.0_f64;
-        let mut mda = 12.0_f64;
+        // Raise from 12.0 rad/s (capped mid-plate pitch at 1.296 N*m vs torque_clip=12.0 N*m at dt_c=2ms)
+        // to 120.0 rad/s (> worst mid-plate dw = 12.0 * 0.002 / 2.16e-4 = 111.11 rad/s).
+        let mut mda = 120.0_f64;
         let mut ovh_scale = self.cfg.overhang_gravity_scale;
         let mut px = self.core.x_ptr();
         let mut pv = self.core.v_ptr();
@@ -2214,8 +2230,15 @@ impl RustV2CoupledEngine {
         let mut p_hd = self.rig.d_head_pts_loc.device_ptr();
         let mut p_tl = self.rig.d_tail_pts_loc.device_ptr();
         let mut p_mh = self.rig.d_mid_hull_bot_loc.device_ptr();
+        let mut gz_v = self.core.gravity_z;
+        let mut per_plate_inertia: i32 = 1;
+        let mut p_com = if self.cfg.overhang_gravity_scale != 0.0 {
+            self.core.plate_com_offsets_ptr()
+        } else {
+            0
+        };
 
-        let mut args: [*mut c_void; 26] = [
+        let mut args: [*mut c_void; 29] = [
             (&mut b as *mut i32).cast(),
             (&mut d as *mut i32).cast(),
             (&mut dt_c as *mut f64).cast(),
@@ -2242,6 +2265,9 @@ impl RustV2CoupledEngine {
             (&mut p_hd as *mut u64).cast(),
             (&mut p_tl as *mut u64).cast(),
             (&mut p_mh as *mut u64).cast(),
+            (&mut gz_v as *mut f64).cast(),
+            (&mut per_plate_inertia as *mut i32).cast(),
+            (&mut p_com as *mut u64).cast(),
         ];
         unsafe {
             self.core.rt.launch_kernel(
@@ -2266,7 +2292,10 @@ impl RustV2CoupledEngine {
         let mut p_psv = self.rig.d_prev_sv.device_ptr();
         let mut p_pyw = self.rig.d_prev_yw.device_ptr();
         let mut p_acc = self.rig.d_work_accum_4.device_ptr();
-        let mut args: [*mut c_void; 10] = [
+        let mut horn_r = self.core.topo.hw.horn_r;
+        let mut guide_d = self.core.topo.hw.guide_d;
+        let mut crank_i: i32 = if self.core.topo.hw.crank_mode { 1 } else { 0 };
+        let mut args: [*mut c_void; 13] = [
             (&mut d as *mut i32).cast(),
             (&mut ro as *mut i32).cast(),
             (&mut act as *mut i32).cast(),
@@ -2277,6 +2306,9 @@ impl RustV2CoupledEngine {
             (&mut p_psv as *mut u64).cast(),
             (&mut p_pyw as *mut u64).cast(),
             (&mut p_acc as *mut u64).cast(),
+            (&mut horn_r as *mut f64).cast(),
+            (&mut guide_d as *mut f64).cast(),
+            (&mut crank_i as *mut i32).cast(),
         ];
         unsafe {
             self.core.rt.launch_kernel(
@@ -2399,6 +2431,11 @@ impl RustV2CoupledEngine {
                 dem.d_q.copy_to_host(&mut q_settled)?;
                 dem.init_stone_pos = pos_settled.clone();
                 dem.init_stone_q = q_settled;
+                unsafe {
+                    dem.d_init_pos.copy_from_device_async(&dem.d_x, dem.d_x.size_bytes(), stream_raw)?;
+                    dem.d_init_q.copy_from_device_async(&dem.d_q, dem.d_q.size_bytes(), stream_raw)?;
+                    self.core.rt.synchronize_stream(stream_raw)?;
+                }
 
                 let mut plate_x_flat = [0.0_f64; 12 * 7];
                 self.core.d_x_prefix_read(&mut plate_x_flat)?;
@@ -2430,7 +2467,7 @@ impl RustV2CoupledEngine {
         };
 
         // 2. Policy 90° zero-gravity pre-settle OR open-loop rest height
-        let cur_bot_z = if self.policy.is_some() {
+        let cur_bot_z = if self.gpu_policy.is_some() {
             let neutral = self.core.topo.hw.servo_neutral_deg.to_radians();
             self.core.fill_servo_and_target(neutral, stream_raw)?;
             let g_bak = self.core.gravity_z;
@@ -2442,6 +2479,12 @@ impl RustV2CoupledEngine {
                 }
             }
             self.core.set_gravity_z(g_bak);
+            unsafe {
+                self.core.rt.synchronize_stream(stream_raw)?;
+            }
+            if self.core.is_failed()? {
+                return Err("V2 pre-settle failed: solver reported numerical failure".into());
+            }
             self.core.clear_post_presettle_state(stream_raw)?;
             self.launch_build_wheels_boxes(false)?;
             unsafe {
@@ -2455,6 +2498,9 @@ impl RustV2CoupledEngine {
             }
             min_wz - self.core.topo.hw.wheel_radius
         } else {
+            // Initialize open-loop servos/targets at calibrated neutral (90 deg -> 0 N preload).
+            let neutral = self.core.topo.hw.servo_neutral_deg.to_radians();
+            self.core.fill_servo_and_target(neutral, stream_raw)?;
             self.core.topo.rest_wheel_bot_z
         };
 
@@ -2475,34 +2521,35 @@ impl RustV2CoupledEngine {
             self.core.rt.synchronize_stream(stream_raw)?;
         }
 
-        // Snapshot initial COM X & MPM surface heightfield
-        let (px, pv, servo) = self.core.download_env0_plates_and_servo(stream_raw)?;
+        // Snapshot initial COM X & GPU-resident MPM surface heightfield
+        self.last_mpm_finite = true;
+        let (px, _pv, _servo) = self.core.download_env0_plates_and_servo(stream_raw)?;
         self.init_mean_x = px.iter().map(|r| r[0]).sum::<f64>() / 12.0;
         self.init_tail_x = px[0][0];
         if let TerrainBackend::Mpm(mpm) = &self.backend {
-            let mut xp = vec![0.0_f32; mpm.n_particles * 3];
-            let mut vp = vec![0.0_f32; mpm.n_particles * 3];
-            mpm.d_x.copy_to_host(&mut xp)?;
-            mpm.d_v.copy_to_host(&mut vp)?;
             let inset = 0.005;
-            let (hf, hx, hy) = compute_clean_sand_hf(
-                &xp,
-                &vp,
-                self.cfg.mesh_hf_nx,
-                self.cfg.mesh_hf_ny,
+            self.telemetry.build_mpm_heightfield(
+                mpm.d_x.device_ptr(),
+                mpm.d_v.device_ptr(),
+                mpm.n_particles,
                 (self.cfg.bed_x_range.0 + inset, self.cfg.bed_x_range.1 - inset),
                 (self.cfg.bed_y_range.0 + inset, self.cfg.bed_y_range.1 - inset),
                 self.cfg.z_bottom,
                 self.cfg.z_top + 0.014,
                 self.cfg.dx,
-            );
-            self.init_hf = hf;
-            self.hf_x = hx;
-            self.hf_y = hy;
+                true,
+                stream_raw,
+            )?;
+            self.last_mpm_finite = self.telemetry.read_finite_flag(stream_raw)?;
         }
 
-        if let Some(ctrl) = &mut self.policy {
-            ctrl.reset(&px, &pv, &servo);
+        if let Some(ctrl) = &mut self.gpu_policy {
+            ctrl.reset_async(
+                self.core.x_ptr(),
+                self.core.v_ptr(),
+                self.core.servo_ptr(),
+                stream_raw,
+            )?;
         }
         self.init_plate_x = px;
         self.apply_command_source()?;
@@ -2517,11 +2564,6 @@ impl RustV2CoupledEngine {
         self.max_actual_yaw_deg = 0.0;
         self.yaw_sq_sum_deg2 = 0.0;
         self.yaw_samples = 0;
-        self.last_host_target = [self.core.topo.hw.servo_neutral_deg.to_radians(); V2_NUM_PLATES];
-        self.last_host_yaw_tgt = [0.0; V2_NUM_SEGMENTS - 1];
-        self.last_mpm_hf.clear();
-        self.last_mpm_hy.clear();
-        self.last_mpm_finite = true;
         self.traj_frames_x.clear();
         Ok(())
     }
@@ -2588,6 +2630,7 @@ impl RustV2CoupledEngine {
         self.path_progress_pct = 0.0;
         self.path_arrived = false;
         self.path_reanchored = false;
+        let stream_raw = self.stream.raw();
         match &self.command_source {
             V2CommandSource::Default => {}
             V2CommandSource::ConstantCmd {
@@ -2595,19 +2638,19 @@ impl RustV2CoupledEngine {
                 wz_cmd,
                 stop_flag,
             } => {
-                if let Some(ctrl) = &mut self.policy {
-                    ctrl.set_command(*vx_cmd, *wz_cmd, *stop_flag);
+                if let Some(ctrl) = &self.gpu_policy {
+                    ctrl.set_command_async(*vx_cmd, *wz_cmd, *stop_flag, stream_raw)?;
                 }
             }
             V2CommandSource::PathFollow { .. } => {
                 let Some(mut tr) = Self::build_path_tracker_for_pose(&self.command_source, &self.init_plate_x)? else {
                     return Ok(());
                 };
-                let step_dt = self.policy.as_ref().map_or(0.02, |c| c.sensor_dt_s);
+                let step_dt = self.gpu_policy.as_ref().map_or(0.02, |c| c.sensor_dt_s);
                 let (cmd0, _) = tr.step_from_plates_12_dt(&self.init_plate_x, step_dt);
                 tr.reset();
-                if let Some(ctrl) = &mut self.policy {
-                    ctrl.set_command(cmd0[0], cmd0[1], cmd0[2]);
+                if let Some(ctrl) = &self.gpu_policy {
+                    ctrl.set_command_async(cmd0[0], cmd0[1], cmd0[2], stream_raw)?;
                 }
                 self.path_tracker = Some(tr);
             }
@@ -2617,18 +2660,18 @@ impl RustV2CoupledEngine {
 
     fn update_policy_for_tick(&mut self) -> Result<(), String> {
         let stream_raw = self.stream.raw();
-        let will_poll_sensor = self
-            .policy
-            .as_ref()
-            .is_some_and(|ctrl| ctrl.needs_sensor_sync(self.dt_tick, self.sim_time_s, self.cfg.settle_s));
-        let (px, pv, servo) = if will_poll_sensor {
-            self.core.download_env0_plates_and_servo(stream_raw)?
-        } else {
-            ([[0.0; 7]; 12], [[0.0; 6]; 12], [0.0; 12])
-        };
-
-        if let Some(ctrl) = &mut self.policy {
-            if will_poll_sensor {
+        let is_path_follow = matches!(self.command_source, V2CommandSource::PathFollow { .. });
+        if let Some(ctrl) = &mut self.gpu_policy {
+            if is_path_follow && ctrl.needs_sensor_sync(self.dt_tick, self.sim_time_s, self.cfg.settle_s) {
+                unsafe {
+                    self.core.rt.synchronize_stream(stream_raw)?;
+                }
+                let mut plate_x_flat = [0.0_f64; 12 * 7];
+                self.core.d_x_prefix_read(&mut plate_x_flat)?;
+                let mut px = [[0.0_f64; 7]; 12];
+                for p in 0..12 {
+                    px[p].copy_from_slice(&plate_x_flat[p * 7..(p + 1) * 7]);
+                }
                 if self.sim_time_s >= self.cfg.settle_s && !self.path_reanchored {
                     if self.path_tracker.is_some() {
                         if let Some(reanchored) =
@@ -2642,7 +2685,7 @@ impl RustV2CoupledEngine {
                 let step_dt = ctrl.sensor_dt_s;
                 if let Some(tr) = &mut self.path_tracker {
                     let (cmd, diag) = tr.step_from_plates_12_dt(&px, step_dt);
-                    ctrl.set_command(cmd[0], cmd[1], cmd[2]);
+                    ctrl.set_command_async(cmd[0], cmd[1], cmd[2], stream_raw)?;
                     self.path_cte_sum_m += diag.cte_m.abs();
                     self.path_cte_max_m = self.path_cte_max_m.max(diag.cte_m.abs());
                     self.path_herr_sum_rad += diag.heading_err_rad.abs();
@@ -2651,23 +2694,17 @@ impl RustV2CoupledEngine {
                     self.path_arrived = diag.arrived;
                 }
             }
-            ctrl.step_tick(
-                &px,
-                &pv,
-                &servo,
-                &mut self.last_host_target,
-                &mut self.last_host_yaw_tgt,
+            ctrl.step_tick_gpu(
+                self.core.x_ptr(),
+                self.core.v_ptr(),
+                self.core.servo_ptr(),
+                self.core.target_ptr(),
+                self.core.yaw_tgt_ptr(),
                 self.dt_tick,
                 self.sim_time_s,
                 self.cfg.settle_s,
-            );
-            unsafe {
-                self.core.upload_targets_async(
-                    &self.last_host_target,
-                    &self.last_host_yaw_tgt,
-                    stream_raw,
-                )?;
-            }
+                stream_raw,
+            )?;
         } else {
             self.launch_open_loop_gait()?;
         }
@@ -2725,19 +2762,10 @@ impl RustV2CoupledEngine {
             self.servo_min = self.servo_min.min(sv);
             self.servo_max = self.servo_max.max(sv);
         }
-        if self.policy.is_some() {
-            for &y in &self.last_host_yaw_tgt {
-                self.max_cmd_yaw_deg = self.max_cmd_yaw_deg.max(y.abs().to_degrees());
-            }
-        } else {
-            unsafe {
-                self.core.rt.synchronize_stream(stream_raw)?;
-            }
-            let mut yw = [0.0_f64; 5];
-            self.core.download_yaw_tgt(&mut yw)?;
-            for &y in &yw {
-                self.max_cmd_yaw_deg = self.max_cmd_yaw_deg.max(y.abs().to_degrees());
-            }
+        let mut yw = [0.0_f64; 5];
+        self.core.download_yaw_tgt(&mut yw)?;
+        for &y in &yw {
+            self.max_cmd_yaw_deg = self.max_cmd_yaw_deg.max(y.abs().to_degrees());
         }
         let actual_yw = compute_actual_yaws_12(&px);
         for &ay in &actual_yw {
@@ -2748,122 +2776,55 @@ impl RustV2CoupledEngine {
         }
 
         if sample_clearance {
-            // Compute world points of head & tail underside probes
-            let p_head = [px[11][0], px[11][1], px[11][2]];
-            let q_head = [px[11][3], px[11][4], px[11][5], px[11][6]];
-            let mut w_head = Vec::with_capacity(self.core.topo.head_pts_loc.len());
-            for loc in &self.core.topo.head_pts_loc {
-                let r = quat_rotate_f64(&q_head, loc);
-                w_head.push([p_head[0] + r[0], p_head[1] + r[1], p_head[2] + r[2]]);
-            }
-            let p_tail = [px[0][0], px[0][1], px[0][2]];
-            let q_tail = [px[0][3], px[0][4], px[0][5], px[0][6]];
-            let mut w_tail = Vec::with_capacity(self.core.topo.tail_pts_loc.len());
-            for loc in &self.core.topo.tail_pts_loc {
-                let r = quat_rotate_f64(&q_tail, loc);
-                w_tail.push([p_tail[0] + r[0], p_tail[1] + r[1], p_tail[2] + r[2]]);
-            }
-
             let (h_clr, t_clr) = match &self.backend {
                 TerrainBackend::Mpm(mpm) => {
-                    let mut xp = vec![0.0_f32; mpm.n_particles * 3];
-                    let mut vp = vec![0.0_f32; mpm.n_particles * 3];
-                    mpm.d_x.copy_to_host(&mut xp)?;
-                    mpm.d_v.copy_to_host(&mut vp)?;
-                    self.last_mpm_finite =
-                        xp.iter().all(|v| v.is_finite()) && vp.iter().all(|v| v.is_finite());
                     let inset = 0.005;
-                    let (hf, hx, hy) = compute_clean_sand_hf(
-                        &xp,
-                        &vp,
-                        self.cfg.mesh_hf_nx,
-                        self.cfg.mesh_hf_ny,
+                    self.telemetry.build_mpm_heightfield(
+                        mpm.d_x.device_ptr(),
+                        mpm.d_v.device_ptr(),
+                        mpm.n_particles,
                         (self.cfg.bed_x_range.0 + inset, self.cfg.bed_x_range.1 - inset),
                         (self.cfg.bed_y_range.0 + inset, self.cfg.bed_y_range.1 - inset),
                         self.cfg.z_bottom,
                         self.cfg.z_top + 0.014,
                         self.cfg.dx,
-                    );
-                    let nx = self.cfg.mesh_hf_nx;
-                    let ny = self.cfg.mesh_hf_ny;
-                    let mut hf_med = vec![0.0_f32; nx * ny];
-                    let mut pat = [0.0_f32; 9];
-                    for ix in 0..nx {
-                        for iy in 0..ny {
-                            let mut k = 0;
-                            for ox in -1isize..=1 {
-                                let rx = (ix as isize + ox).clamp(0, (nx - 1) as isize) as usize;
-                                for oy in -1isize..=1 {
-                                    let ry = (iy as isize + oy).clamp(0, (ny - 1) as isize) as usize;
-                                    pat[k] = hf[rx * ny + ry];
-                                    k += 1;
-                                }
-                            }
-                            hf_med[ix * ny + iy] = median9(&mut pat);
-                        }
-                    }
-                    let hx0 = hx[0] as f64;
-                    let hx1 = *hx.last().unwrap() as f64;
-                    let hy0 = hy[0] as f64;
-                    let hy1 = *hy.last().unwrap() as f64;
-                    let sample = |pt: &[f64; 3]| -> f64 {
-                        let ix = (((pt[0] - hx0) / (hx1 - hx0).max(1e-6) * ((nx - 1) as f64)).round() as isize)
-                            .clamp(0, (nx - 1) as isize) as usize;
-                        let iy = (((pt[1] - hy0) / (hy1 - hy0).max(1e-6) * ((ny - 1) as f64)).round() as isize)
-                            .clamp(0, (ny - 1) as isize) as usize;
-                        (pt[2] - (hf_med[ix * ny + iy] as f64)) * 1000.0
-                    };
-                    let hc = w_head.iter().map(sample).fold(f64::INFINITY, f64::min);
-                    let tc = w_tail.iter().map(sample).fold(f64::INFINITY, f64::min);
-                    self.last_mpm_hf = hf;
-                    self.last_mpm_hy = hy;
-                    (hc, tc)
+                        false,
+                        stream_raw,
+                    )?;
+                    self.last_mpm_finite = self.telemetry.read_finite_flag(stream_raw)?;
+                    self.telemetry.probe_hf_clearances(
+                        self.core.x_ptr(),
+                        self.rig.d_head_pts_loc.device_ptr(),
+                        self.rig.d_tail_pts_loc.device_ptr(),
+                        self.telemetry.d_hf_med.device_ptr(),
+                        self.telemetry.nx,
+                        self.telemetry.ny,
+                        (self.telemetry.hx0, self.telemetry.hx1),
+                        (self.telemetry.hy0, self.telemetry.hy1),
+                        stream_raw,
+                    )?
                 }
-                TerrainBackend::Dem(dem) => {
-                    let mut xp = vec![0.0_f32; dem.n_particles * 3];
-                    dem.d_x.copy_to_host(&mut xp)?;
-                    let mut near_vals = Vec::new();
-                    let top_default = self.top_z0_dem - 0.02;
-                    let mut sample = |pt: &[f64; 3]| -> f64 {
-                        near_vals.clear();
-                        for i in 0..dem.n_particles {
-                            let dx = (xp[i * 3] as f64) - pt[0];
-                            let dy = (xp[i * 3 + 1] as f64) - pt[1];
-                            if dx * dx + dy * dy <= 0.035 * 0.035 {
-                                near_vals.push(xp[i * 3 + 2] + dem.radii_host[i]);
-                            }
-                        }
-                        let zg = if near_vals.is_empty() {
-                            top_default
-                        } else {
-                            quantile_sorted_f32(&mut near_vals, 0.90)
-                        };
-                        (pt[2] - zg) * 1000.0
-                    };
-                    let hc = w_head.iter().map(&mut sample).fold(f64::INFINITY, f64::min);
-                    let tc = w_tail.iter().map(&mut sample).fold(f64::INFINITY, f64::min);
-                    (hc, tc)
-                }
-                TerrainBackend::Grass(grass) => {
-                    let mut sz = vec![0.0_f32; grass.nx_s * grass.ny_s];
-                    grass.d_soil_z.copy_to_host(&mut sz)?;
-                    let x0 = self.cfg.bed_x_range.0;
-                    let x1 = self.cfg.bed_x_range.1;
-                    let y0 = self.cfg.bed_y_range.0;
-                    let y1 = self.cfg.bed_y_range.1;
-                    let nx_s = grass.nx_s;
-                    let ny_s = grass.ny_s;
-                    let sample = |pt: &[f64; 3]| -> f64 {
-                        let ix = (((pt[0] - x0) / (x1 - x0).max(1e-6) * ((nx_s - 1) as f64)).round() as isize)
-                            .clamp(0, (nx_s - 1) as isize) as usize;
-                        let iy = (((pt[1] - y0) / (y1 - y0).max(1e-6) * ((ny_s - 1) as f64)).round() as isize)
-                            .clamp(0, (ny_s - 1) as isize) as usize;
-                        (pt[2] - (sz[ix * ny_s + iy] as f64)) * 1000.0
-                    };
-                    let hc = w_head.iter().map(sample).fold(f64::INFINITY, f64::min);
-                    let tc = w_tail.iter().map(sample).fold(f64::INFINITY, f64::min);
-                    (hc, tc)
-                }
+                TerrainBackend::Dem(dem) => self.telemetry.probe_dem_clearances(
+                    dem.n_particles,
+                    dem.d_x.device_ptr(),
+                    dem.d_radii.device_ptr(),
+                    self.core.x_ptr(),
+                    self.rig.d_head_pts_loc.device_ptr(),
+                    self.rig.d_tail_pts_loc.device_ptr(),
+                    self.top_z0_dem - 0.02,
+                    stream_raw,
+                )?,
+                TerrainBackend::Grass(grass) => self.telemetry.probe_hf_clearances(
+                    self.core.x_ptr(),
+                    self.rig.d_head_pts_loc.device_ptr(),
+                    self.rig.d_tail_pts_loc.device_ptr(),
+                    grass.d_soil_z.device_ptr(),
+                    grass.nx_s,
+                    grass.ny_s,
+                    (self.cfg.bed_x_range.0 as f32, self.cfg.bed_x_range.1 as f32),
+                    (self.cfg.bed_y_range.0 as f32, self.cfg.bed_y_range.1 as f32),
+                    stream_raw,
+                )?,
             };
 
             self.min_head_clearance_mm = self.min_head_clearance_mm.min(h_clr);
@@ -2877,6 +2838,27 @@ impl RustV2CoupledEngine {
         Ok(())
     }
 
+    fn resolve_assets_dir(&self) -> Result<PathBuf, String> {
+        if let Some(p) = &self.assets_dir {
+            if p.join("manifest.json").is_file() {
+                return Ok(p.clone());
+            }
+        }
+        for cand in [
+            "assets/cad/meshes/integrated_head_v2",
+            "serpworm-rl/assets/cad/meshes/integrated_head_v2",
+            "../assets/cad/meshes/integrated_head_v2",
+            "../../assets/cad/meshes/integrated_head_v2",
+            "../../../assets/cad/meshes/integrated_head_v2",
+        ] {
+            let p = PathBuf::from(cand);
+            if p.join("manifest.json").is_file() {
+                return Ok(p);
+            }
+        }
+        Err("could not locate assets/cad/meshes/integrated_head_v2/manifest.json for CUDA renderer".into())
+    }
+
     /// Run a complete episode of `duration_s` at `fps` cadence and return telemetry summary.
     pub fn run_episode(
         &mut self,
@@ -2884,19 +2866,216 @@ impl RustV2CoupledEngine {
         fps: f64,
         record_traj: bool,
     ) -> Result<V2TerrainSummary, String> {
+        self.run_episode_with_render(duration_s, fps, record_traj, None)
+    }
+
+    /// Run a complete episode with optional zero-Python pure-CUDA MP4 & PNG keyframe rendering.
+    pub fn run_episode_with_render(
+        &mut self,
+        duration_s: f64,
+        fps: f64,
+        record_traj: bool,
+        render_cfg: Option<V2RenderConfig>,
+    ) -> Result<V2TerrainSummary, String> {
         let t0 = Instant::now();
         let n_frames = ((duration_s * fps).round() as usize).max(2);
         let ticks_per_frame = (((1.0 / fps) / self.dt_tick).round() as usize).max(1);
 
+        let mut renderer = if let Some(rc) = render_cfg {
+            let assets_path = self.resolve_assets_dir()?;
+            Some(V2CudaRenderer::new(
+                Arc::clone(&self.core.rt),
+                &assets_path,
+                &self.core.topo.strip_nodes,
+                rc,
+                fps,
+            )?)
+        } else {
+            None
+        };
+
+        let mut path_xy: Vec<[f32; 2]> = self
+            .path_tracker
+            .as_ref()
+            .map(|tr| {
+                let wps = &tr.path.waypoints;
+                let stride = (wps.len() / 160).max(1);
+                wps.iter()
+                    .step_by(stride)
+                    .map(|p| [p[0] as f32, p[1] as f32])
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut path_xy_reanchored = self.path_reanchored;
+        let mut trail_xy: Vec<[f32; 2]> = Vec::with_capacity(n_frames);
+        let mut prev_mean_x = self.init_mean_x;
+        let stream_raw = self.stream.raw();
+        let terrain_id = match self.cfg.terrain_kind {
+            V2TerrainKind::Sand => 0,
+            V2TerrainKind::Soil => 1,
+            V2TerrainKind::Mud => 2,
+            V2TerrainKind::Gravel => 3,
+            V2TerrainKind::Grass => 4,
+        };
+
         for fi in 0..n_frames {
             if fi > 0 {
                 self.step_ticks(ticks_per_frame)?;
+                if self.path_reanchored && !path_xy_reanchored {
+                    path_xy_reanchored = true;
+                    path_xy = self
+                        .path_tracker
+                        .as_ref()
+                        .map(|tr| {
+                            let wps = &tr.path.waypoints;
+                            let stride = (wps.len() / 160).max(1);
+                            wps.iter()
+                                .step_by(stride)
+                                .map(|p| [p[0] as f32, p[1] as f32])
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                }
             }
             let do_clr = (fi % 15 == 0) || (fi == n_frames - 1);
             self.sample_frame_telemetry(do_clr, record_traj)?;
+
+            if let Some(ren) = &mut renderer {
+                // Ensure MPM heightfield matches live GPU particles every rendered frame.
+                if let TerrainBackend::Mpm(mpm) = &self.backend {
+                    if !do_clr {
+                        let inset = 0.005;
+                        self.telemetry.build_mpm_heightfield(
+                            mpm.d_x.device_ptr(),
+                            mpm.d_v.device_ptr(),
+                            mpm.n_particles,
+                            (self.cfg.bed_x_range.0 + inset, self.cfg.bed_x_range.1 - inset),
+                            (self.cfg.bed_y_range.0 + inset, self.cfg.bed_y_range.1 - inset),
+                            self.cfg.z_bottom,
+                            self.cfg.z_top + 0.014,
+                            self.cfg.dx,
+                            false,
+                            stream_raw,
+                        )?;
+                    }
+                }
+
+                let mut plate_flat = [0.0_f64; 12 * 7];
+                self.core.d_x_prefix_read(&mut plate_flat)?;
+                let mut plate_centers = [[0.0_f64; 3]; 12];
+                let mut mean_x = 0.0_f64;
+                let mut mean_y = 0.0_f64;
+                for p in 0..12 {
+                    plate_centers[p] = [plate_flat[p * 7], plate_flat[p * 7 + 1], plate_flat[p * 7 + 2]];
+                    mean_x += plate_centers[p][0];
+                    mean_y += plate_centers[p][1];
+                }
+                mean_x /= 12.0;
+                mean_y /= 12.0;
+                if fi % 2 == 0 || fi + 1 == n_frames {
+                    if trail_xy.len() < 160 {
+                        trail_xy.push([mean_x as f32, mean_y as f32]);
+                    }
+                }
+                let dist_m = self.init_mean_x - mean_x;
+                let spd_cm_s = if fi > 0 {
+                    (prev_mean_x - mean_x) * fps * 100.0
+                } else {
+                    0.0
+                };
+                prev_mean_x = mean_x;
+
+                let (z_rest, hf_cur, hf_init, hf_nx, hf_ny, hx0, hx1, hy0, hy1, n_stones, sx_p, sq_p, sr_p, n_blades, gm, rxy_p, bl_p, dp_p, sz_p) =
+                    match &self.backend {
+                        TerrainBackend::Mpm(_) => (
+                            self.cfg.z_top as f32,
+                            self.telemetry.d_hf.device_ptr(),
+                            self.telemetry.d_hf_init.device_ptr(),
+                            self.telemetry.nx as i32,
+                            self.telemetry.ny as i32,
+                            self.telemetry.hx0,
+                            self.telemetry.hx1,
+                            self.telemetry.hy0,
+                            self.telemetry.hy1,
+                            0i32, 0u64, 0u64, 0u64,
+                            0i32, 0i32, 0u64, 0u64, 0u64, 0u64,
+                        ),
+                        TerrainBackend::Dem(dem) => (
+                            self.cfg.bed_z_bottom as f32,
+                            0u64, 0u64, 0i32, 0i32, 0.0f32, 0.0, 0.0, 0.0,
+                            dem.n_particles as i32,
+                            dem.d_x.device_ptr(),
+                            dem.d_q.device_ptr(),
+                            dem.d_radii.device_ptr(),
+                            0i32, 0i32, 0u64, 0u64, 0u64, 0u64,
+                        ),
+                        TerrainBackend::Grass(grass) => (
+                            self.cfg.soil_z0 as f32,
+                            grass.d_soil_z.device_ptr(),
+                            0u64,
+                            grass.nx_s as i32,
+                            grass.ny_s as i32,
+                            self.cfg.bed_x_range.0 as f32,
+                            self.cfg.bed_x_range.1 as f32,
+                            self.cfg.bed_y_range.0 as f32,
+                            self.cfg.bed_y_range.1 as f32,
+                            0i32, 0u64, 0u64, 0u64,
+                            grass.n_blades as i32,
+                            grass.m_seg as i32,
+                            grass.d_root_xy.device_ptr(),
+                            grass.d_blade_len.device_ptr(),
+                            grass.d_dpsi.device_ptr(),
+                            grass.d_soil_z.device_ptr(),
+                        ),
+                    };
+
+                let inp = V2RenderFrameInput {
+                    terrain_kind: terrain_id,
+                    z_rest,
+                    sim_time_s: self.sim_time_s,
+                    dist_m,
+                    speed_cm_s: spd_cm_s,
+                    core_x_ptr: self.core.x_ptr(),
+                    wheel_poses_ptr: self.rig.d_wheel_poses_12.device_ptr(),
+                    plate_centers_xy: &plate_centers,
+                    hf_cur_ptr: hf_cur,
+                    hf_init_ptr: hf_init,
+                    hf_nx,
+                    hf_ny,
+                    hx0,
+                    hx1,
+                    hy0,
+                    hy1,
+                    n_stones,
+                    stone_x_ptr: sx_p,
+                    stone_q_ptr: sq_p,
+                    stone_r_ptr: sr_p,
+                    n_blades,
+                    grass_m_seg: gm,
+                    grass_root_xy_ptr: rxy_p,
+                    grass_blade_len_ptr: bl_p,
+                    grass_dpsi_ptr: dp_p,
+                    grass_soil_z_ptr: sz_p,
+                    path_xy: &path_xy,
+                    trail_xy: &trail_xy,
+                };
+                ren.render_frame(&inp, fi, n_frames, stream_raw)?;
+            }
         }
         unsafe {
-            self.core.rt.synchronize_stream(self.stream.raw())?;
+            self.core.rt.synchronize_stream(stream_raw)?;
+        }
+        if let Some(ren) = renderer {
+            let n_ren = ren.frames_rendered.max(1);
+            let avg_ms = ren.total_render_ms / (n_ren as f64);
+            let enc = ren.finish()?.unwrap_or("none");
+            eprintln!(
+                "[Rust Render] {:6} | frames={} | avg={:.1} ms/frame | enc={}",
+                self.cfg.terrain_kind.as_str(),
+                n_ren,
+                avg_ms,
+                enc
+            );
         }
         let wall_time_s = t0.elapsed().as_secs_f64();
         self.summary(wall_time_s)
@@ -2920,9 +3099,7 @@ impl RustV2CoupledEngine {
 
     /// Compute full parity-matched episode summary.
     pub fn summary(&mut self, wall_time_s: f64) -> Result<V2TerrainSummary, String> {
-        if self.min_head_clearance_mm.is_infinite()
-            || (matches!(self.backend, TerrainBackend::Mpm(_)) && self.last_mpm_hf.is_empty())
-        {
+        if self.min_head_clearance_mm.is_infinite() {
             self.sample_frame_telemetry(true, false)?;
         }
 
@@ -2982,7 +3159,7 @@ impl RustV2CoupledEngine {
         let mean_y_end_mm: f64 = px.iter().map(|r| r[1]).sum::<f64>() / 12.0 * 1000.0;
         let dist_m = self.init_mean_x - mean_x_end;
 
-        let weight_n = self.core.weight_n;
+        let weight_n = self.core.live_weight_n()?;
         let active_s = (self.active_steps_recorded as f64) * self.dt_tick;
         let denom = (weight_n * dist_m.max(0.05)).max(1e-4);
 
@@ -3007,7 +3184,7 @@ impl RustV2CoupledEngine {
             min_tail_clearance_mm: self.min_tail_clearance_mm,
             clamp_stats,
             finite: core_finite,
-            control_mode: if self.policy.is_some() {
+            control_mode: if self.gpu_policy.is_some() {
                 "rl_min_cot".into()
             } else {
                 "open_loop".into()
@@ -3056,78 +3233,34 @@ impl RustV2CoupledEngine {
             }),
         };
 
-        let hf_nx = self.cfg.mesh_hf_nx;
-        let hf_ny = self.cfg.mesh_hf_ny;
-
+        let stream_raw = self.stream.raw();
         match &self.backend {
             TerrainBackend::Mpm(mpm) => {
                 summary.finite = summary.finite && self.last_mpm_finite;
-
-                let cur_hf = &self.last_mpm_hf;
-                let hy = &self.last_mpm_hy;
-                let mut rut_mm = f64::NEG_INFINITY;
-                let x_start_tail = self.init_tail_x;
-                let x_end_tail = px[0][0];
-                let mut wake_rows = Vec::new();
-                for ix in 0..hf_nx {
-                    let hx_v = self.hf_x[ix] as f64;
-                    if hx_v >= x_end_tail + 0.04 && hx_v <= x_start_tail - 0.01 {
-                        wake_rows.push(ix);
-                    }
-                }
-                let use_rows: Vec<usize> = if wake_rows.len() >= 2 {
-                    wake_rows
-                } else {
-                    (0..hf_nx).collect()
-                };
-                for iy in 0..hf_ny {
-                    let ay = (hy[iy] as f64).abs();
-                    if ay >= 0.014 && ay <= 0.044 {
-                        let mut sum_dh = 0.0_f64;
-                        for &ix in &use_rows {
-                            let idx = ix * hf_ny + iy;
-                            sum_dh += ((cur_hf[idx] - self.init_hf[idx]) as f64) * 1000.0;
-                        }
-                        let mean_dh = sum_dh / (use_rows.len() as f64);
-                        rut_mm = rut_mm.max(-mean_dh);
-                    }
-                }
-                let rut_mm = if rut_mm.is_finite() { rut_mm } else { 0.0 };
+                let rut_mm = self.telemetry.compute_mpm_rut_depth_mm(
+                    self.init_tail_x,
+                    self.core.x_ptr(),
+                    stream_raw,
+                )?;
                 summary.n_particles = Some(mpm.n_particles);
                 summary.cohesion_pa = Some(self.cfg.cohesion_pa);
                 summary.cohesion_hencky = Some(mpm.cohesion);
                 summary.rut_depth_mm = Some(rut_mm);
             }
             TerrainBackend::Dem(dem) => {
-                let mut xp = vec![0.0_f32; dem.n_particles * 3];
-                let mut qp = vec![0.0_f32; dem.n_particles * 4];
-                let mut vp = vec![0.0_f32; dem.n_particles * 3];
-                dem.d_x.copy_to_host(&mut xp)?;
-                dem.d_q.copy_to_host(&mut qp)?;
-                dem.d_v.copy_to_host(&mut vp)?;
-                let dem_finite = xp.iter().all(|v| v.is_finite()) && vp.iter().all(|v| v.is_finite());
+                let (moved_5mm, mean_rot_deg, dem_finite) = self.telemetry.compute_dem_motion_stats(
+                    dem.n_particles,
+                    dem.d_x.device_ptr(),
+                    dem.d_v.device_ptr(),
+                    dem.d_q.device_ptr(),
+                    dem.d_init_pos.device_ptr(),
+                    dem.d_init_q.device_ptr(),
+                    stream_raw,
+                )?;
                 summary.finite = summary.finite && dem_finite;
-
-                let mut moved_5mm = 0usize;
-                let mut rot_sum_deg = 0.0_f64;
-                for i in 0..dem.n_particles {
-                    let dx = (xp[i * 3] - dem.init_stone_pos[i * 3]) as f64;
-                    let dy = (xp[i * 3 + 1] - dem.init_stone_pos[i * 3 + 1]) as f64;
-                    let dz = (xp[i * 3 + 2] - dem.init_stone_pos[i * 3 + 2]) as f64;
-                    if (dx * dx + dy * dy + dz * dz).sqrt() * 1000.0 > 5.0 {
-                        moved_5mm += 1;
-                    }
-                    let dot = ((qp[i * 4] as f64) * (dem.init_stone_q[i * 4] as f64)
-                        + (qp[i * 4 + 1] as f64) * (dem.init_stone_q[i * 4 + 1] as f64)
-                        + (qp[i * 4 + 2] as f64) * (dem.init_stone_q[i * 4 + 2] as f64)
-                        + (qp[i * 4 + 3] as f64) * (dem.init_stone_q[i * 4 + 3] as f64))
-                        .abs()
-                        .clamp(0.0, 1.0);
-                    rot_sum_deg += (2.0 * dot.acos()).to_degrees();
-                }
                 summary.n_stones = Some(dem.n_particles);
                 summary.n_stones_moved_gt_5mm = Some(moved_5mm);
-                summary.mean_stone_rot_deg = Some(rot_sum_deg / (dem.n_particles.max(1) as f64));
+                summary.mean_stone_rot_deg = Some(mean_rot_deg);
             }
             TerrainBackend::Grass(grass) => {
                 let mut dpsi = vec![0.0_f32; grass.n_blades * grass.m_seg * 2];
@@ -3203,13 +3336,121 @@ mod tests {
     fn test_v2_terrain_presets_and_prng_determinism() {
         let s = V2TerrainConfig::preset(V2TerrainKind::Sand);
         assert_eq!(s.substeps, 12);
+        assert!((s.wheel_half_extents[0] - 0.0115).abs() < 1e-6);
+        assert!((s.wheel_half_extents[2] - 0.0115).abs() < 1e-6);
+        assert!((s.strip_capsule_radius_m - 0.0015).abs() < 1e-6);
+        assert!(s.aniso_mu[0] > 0.02 && s.aniso_mu[0] < 0.10 && s.aniso_mu[2] >= 0.88);
+        for k in [
+            V2TerrainKind::Sand,
+            V2TerrainKind::Soil,
+            V2TerrainKind::Mud,
+            V2TerrainKind::Gravel,
+            V2TerrainKind::Grass,
+        ] {
+            let p = V2TerrainConfig::preset(k);
+            assert!((p.wheel_half_extents[0] - 0.0115).abs() < 1e-6);
+            assert!((p.wheel_half_extents[2] - 0.0115).abs() < 1e-6);
+            assert!(p.aniso_mu[2] >= p.aniso_mu[1], "mu_lat < mu_rev on {k:?}");
+            assert!(p.aniso_mu[0] >= 0.02 && p.aniso_mu[0] < 0.10, "aniso_mu[0] out of mechanical rolling range on {k:?}: {}", p.aniso_mu[0]);
+        }
+        let g_cfg = V2TerrainConfig::preset(V2TerrainKind::Gravel);
+        assert_eq!(g_cfg.n_layers, 3);
         let pts = make_sculpted_sand_bed(s.bed_x_range, s.bed_y_range, s.z_bottom + 0.001, s.z_top, s.dx, 0.42, 11);
         assert!(pts.len() / 3 > 10000);
-        let g = V2TerrainConfig::preset(V2TerrainKind::Gravel);
-        let (gp, gr) = make_v2_gravel_bed(&g);
+        let (gp, gr) = make_v2_gravel_bed(&g_cfg);
         assert_eq!(gp.len() / 3, gr.len());
         let grs = V2TerrainConfig::preset(V2TerrainKind::Grass);
         let m = make_grass_meadow_layout(&grs);
         assert_eq!(m.n_blades, 10200);
+    }
+
+    #[test]
+    fn test_terrain_telemetry_gpu_vs_cpu_parity() {
+        let rt = match NvrtcCudaRuntime::init(0, &[]) {
+            Ok(r) => Arc::new(r),
+            Err(_) => return,
+        };
+        let nx = 64usize;
+        let ny = 24usize;
+        let xr = (-0.8_f64, 0.2_f64);
+        let yr = (-0.2_f64, 0.2_f64);
+        let dx = 0.0125_f64;
+        let pts = make_sculpted_sand_bed(xr, yr, -0.04, 0.002, dx, 0.30, 77);
+        let n_p = pts.len() / 3;
+        let vels = vec![0.0_f32; pts.len()];
+
+        let (cpu_hf, _, _) = compute_clean_sand_hf(&pts, &vels, nx, ny, xr, yr, -0.068, 0.016, dx);
+
+        let tel = TerrainTelemetryGpu::new(Arc::clone(&rt), nx, ny, xr, yr, dx)
+            .expect("init TerrainTelemetryGpu");
+        let d_x = rt.alloc_slice(&pts).expect("alloc x");
+        let d_v = rt.alloc_slice(&vels).expect("alloc v");
+        let stream = rt.create_stream().expect("stream");
+        tel.build_mpm_heightfield(
+            d_x.device_ptr(),
+            d_v.device_ptr(),
+            n_p,
+            xr,
+            yr,
+            -0.068,
+            0.016,
+            dx,
+            true,
+            stream.raw(),
+        )
+        .expect("build gpu hf");
+        assert!(tel.read_finite_flag(stream.raw()).expect("finite flag"));
+        let mut gpu_hf = vec![0.0_f32; nx * ny];
+        tel.d_hf.copy_to_host(&mut gpu_hf).expect("read gpu hf");
+        let max_err_mm = cpu_hf
+            .iter()
+            .zip(gpu_hf.iter())
+            .map(|(a, b)| (a - b).abs() * 1000.0)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_err_mm < 0.5,
+            "GPU vs CPU heightfield max_err_mm={max_err_mm:.4} >= 0.5 mm"
+        );
+    }
+
+    #[test]
+    fn test_gpu_policy_runner_vs_cpu_parity() {
+        let rt = match NvrtcCudaRuntime::init(0, &[]) {
+            Ok(r) => Arc::new(r),
+            Err(_) => return,
+        };
+        let swb_path = Path::new("../../../runs/v2_rl_multiterrain_track_v3_full_dr/best_v2_track_full_dr.swb");
+        if !swb_path.is_file() {
+            return;
+        }
+        let gpu = GpuV2PolicyRunner::from_swb_file(Arc::clone(&rt), swb_path)
+            .expect("init GpuV2PolicyRunner");
+        let mut cpu = serpworm_deploy_rs::V2PolicyController::from_swb_file(swb_path)
+            .expect("init cpu V2PolicyController");
+        let h = gpu.meta.history_len;
+        let f = gpu.meta.frame_size;
+        let mut obs_seq = vec![0.0_f32; h * f];
+        for (i, v) in obs_seq.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.173).sin() * 0.35;
+        }
+        let stream = rt.create_stream().expect("stream");
+        let (gpu_act, gpu_est) = gpu
+            .infer_history_raw(&obs_seq, stream.raw())
+            .expect("gpu infer");
+        let out = cpu.infer_raw_history(&obs_seq).expect("cpu infer");
+        let max_act_diff = gpu_act
+            .iter()
+            .zip(out.action[..out.action_len].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let max_est_diff = gpu_est
+            .iter()
+            .zip(out.est[..out.est_len].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_act_diff < 1e-4 && max_est_diff < 1e-4,
+            "GPU vs CPU policy mismatch: max_act_diff={max_act_diff:.3e}, max_est_diff={max_est_diff:.3e}"
+        );
     }
 }

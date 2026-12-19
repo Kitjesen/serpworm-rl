@@ -46,8 +46,9 @@ use fg_solver::{
     SceneColliderFilterRs, SceneMaterialRs, SceneModelRs, SimStateRs, TactileMotion,
     TerramechContactBody, TopoActuatorInput, TopoBodyInput, TopoJointInput, TorqueSysIdConfig,
     TorqueTrajectorySample, TriMeshBvh, UnifiedCpuBatchWorldRs, UnifiedCpuWorldRs,
-    UnifiedWorldConfigRs, V2CommandSource, V2PolicySource, V2TerrainConfig, V2TerrainKind,
-    V2TerrainSummary, VbdTetConfig, VbdTetMesh, VbdTetSolverRs, VisuotactileCfg, TERRAMECH_PRESETS,
+    UnifiedWorldConfigRs, V2CommandSource, V2PolicySource, V2RenderConfig, V2TerrainConfig,
+    V2TerrainKind, V2TerrainSummary, VbdTetConfig, VbdTetMesh, VbdTetSolverRs, VisuotactileCfg,
+    TERRAMECH_PRESETS,
 };
 use serde::Serialize;
 use serpworm_deploy_rs::{
@@ -66,7 +67,7 @@ fn usage() -> ! {
            fg-cli wave-bench   [--mode terramech|vbd|dfsph|cosserat|muscle|ccd|all] [--iters N] [--json]\n\
            fg-cli deploy-bench [--model] <path.swb> [--iters N] [--warmup N] [--json]\n\
            fg-cli parity-v2    [--steps N] [--ground-contact] [--assets-dir <dir>] [--json]\n\
-           fg-cli v2-sim       --terrain <sand|soil|mud|gravel|grass|all> [--duration 5.0] [--fps 30] [--policy <path.swb>] [--cmd vx,wz] [--path scurve|straight|uturn|circle|figure8|z_path] [--assets-dir <dir>] [--out-dir <dir>] [--save-traj] [--json]\n\
+           fg-cli v2-sim       --terrain <sand|soil|mud|gravel|grass|all> [--duration 5.0] [--fps 30] [--policy <path.swb>] [--cmd vx,wz] [--path scurve|straight|uturn|circle|figure8|z_path] [--assets-dir <dir>] [--out-dir <dir>] [--save-traj] [--render-mp4] [--render-keyframes] [--render-width 1280] [--render-height 720] [--json]\n\
            fg-cli load-scene   <path> [--json]\n\
            fg-cli core-check   [--json]\n\
            fg-cli core-bench   [--iters N] [--json]\n"
@@ -675,6 +676,10 @@ fn cmd_v2_sim(args: &[String]) -> Result<(), String> {
     let mut cmd_opt: Option<[f64; 3]> = None;
     let mut path_opt: Option<String> = None;
     let mut save_traj = false;
+    let mut render_mp4 = false;
+    let mut render_keyframes = false;
+    let mut render_width: u32 = 1280;
+    let mut render_height: u32 = 720;
     let mut json_out = false;
 
     let mut i = 0;
@@ -744,6 +749,24 @@ fn cmd_v2_sim(args: &[String]) -> Result<(), String> {
                 );
             }
             "--save-traj" => save_traj = true,
+            "--render-mp4" => render_mp4 = true,
+            "--render-keyframes" => render_keyframes = true,
+            "--render-width" => {
+                i += 1;
+                render_width = args
+                    .get(i)
+                    .ok_or("missing --render-width value")?
+                    .parse()
+                    .map_err(|_| "invalid --render-width")?;
+            }
+            "--render-height" => {
+                i += 1;
+                render_height = args
+                    .get(i)
+                    .ok_or("missing --render-height value")?
+                    .parse()
+                    .map_err(|_| "invalid --render-height")?;
+            }
             "--json" => json_out = true,
             other => return Err(format!("unknown flag '{other}'")),
         }
@@ -807,7 +830,24 @@ fn cmd_v2_sim(args: &[String]) -> Result<(), String> {
             duration_s + 0.5,
         )?;
         engine.set_command_source(cmd_source.clone())?;
-        let summary = engine.run_episode(duration_s, fps, save_traj)?;
+        let render_cfg = if render_mp4 || render_keyframes {
+            let dir = out_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+            let stem = match &path_opt {
+                Some(pn) => format!("v2_{}_{}", kind.as_str(), pn.trim().to_ascii_lowercase()),
+                None => format!("v2_{}", kind.as_str()),
+            };
+            Some(V2RenderConfig {
+                width: render_width,
+                height: render_height,
+                mp4_path: render_mp4.then(|| dir.join(format!("{stem}.mp4"))),
+                keyframe_prefix: render_keyframes.then(|| dir.join(format!("{stem}_kf"))),
+                show_hud: true,
+                shadow_res: 1024,
+            })
+        } else {
+            None
+        };
+        let summary = engine.run_episode_with_render(duration_s, fps, save_traj, render_cfg)?;
         if let Some(dir) = &out_dir {
             let sum_path = dir.join(format!("v2_{}_summary.json", kind.as_str()));
             let json_txt = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;

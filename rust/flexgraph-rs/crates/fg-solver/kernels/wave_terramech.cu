@@ -1,5 +1,7 @@
 // Standalone NVRTC CUDA C++ Deformable Terramechanics Heightfield Kernels (Wave 16).
-// Extracted verbatim from `flexgraph.continuum.terramech_heightfield_gpu`.
+// Parameter contract: finite values are clamped to physical domains (r_p/w_p >= 1e-4, n_exp >= 0,
+// rim_fraction in [0, 1], normal normalized via hypot). Expected numerical tolerance vs legacy
+// inline Python kernels: ~7.11e-15 N (FP64) and ~3.81e-6 N (FP32) on valid inputs.
 // Compile with `-DFG_USE_FP64=0` (FP32) or `-DFG_USE_FP64=1` (FP64), strict IEEE arithmetic.
 
 #ifndef FG_USE_FP64
@@ -176,7 +178,9 @@ __device__ __forceinline__ real_t tm_eval_z_eff(
     return zb + ru + ri;
 }
 
-// Kernel 1: Batched Terramechanics Contact Force + Bekker-Wong Rut + Rim Deposition
+// Kernel 1 (Phase 1, read-only on terrain grids): Batched Terramechanics Contact Forces & Targets.
+// Strictly reads frozen `base_h`, `rut_grid`, and `rim_grid` (zero terrain mutations in Phase 1).
+// Writes per-contact `out_rut_target[tid]` (if non-null) for Phase 2 (`terramech_update_terrain_kernel`).
 extern "C" __global__ void terramech_contact_kernel(
     int B, int M, int Nx, int Ny,
     int base_batched,
@@ -201,8 +205,8 @@ extern "C" __global__ void terramech_contact_kernel(
     const real_t* __restrict__ r_arr,
     const real_t* __restrict__ w_arr,
     const real_t* __restrict__ mu_arr,
-    real_t* __restrict__ rut_grid,
-    real_t* __restrict__ rim_grid,
+    const real_t* __restrict__ rut_grid,
+    const real_t* __restrict__ rim_grid,
     real_t* __restrict__ slip_j,
     real_t* __restrict__ out_force,
     real_t* __restrict__ out_normal,
@@ -210,7 +214,8 @@ extern "C" __global__ void terramech_contact_kernel(
     real_t* __restrict__ out_sink,
     real_t* __restrict__ out_fn,
     real_t* __restrict__ out_tau,
-    uint8_t* __restrict__ out_active
+    uint8_t* __restrict__ out_active,
+    real_t* __restrict__ out_rut_target
 ) {
     if (B <= 0 || M <= 0 || Nx < 2 || Ny < 2) return;
     if (base_h == nullptr || pos_w == nullptr || vel_w == nullptr ||
@@ -222,13 +227,17 @@ extern "C" __global__ void terramech_contact_kernel(
     int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= B * M) return;
 
+    if (out_rut_target != nullptr) {
+        out_rut_target[tid] = R(0.0);
+    }
+
     int e = tid / M;
     int m = tid - e * M;
-    int grid_stride = Nx * Ny;
+    size_t grid_stride = (size_t)Nx * (size_t)Ny;
 
     const real_t* base_e = base_batched ? (base_h + (size_t)e * grid_stride) : base_h;
-    real_t* rut_e = rut_grid + (size_t)e * grid_stride;
-    real_t* rim_e = rim_grid + (size_t)e * grid_stride;
+    const real_t* rut_e = rut_grid + (size_t)e * grid_stride;
+    const real_t* rim_e = rim_grid + (size_t)e * grid_stride;
 
     real_t px = pos_w[(size_t)tid * 3 + 0];
     real_t py = pos_w[(size_t)tid * 3 + 1];
@@ -446,86 +455,131 @@ extern "C" __global__ void terramech_contact_kernel(
     out_active[tid] = 1;
 
     real_t max_rut_safe = r_max(r_isfinite(max_rut_depth) ? max_rut_depth : R(0.0), R(0.0));
-    real_t rim_frac_safe = r_isfinite(rim_fraction) ? r_clamp(rim_fraction, R(0.0), R(1.0)) : R(0.0);
     real_t r_plas = r_max(R(0.0), z_tot - p_plas / r_max(k_un_safe, R(1.0)));
     real_t r_slip = (k_slip_sink > R(0.0) && v_tan_mag > R(0.0))
                     ? (k_slip_sink * v_tan_mag * dt_safe)
                     : R(0.0);
     real_t r_target = r_min(max_rut_safe, r_max(r_plas, rut_prev) + r_slip);
+    (void)rim_fraction;
 
-    if (update_terrain && r_isfinite(r_target) && r_target > R(1e-12) &&
+    if (out_rut_target != nullptr && update_terrain && r_isfinite(r_target) && r_target > R(1e-12) &&
         dx_s > R(0.0) && dy_s > R(0.0) && x1 > x0 && y1 > y0 &&
         px >= x0 - dx_s && px <= x1 + dx_s && py >= y0 - dy_s && py <= y1 + dy_s) {
-        real_t px_c = r_clamp(px, x0, x1);
-        real_t py_c = r_clamp(py, y0, y1);
-        real_t r_dep = r_max(r_p, R(1.3) * r_hypot(dx_s, dy_s));
-        real_t r_core = R(0.6) * r_dep;
-        real_t r_rim_out = r_dep + r_max(R(1.5) * r_max(dx_s, dy_s), r_p);
+        out_rut_target[tid] = r_target;
+    }
+}
 
-        real_t r_dep2 = r_dep * r_dep;
-        real_t r_rim_out2 = r_rim_out * r_rim_out;
-        real_t inv_dx = R(1.0) / r_max(dx_s, R(1e-9));
-        real_t inv_dy = R(1.0) / r_max(dy_s, R(1e-9));
+// Kernel 2 (Phase 2, terrain mutation only): Bekker-Wong Rut Excavation + Rim Deposition.
+// Runs after Phase 1 so no thread ever reads partially mutated rut/rim heights during contact eval.
+extern "C" __global__ void terramech_update_terrain_kernel(
+    int B, int M, int Nx, int Ny,
+    int has_r_arr, int r_batched,
+    real_t x0, real_t x1, real_t y0, real_t y1, real_t dx, real_t dy,
+    real_t r_scalar, real_t rim_fraction,
+    const real_t* __restrict__ pos_w,
+    const real_t* __restrict__ r_arr,
+    const real_t* __restrict__ rut_targets,
+    real_t* __restrict__ rut_grid,
+    real_t* __restrict__ rim_grid
+) {
+    if (B <= 0 || M <= 0 || Nx < 2 || Ny < 2) return;
+    if (pos_w == nullptr || rut_targets == nullptr || rut_grid == nullptr || rim_grid == nullptr) {
+        return;
+    }
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= B * M) return;
 
-        int ix_r0 = (int)tm_floor((px_c - r_rim_out - x0) * inv_dx);
-        int ix_r1 = (int)tm_floor((px_c + r_rim_out - x0) * inv_dx) + 1;
-        int iy_r0 = (int)tm_floor((py_c - r_rim_out - y0) * inv_dy);
-        int iy_r1 = (int)tm_floor((py_c + r_rim_out - y0) * inv_dy) + 1;
-        if (ix_r0 < 0) ix_r0 = 0;
-        if (ix_r1 >= Nx) ix_r1 = Nx - 1;
-        if (iy_r0 < 0) iy_r0 = 0;
-        if (iy_r1 >= Ny) iy_r1 = Ny - 1;
+    real_t r_target = rut_targets[tid];
+    if (!r_isfinite(r_target) || r_target <= R(1e-12)) return;
 
-        int n_rim = 0;
+    real_t dx_s = r_max(r_isfinite(dx) ? dx : R(0.0), R(0.0));
+    real_t dy_s = r_max(r_isfinite(dy) ? dy : R(0.0), R(0.0));
+    if (!(dx_s > R(0.0) && dy_s > R(0.0) && x1 > x0 && y1 > y0)) return;
+
+    real_t px = pos_w[(size_t)tid * 3 + 0];
+    real_t py = pos_w[(size_t)tid * 3 + 1];
+    if (!r_isfinite(px) || !r_isfinite(py)) return;
+    if (px < x0 - dx_s || px > x1 + dx_s || py < y0 - dy_s || py > y1 + dy_s) return;
+
+    int e = tid / M;
+    int m = tid - e * M;
+    size_t grid_stride = (size_t)Nx * (size_t)Ny;
+    real_t* rut_e = rut_grid + (size_t)e * grid_stride;
+    real_t* rim_e = rim_grid + (size_t)e * grid_stride;
+
+    real_t r_p = (has_r_arr && r_arr != nullptr) ? r_arr[r_batched ? tid : m] : r_scalar;
+    r_p = r_max(r_isfinite(r_p) ? r_p : R(1e-4), R(1e-4));
+    real_t rim_frac_safe = r_isfinite(rim_fraction) ? r_clamp(rim_fraction, R(0.0), R(1.0)) : R(0.0);
+
+    real_t px_c = r_clamp(px, x0, x1);
+    real_t py_c = r_clamp(py, y0, y1);
+    real_t r_dep = r_max(r_p, R(1.3) * r_hypot(dx_s, dy_s));
+    real_t r_core = R(0.6) * r_dep;
+    real_t r_rim_out = r_dep + r_max(R(1.5) * r_max(dx_s, dy_s), r_p);
+
+    real_t r_dep2 = r_dep * r_dep;
+    real_t r_rim_out2 = r_rim_out * r_rim_out;
+    real_t inv_dx = R(1.0) / r_max(dx_s, R(1e-9));
+    real_t inv_dy = R(1.0) / r_max(dy_s, R(1e-9));
+
+    int ix_r0 = (int)tm_floor((px_c - r_rim_out - x0) * inv_dx);
+    int ix_r1 = (int)tm_floor((px_c + r_rim_out - x0) * inv_dx) + 1;
+    int iy_r0 = (int)tm_floor((py_c - r_rim_out - y0) * inv_dy);
+    int iy_r1 = (int)tm_floor((py_c + r_rim_out - y0) * inv_dy) + 1;
+    if (ix_r0 < 0) ix_r0 = 0;
+    if (ix_r1 >= Nx) ix_r1 = Nx - 1;
+    if (iy_r0 < 0) iy_r0 = 0;
+    if (iy_r1 >= Ny) iy_r1 = Ny - 1;
+
+    int n_rim = 0;
+    for (int ix = ix_r0; ix <= ix_r1; ++ix) {
+        real_t dxc = (x0 + (real_t)ix * dx_s) - px_c;
+        for (int iy = iy_r0; iy <= iy_r1; ++iy) {
+            real_t dyc = (y0 + (real_t)iy * dy_s) - py_c;
+            real_t d2 = dxc * dxc + dyc * dyc;
+            if (d2 > r_dep2 && d2 <= r_rim_out2) ++n_rim;
+        }
+    }
+    if (n_rim <= 0) return;
+
+    int ix_d0 = (int)tm_floor((px_c - r_dep - x0) * inv_dx);
+    int ix_d1 = (int)tm_floor((px_c + r_dep - x0) * inv_dx) + 1;
+    int iy_d0 = (int)tm_floor((py_c - r_dep - y0) * inv_dy);
+    int iy_d1 = (int)tm_floor((py_c + r_dep - y0) * inv_dy) + 1;
+    if (ix_d0 < 0) ix_d0 = 0;
+    if (ix_d1 >= Nx) ix_d1 = Nx - 1;
+    if (iy_d0 < 0) iy_d0 = 0;
+    if (iy_d1 >= Ny) iy_d1 = Ny - 1;
+
+    real_t dH_total = R(0.0);
+    for (int ix = ix_d0; ix <= ix_d1; ++ix) {
+        real_t dxc = (x0 + (real_t)ix * dx_s) - px_c;
+        for (int iy = iy_d0; iy <= iy_d1; ++iy) {
+            real_t dyc = (y0 + (real_t)iy * dy_s) - py_c;
+            real_t d2 = dxc * dxc + dyc * dyc;
+            if (d2 <= r_dep2) {
+                real_t d = r_sqrt(d2);
+                real_t w = R(1.0);
+                if (d > r_core) {
+                    real_t s = (d - r_core) / r_max(r_dep - r_core, R(1e-9));
+                    w = R(1.0) - s * s * (R(3.0) - R(2.0) * s);
+                }
+                real_t target = -r_target * w;
+                real_t delta = atomic_min_delta_real(rut_e + (size_t)ix * (size_t)Ny + (size_t)iy, target);
+                dH_total += -delta;
+            }
+        }
+    }
+
+    if (dH_total > R(0.0) && rim_frac_safe > R(0.0)) {
+        real_t add_rim = rim_frac_safe * dH_total / (real_t)n_rim;
         for (int ix = ix_r0; ix <= ix_r1; ++ix) {
             real_t dxc = (x0 + (real_t)ix * dx_s) - px_c;
             for (int iy = iy_r0; iy <= iy_r1; ++iy) {
                 real_t dyc = (y0 + (real_t)iy * dy_s) - py_c;
                 real_t d2 = dxc * dxc + dyc * dyc;
-                if (d2 > r_dep2 && d2 <= r_rim_out2) ++n_rim;
-            }
-        }
-        if (n_rim <= 0) return;
-
-        int ix_d0 = (int)tm_floor((px_c - r_dep - x0) * inv_dx);
-        int ix_d1 = (int)tm_floor((px_c + r_dep - x0) * inv_dx) + 1;
-        int iy_d0 = (int)tm_floor((py_c - r_dep - y0) * inv_dy);
-        int iy_d1 = (int)tm_floor((py_c + r_dep - y0) * inv_dy) + 1;
-        if (ix_d0 < 0) ix_d0 = 0;
-        if (ix_d1 >= Nx) ix_d1 = Nx - 1;
-        if (iy_d0 < 0) iy_d0 = 0;
-        if (iy_d1 >= Ny) iy_d1 = Ny - 1;
-
-        real_t dH_total = R(0.0);
-        for (int ix = ix_d0; ix <= ix_d1; ++ix) {
-            real_t dxc = (x0 + (real_t)ix * dx_s) - px_c;
-            for (int iy = iy_d0; iy <= iy_d1; ++iy) {
-                real_t dyc = (y0 + (real_t)iy * dy_s) - py_c;
-                real_t d2 = dxc * dxc + dyc * dyc;
-                if (d2 <= r_dep2) {
-                    real_t d = r_sqrt(d2);
-                    real_t w = R(1.0);
-                    if (d > r_core) {
-                        real_t s = (d - r_core) / r_max(r_dep - r_core, R(1e-9));
-                        w = R(1.0) - s * s * (R(3.0) - R(2.0) * s);
-                    }
-                    real_t target = -r_target * w;
-                    real_t delta = atomic_min_delta_real(rut_e + ix * Ny + iy, target);
-                    dH_total += -delta;
-                }
-            }
-        }
-
-        if (dH_total > R(0.0) && rim_frac_safe > R(0.0)) {
-            real_t add_rim = rim_frac_safe * dH_total / (real_t)n_rim;
-            for (int ix = ix_r0; ix <= ix_r1; ++ix) {
-                real_t dxc = (x0 + (real_t)ix * dx_s) - px_c;
-                for (int iy = iy_r0; iy <= iy_r1; ++iy) {
-                    real_t dyc = (y0 + (real_t)iy * dy_s) - py_c;
-                    real_t d2 = dxc * dxc + dyc * dyc;
-                    if (d2 > r_dep2 && d2 <= r_rim_out2) {
-                        atomic_add_real(rim_e + ix * Ny + iy, add_rim);
-                    }
+                if (d2 > r_dep2 && d2 <= r_rim_out2) {
+                    atomic_add_real(rim_e + (size_t)ix * (size_t)Ny + (size_t)iy, add_rim);
                 }
             }
         }
@@ -547,7 +601,7 @@ __device__ __forceinline__ void tm_apply_height_delta(
     }
 }
 
-// Kernel 2: Race-Free 8-Pass Pairwise Checkerboard Angle-of-Repose Avalanche Slumping
+// Kernel 3: Race-Free 8-Pass Pairwise Checkerboard Angle-of-Repose Avalanche Slumping
 extern "C" __global__ void terramech_avalanche_kernel(
     int B, int Nx, int Ny,
     int pass_id,
@@ -594,9 +648,9 @@ extern "C" __global__ void terramech_avalanche_kernel(
         return;
     }
 
-    int grid_stride = Nx * Ny;
-    int u_off = ux * Ny + uy;
-    int v_off = vx * Ny + vy;
+    size_t grid_stride = (size_t)Nx * (size_t)Ny;
+    size_t u_off = (size_t)ux * (size_t)Ny + (size_t)uy;
+    size_t v_off = (size_t)vx * (size_t)Ny + (size_t)vy;
     const real_t* base_e = base_batched ? (base_h + (size_t)e * grid_stride) : base_h;
     real_t* rut_e = rut_grid + (size_t)e * grid_stride;
     real_t* rim_e = rim_grid + (size_t)e * grid_stride;

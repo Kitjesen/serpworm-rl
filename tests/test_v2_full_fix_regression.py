@@ -76,14 +76,61 @@ def test_wave1_v2_mounts_overhang_floor_and_spec() -> None:
                 parked_cnt += 1
     assert active_cnt == 14 and parked_cnt == 10
 
-    # Verify non-zero overhang gravity torque updates core.v[:, 0, 3:6] and core.v[:, 11, 3:6]
+    # Uniform gravity free-fall must produce ZERO angular acceleration (alpha == 0)
     env.core.v.zero_()
     _apply_overhang_gravity_torques(env.core, 0.002)
     dv0 = env.core.v[:, 0, 3:6].detach().cpu().numpy()
     dv11 = env.core.v[:, 11, 3:6].detach().cpu().numpy()
     assert np.all(np.isfinite(dv0)) and np.all(np.isfinite(dv11))
-    assert abs(float(dv0[0, 1])) > 1e-6 and abs(float(dv11[0, 1])) > 1e-6
-    assert float(dv0[0, 1]) * float(dv11[0, 1]) < 0.0
+    assert float(np.max(np.abs(dv0))) < 1e-12 and float(np.max(np.abs(dv11))) < 1e-12
+
+    # Full spatial CoM inertia check on CPU segment_lu (count=1 => zero inter-segment connectors):
+    # 1) Free-fall under uniform gravity gives vz == g*t and alpha == 0 (no fake pitch).
+    # 2) Unilateral floor support at plate origin creates opposite-sign overhang pitch on p=0 vs p=1.
+    from flexgraph.engine.integrated_head_v2 import V2_MESH_DIR, V2_OVERHANG_COM_X_M
+    from serpworm.physics.gpu_core import GPUCore
+
+    c_ff = GPUCore(
+        1, 1, dt=0.001, device='cpu', dtype=torch.float64,
+        ground_contact=False, plate_solver='segment_lu',
+        inputs_dir=V2_MESH_DIR, hardware=env.hw, elements_per_strip=8,
+    )
+    com_off = torch.zeros((2, 3), dtype=torch.float64)
+    com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
+    com_off[1, 0] = V2_OVERHANG_COM_X_M[1]
+    c_ff.plate_com_offsets = com_off
+    c_ff.rayleigh_alpha = 0.0
+    c_ff.K.zero_()
+    c_ff.tension.zero_()
+    c_ff.tendon_stiffness = 0.0
+    c_ff.target.copy_(c_ff.servo)
+    c_ff.yaw.zero_()
+    c_ff.v.zero_()
+    c_ff.advance_steps(5)
+    assert not bool(c_ff.failed)
+    assert torch.allclose(c_ff.v[0, :2, 2], torch.full((2,), -9.81 * 0.005, dtype=torch.float64), atol=1e-12)
+    assert float(c_ff.v[0, :2, 3:6].abs().max().item()) < 1e-12
+
+    # Supported equilibrium check: upward support force at origin (x=0) on overhanging plates pitches p=0 (+wy) vs p=1 (-wy)
+    c_sup = GPUCore(
+        1, 1, dt=0.001, device='cpu', dtype=torch.float64,
+        ground_contact=True, plate_solver='segment_lu',
+        inputs_dir=V2_MESH_DIR, hardware=env.hw, elements_per_strip=8,
+    )
+    c_sup.plate_com_offsets = com_off.clone()
+    c_sup.mounts.zero_()
+    c_sup.mounts[:, :, 2] = -float(env.hw.wheel_radius_m)
+    c_sup.K.zero_()
+    c_sup.tendon_stiffness = 0.0
+    c_sup.target.copy_(c_sup.servo)
+    c_sup.yaw.zero_()
+    c_sup.x[0, :, 2] -= float(c_sup.x[0, 0, 2].item()) + 0.002  # 2 mm ground penetration under plate origins
+    c_sup.v.zero_()
+    c_sup.advance_steps(5)
+    assert not bool(c_sup.failed)
+    wy0 = float(c_sup.v[0, 0, 4].item())
+    wy1 = float(c_sup.v[0, 1, 4].item())
+    assert wy0 > 1e-4 and wy1 < -1e-4, f'Expected opposite overhang pitch under origin support: wy0={wy0:.4e}, wy1={wy1:.4e}'
 
     # Verify unilateral bed floor contact produces upward +Z impulse on penetrating wheels/hulls
     rig = _init_v2_rig(torch.device(dev), 1, 0.0005, 0.002, (0.0205, 0.0145, 0.034), (0.005, 1.0, 0.95), 0.004)
@@ -95,19 +142,42 @@ def test_wave1_v2_mounts_overhang_floor_and_spec() -> None:
     wheel_poses[..., 2] = -0.003
     _apply_bed_floor_contact(core, rig, wheel_poses, z_floor=0.0, dt_c=0.002)
     vz = core.v[0, :, 2].detach().cpu().numpy()
-    assert float(vz[0]) > 0.0 and float(vz[11]) > 0.0
+    wy = core.v[0, :, 4].detach().cpu().numpy()
+    vz_com_0 = float(vz[0] - wy[0] * V2_OVERHANG_COM_X_M[0])
+    vz_com_11 = float(vz[11] - wy[11] * V2_OVERHANG_COM_X_M[1])
+    assert vz_com_0 > 0.0 and vz_com_11 > 0.0, f'Expected positive CoM +Z impulse: vz_com_0={vz_com_0}, vz_com_11={vz_com_11}'
+    # Forward caster hit at x=-0.1112 (< CoM x=-0.0639) must pitch head nose up (+wy)
+    assert float(wy[11]) > 0.0
 
 
 @pytest.mark.skipif(not is_hyper_available(), reason='CUDA + NVRTC required for RomHyperCore')
 def test_wave1_rom_hyper_core_count6_smoke() -> None:
-    """Verify RomHyperCore(count=6) compiles and advances cleanly with finite state."""
+    """Verify RomHyperCore(count=6) and full V2MultiTerrainRLEnv(physics_backend='rom_hyper') construct and step."""
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     core = RomHyperCore(count=6, batch=4, dt=0.0005, device=dev, ground_contact=True)
+    assert math.isclose(core._get_gravity_z(), -9.81, abs_tol=1e-9)
     core.target.fill_(math.radians(90.0))
     core.advance_steps(20)
     assert not bool(core.failed)
     assert torch.isfinite(core.x).all()
     assert torch.isfinite(core.v).all()
+
+    env = V2MultiTerrainRLEnv(
+        n=2,
+        device=dev,
+        physics_backend='rom_hyper',
+        domain_rand=False,
+        dr_mode='none',
+        noise=False,
+        seed=7,
+    )
+    assert isinstance(env.core, RomHyperCore)
+    assert env._strip_mass_kg == 0.0
+    obs, _, _ = env.reset()
+    assert torch.isfinite(obs).all()
+    act = torch.zeros((2, 17), device=dev, dtype=torch.float32)
+    step_out = env.step(act)
+    assert torch.isfinite(step_out[0]).all()
 
 
 def test_wave2_path_tracker_nan_wrap_arrival_and_batch_isolation() -> None:

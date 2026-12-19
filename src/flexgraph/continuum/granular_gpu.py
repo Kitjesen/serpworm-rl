@@ -189,10 +189,27 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     real_t nl[3] = {R(0.0), R(0.0), R(1.0)};
     real_t ql_surf[3] = {ql[0], ql[1], ql[2]};
     real_t pen = R(0.0);
-    // Tall directional wheel colliders (hz >= hx) use exact circular CAD wheel cylinder geometry
-    // (radius R_arc = hx, axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy), giving true
-    // circular tire-sand bearing pressure, natural low rolling drag, and zero artificial flat-ski bias.
-    if (box_h[2] >= box_h[0] && pl[2] < (-box_h[2] + box_h[0])) {
+    // Wheel cylinders (hz >= hx) use exact full circular CAD tire geometry (radius R_arc = hx,
+    // axle at z_ax = -hz + hx, bottom at z = -hz, width 2*hy) with zero upper wall plow.
+    // Cubic-equal half-extents (hx == hy == hz) signal an exact sphere collider (CY-15A omni casters).
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    if (is_sphere) {
+        real_t R_sph = box_h[0];
+        real_t d_c = r_sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
+        if (!r_isfinite(d_c) || d_c >= R_sph + r_i) return false;
+        if (d_c > EPS_PIVOT) {
+            real_t inv_dc = R(1.0) / d_c;
+            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        } else {
+            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+        }
+        ql_surf[0] = R_sph * nl[0];
+        ql_surf[1] = R_sph * nl[1];
+        ql_surf[2] = R_sph * nl[2];
+        pen = R_sph + r_i - d_c;
+    } else if (box_h[2] >= box_h[0]) {
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
         real_t cx_s = R(0.0);
@@ -225,7 +242,7 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
             real_t d_tread = -sd_xz;
             real_t d_side = -sd_y;
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-            if (d_tread <= d_side * R(1.8)) {
+            if (d_tread <= d_side) {
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
                 ql_surf[0] = cx_s + R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
                 pen = r_i + d_tread;
@@ -3625,7 +3642,25 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
         if (r_abs(pl[0]) < bh[0] && r_abs(pl[1]) < bh[1] && r_abs(pl[2]) < bh[2]) {
             bool inside_shape = true;
             real_t nl[3] = {R(0.0), R(0.0), R(0.0)};
-            if (bh[2] >= bh[0] && pl[2] < (-bh[2] + bh[0])) {
+            const bool is_sphere = (bh[0] > R(0.0))
+                && (r_abs(bh[0] - bh[1]) <= R(1e-6) * r_max(bh[0], R(1.0)))
+                && (r_abs(bh[0] - bh[2]) <= R(1e-6) * r_max(bh[0], R(1.0)));
+            if (is_sphere) {
+                real_t R_sph = bh[0];
+                real_t rho2 = pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2];
+                if (rho2 >= R_sph * R_sph) {
+                    inside_shape = false;
+                } else {
+                    real_t rho = r_sqrt(rho2);
+                    real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
+                    nl[0] = (rho > EPS_SAFE) ? (pl[0] * inv_r) : R(0.0);
+                    nl[1] = (rho > EPS_SAFE) ? (pl[1] * inv_r) : R(0.0);
+                    nl[2] = (rho > EPS_SAFE) ? (pl[2] * inv_r) : R(-1.0);
+                    pl[0] = (R_sph + R(1e-4)) * nl[0];
+                    pl[1] = (R_sph + R(1e-4)) * nl[1];
+                    pl[2] = (R_sph + R(1e-4)) * nl[2];
+                }
+            } else {
                 real_t R_arc = bh[0];
                 real_t z_ax = -bh[2] + R_arc;
                 real_t cx_s = R(0.0);
@@ -3636,7 +3671,7 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                 } else {
                     real_t d_tread = R_arc - rho;
                     real_t py_d = bh[1] - r_abs(pl[1]);
-                    if (d_tread <= py_d * R(1.5)) {
+                    if (d_tread <= py_d) {
                         real_t inv_r = (rho > EPS_SAFE) ? (R(1.0) / rho) : R(0.0);
                         real_t rx_u = (rho > EPS_SAFE) ? (dx_c * inv_r) : R(0.0);
                         real_t rz_u = (rho > EPS_SAFE) ? (dz_c * inv_r) : R(-1.0);
@@ -3648,22 +3683,6 @@ extern "C" __global__ void mpm_tall_wheel_contact_kernel(
                         pl[1] = sgn * (bh[1] + R(1e-4));
                         nl[1] = sgn;
                     }
-                }
-            } else {
-                real_t px_d = bh[0] - r_abs(pl[0]);
-                real_t py_d = bh[1] - r_abs(pl[1]);
-                real_t pz_d = pl[2] + bh[2];
-                if (py_d <= pz_d && py_d <= px_d) {
-                    real_t sgn = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[1] = sgn * (bh[1] + R(1e-4));
-                    nl[1] = sgn;
-                } else if (pz_d <= px_d) {
-                    pl[2] = -(bh[2] + R(1e-4));
-                    nl[2] = R(-1.0);
-                } else {
-                    real_t sgn = (pl[0] >= R(0.0)) ? R(1.0) : R(-1.0);
-                    pl[0] = sgn * (bh[0] + R(1e-4));
-                    nl[0] = sgn;
                 }
             }
             if (inside_shape) {

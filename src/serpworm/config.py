@@ -73,6 +73,9 @@ class HardwareConfig:
     tendon_damping_ns_m: float = 0.5
     tendon_y_m: float = 0.0285
     tendon_rest_base_m: float = 0.101
+    # Reference horn angle (rad) subtracted from takeup(sv): 0.0 preserves V1 Exp 126-128;
+    # pi/2 (90 deg) zeroes V2 neutral-pose preload (no spurious 12.91 Nm / 103 J).
+    tendon_neutral_ref_rad: float = 0.0
     # Optional UTM-identified spring-steel strip & morphology geometry overrides
     # (None -> assets/inputs/parameters.json / nominal CAD defaults)
     strip_width_m: float | None = None
@@ -81,7 +84,9 @@ class HardwareConfig:
     strip_chord_m: float | None = None
     wheel_track_scale: float | None = None
     # Wide thin-ribbon shell correction (E/(1-nu^2) plate bending + restrained-warping torsion)
-    strip_thin_shell_compat: bool = False
+    strip_thin_shell_compat: bool = True
+    # Przemieniecki Timoshenko transverse-shear correction (k_y = k_z = 5/6 for rectangular strips)
+    timoshenko_shear: bool = True
     # Assembly prestress fraction in [0, 1]: 0=heat-set stress-free arch, 1=flat ribbon elastically buckled into clamps
     strip_prestress_frac: float = 0.0
     # Enable implicit ground & pipe-wall contact on all 600 steel-strip interior beam nodes
@@ -120,7 +125,7 @@ class HardwareConfig:
     wheel_mu_lat_ratio: float = 1.0     # mu_lat / mu_fwd anisotropy ratio
     wheel_rolling: float = 0.06         # rolling resistance coefficient
     wheel_clutch_drag_nm: float = 0.0   # load-independent one-way needle-clutch drag torque T_0 (N*m)
-    wheel_mass_kg: float = 0.009        # single passive ratchet wheel mass for spin inertia (kg; real measured=0.0179)
+    wheel_mass_kg: float = 0.0179       # single passive ratchet wheel mass for spin inertia (kg; real measured=0.0179)
     wheel_radius_m: float = 0.018       # single passive ratchet wheel outer radius (m)
     wheel_patch_radius_m: float = 0.0   # rubber contact-patch radius for vertical pivoting torque (m)
     wheel_pivot_mu: float = 0.65        # vertical pivoting friction coefficient
@@ -316,6 +321,8 @@ class HardwareConfig:
             wheel_static_mu_ratio=1.18,
             wheel_rolling=roll,
             ratchet_backlash_rad=math.radians(float(ratchet_backlash_deg)),
+            strip_thin_shell_compat=False,
+            timoshenko_shear=False,
         )
 
     @classmethod
@@ -392,6 +399,9 @@ class HardwareConfig:
             servo_min_deg=0.0,
             servo_max_deg=180.0,
             tendon_pairing='paired_5d',
+            strip_thin_shell_compat=False,
+            timoshenko_shear=False,
+            wheel_mass_kg=0.009,
         )
 
     def to_dict(self) -> dict:

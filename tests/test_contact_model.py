@@ -252,12 +252,16 @@ def test_vertical_pivoting_friction_torque():
     assert math.isclose(tau_z[2].item(), -tau_z[1].item(), rel_tol=1e-12)
     assert math.isclose(c_piv[2].item(), c_piv[1].item(), rel_tol=1e-12)
     assert math.isclose(abs(tau_z[3].item()), piv_cap, rel_tol=1e-2)
+    # Pivot friction torque must always be strictly dissipative: tau_pivot * omega <= 0
+    assert bool(((tau_z * wz) <= 0.0).all())
 
-    # Full single-segment yaw spin decay: pivoting friction decelerates pure yaw faster than patch_radius=0
+    # Full single-segment yaw spin decay: measure 80 ms windowed integral & RMS angular speed
+    # (avoids phase-sensitive single-instant sampling at t = 80 ms).
     dev = _best_device()
     hw_piv = HardwareConfig.ds3218_default().with_terrain('carpet')
     hw_nopiv = replace(hw_piv, wheel_patch_radius_m=0.0)
-    final_wz = {}
+    yaw_int = {}
+    yaw_rms = {}
     for label, hw in (('piv', hw_piv), ('nopiv', hw_nopiv)):
         core = GPUCore(count=1, batch=1, dt=0.001, device=dev, plate_solver='segment_lu', hardware=hw)
         core.target.fill_(hw.servo_neutral_rad)
@@ -269,12 +273,23 @@ def test_vertical_pivoting_friction_torque():
         core.v[0, :, 0] = -wz0 * rel[:, 1]
         core.v[0, :, 1] = +wz0 * rel[:, 0]
         core.v[0, :, 5] = wz0
-        core.advance_steps(80)
-        assert not bool(core.failed)
-        final_wz[label] = float(core.v[0, :2, 5].mean().abs().item())
+        abs_sum = 0.0
+        sq_sum = 0.0
+        n_steps = 80
+        for _ in range(n_steps):
+            core.advance_steps(1)
+            assert not bool(core.failed)
+            wz_cur = float(core.v[0, :2, 5].mean().item())
+            abs_sum += abs(wz_cur) * 0.001
+            sq_sum += wz_cur * wz_cur
+        yaw_int[label] = abs_sum
+        yaw_rms[label] = math.sqrt(sq_sum / n_steps)
 
-    assert final_wz['piv'] < final_wz['nopiv'] * 0.95, (
-        f"Expected pivoting friction to damp yaw faster: piv={final_wz['piv']:.4f} vs nopiv={final_wz['nopiv']:.4f}"
+    assert yaw_int['piv'] < yaw_int['nopiv'] * 0.85, (
+        f"Expected pivoting friction to lower 80 ms |wz| integral: piv={yaw_int['piv']:.5f} vs nopiv={yaw_int['nopiv']:.5f}"
+    )
+    assert yaw_rms['piv'] < yaw_rms['nopiv'] * 0.85, (
+        f"Expected pivoting friction to lower 80 ms wz RMS: piv={yaw_rms['piv']:.5f} vs nopiv={yaw_rms['nopiv']:.5f}"
     )
 
 
@@ -452,25 +467,33 @@ def test_capstan_stribeck_stiction_asymmetric_mass_and_real_damping():
     assert hw_v5.plate_masses_kg is not None and len(hw_v5.plate_masses_kg) == 10
     assert abs(sum(hw_v5.plate_masses_kg) - 2.6045) < 1e-4
     assert abs(hw_v5.wheel_mass_kg - 0.0179) < 1e-6
-    core = GPUCore(5, 2, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_v5, elements_per_strip=8)
-    # Env 0: zero Capstan & zero yaw stiction; Env 1: strong Capstan (0.35) & yaw stiction (0.25 Nm)
-    core.env_dynamics[0, 3] = 0.0
-    core.env_dynamics[0, 5] = 0.0
-    core.env_dynamics[0, 6] = 0.0
-    core.env_dynamics[1, 3] = 0.35
-    core.env_dynamics[1, 5] = 0.25
-    core.env_dynamics[1, 6] = 0.0
-    core.servo.fill_(math.radians(100.0))
-    core.target.fill_(math.radians(150.0))
-    # Tiny 1 deg yaw target -> Kp * 0.0175 rad = 0.175 Nm < 0.25 Nm static friction on Env 1!
-    core.yaw.fill_(math.radians(1.0))
-    core.advance_steps(25)
-    assert not bool(core.failed) and torch.isfinite(core.x).all()
-    assert float(core.last_yaw_torque[0].abs().max()) > 0.05
-    assert float(core.last_yaw_torque[1].abs().max()) < 1e-12, 'Yaw stiction must block sub-threshold torque'
-    # During active winding, Capstan friction reduces transmitted span tension on Env 1 vs Env 0
-    assert float(core.tension[0].mean()) > 1.0
-    assert float(core.tension[1].mean()) < float(core.tension[0].mean()) * 0.90
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        core = GPUCore(5, 2, dt=0.001, device='cpu', plate_solver='segment_lu', hardware=hw_v5, elements_per_strip=8)
+        # Env 0: zero Capstan & zero yaw stiction; Env 1: strong Capstan (0.35) & yaw stiction (0.25 Nm)
+        core.env_dynamics[0, 3] = 0.0
+        core.env_dynamics[0, 5] = 0.0
+        core.env_dynamics[0, 6] = 0.0
+        core.env_dynamics[1, 3] = 0.35
+        core.env_dynamics[1, 5] = 0.25
+        core.env_dynamics[1, 6] = 0.0
+        core.servo.fill_(math.radians(100.0))
+        core.target.fill_(math.radians(150.0))
+        # Tiny 1 deg yaw target -> Kp * 0.0175 rad = 0.175 Nm < 0.25 Nm static friction on Env 1!
+        core.yaw.fill_(math.radians(1.0))
+        # Measure active-winding Capstan attenuation on identical starting geometry (step 1: exp(-0.35) ~ 0.705)
+        # before differential plate compression relaxes the stronger-pulled env faster by step 25.
+        core.advance_steps(1)
+        assert not bool(core.failed) and torch.isfinite(core.x).all()
+        assert float(core.tension[0].mean()) > 1.0
+        assert float(core.tension[1].mean()) < float(core.tension[0].mean()) * 0.90
+        core.advance_steps(24)
+        assert not bool(core.failed) and torch.isfinite(core.x).all()
+        assert float(core.last_yaw_torque[0].abs().max()) > 0.05
+        assert float(core.last_yaw_torque[1].abs().max()) < 1e-12, 'Yaw stiction must block sub-threshold torque'
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 @pytest.mark.skipif(not fused_cuda_available(), reason='CUDA + nvcc required for fused_cuda kernel tests')

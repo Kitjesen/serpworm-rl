@@ -189,18 +189,26 @@ def test_work_tracker_sum_tendons_and_actual_yaw() -> None:
     core.x[0, 2, 3:7] = qz
 
     wt.accumulate(core, 0.002, True)
-    expected_ten_j = 12.0 * 20.0 * 0.1 * 0.0235
+    horn_r = float(hw.tendon_horn_radius_m)
+    guide_d = float(hw.tendon_guide_dist_m)
+    dtu_chord = math.sqrt(guide_d * guide_d + horn_r * horn_r - 2.0 * guide_d * horn_r * math.cos(0.1)) - (guide_d - horn_r)
+    expected_ten_j = 12.0 * 20.0 * dtu_chord
+    assert expected_ten_j == pytest.approx(0.09634211018547126, rel=1e-9)
     assert wt.work_tendon_j == pytest.approx(expected_ten_j, rel=1e-6)
     # Pair 0 is (plate 1, plate 2), so only joint 0 deflects by +0.05 rad
     assert wt.work_yaw_j == pytest.approx(0.05, rel=1e-5)
 
 
 def test_v2_rl_env_cpu_cuda_14_contacts_and_policy_presettle() -> None:
-    """Verify CPU/CUDA init, exact 14 ground mounts, and 90 deg policy pre-settle."""
+    """Verify CPU/CUDA init, exact 14 ground mounts, caster radius/clutch exemption, and 90 deg pre-settle."""
     manifest, _ = _load_v2_assets()
     wr = float(manifest.get('wheel_radius_m', 0.0115))
+    caster_r = float(manifest.get('front_caster_radius_m', 0.0079375))
     z_exp = float(manifest['wheel_bot_z_rel_plate_m']) + wr
-    zf_exp = float(manifest['front_caster_bot_z_rel_plate_m']) + wr
+    bot_front = float(manifest['front_caster_bot_z_rel_plate_m'])
+    zf_exp = bot_front + caster_r
+    assert math.isclose(zf_exp, -0.0706075, abs_tol=1e-6)
+    assert math.isclose(zf_exp - caster_r, bot_front, abs_tol=1e-9)
 
     env_cpu = V2MultiTerrainRLEnv(n=2, device='cpu', domain_rand=False, noise=False, seed=3)
     m = env_cpu.core.mounts.cpu().numpy()
@@ -212,6 +220,18 @@ def test_v2_rl_env_cpu_cuda_14_contacts_and_policy_presettle() -> None:
         assert abs(float(m[p, 1, 2]) - 0.50) < 1e-6
     assert abs(float(m[11, 0, 2]) - zf_exp) < 1e-6
     assert abs(float(m[11, 1, 2]) - zf_exp) < 1e-6
+    assert abs((float(m[11, 0, 2]) - caster_r) - (-0.078545)) < 1e-6
+
+    # Verify plate-11 caster clutch exemption & free bidirectional spin (airborne reverse wheel test)
+    assert bool(env_cpu.core.caster_plate_mask[11].item()) is True
+    assert not bool(env_cpu.core.caster_plate_mask[:11].any().item())
+    assert abs(float(env_cpu.core.plate_wheel_radii[11].item()) - caster_r) < 1e-9
+    env_cpu.core.ground_contact = False
+    env_cpu.core.spin.fill_(-5.0)
+    env_cpu.core.ratchet_play.zero_()
+    env_cpu.core.advance_steps(1)
+    assert float(env_cpu.core.spin[0, 11, 0].item()) < -4.9, 'Caster must spin freely in reverse without clutch lock'
+    assert abs(float(env_cpu.core.spin[0, 0, 0].item())) == 0.0, 'Driven ratchet wheel must still lock reverse spin'
 
     if torch.cuda.is_available():
         env_gpu = V2MultiTerrainRLEnv(n=2, device='cuda', domain_rand=False, noise=False, seed=3)

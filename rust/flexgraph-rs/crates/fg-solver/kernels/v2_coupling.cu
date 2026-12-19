@@ -123,22 +123,38 @@ __global__ void v2_build_wheels_and_boxes_kernel(
 
         int nid = wheel_mid_nids[t];
         const double* xmid = xb + nid * 7;
-        const double* vmid = vb + nid * 6;
         double pw[3] = { xmid[0] + dr_w[0], xmid[1] + dr_w[1], xmid[2] + dr_w[2] };
 
-        const double* wa = vb + (2 * seg) * 6 + 3;
-        const double* wb = vb + (2 * seg + 1) * 6 + 3;
+        const double* pa_x = xb + (2 * seg) * 7;
+        const double* pb_x = xb + (2 * seg + 1) * 7;
+        const double* va = vb + (2 * seg) * 6;
+        const double* vbp = vb + (2 * seg + 1) * 6;
+        const double* wa = va + 3;
+        const double* wb = vbp + 3;
+        double dra[3] = { pw[0] - pa_x[0], pw[1] - pa_x[1], pw[2] - pa_x[2] };
+        double drb[3] = { pw[0] - pb_x[0], pw[1] - pb_x[1], pw[2] - pb_x[2] };
+        double wxa[3] = {
+            wa[1] * dra[2] - wa[2] * dra[1],
+            wa[2] * dra[0] - wa[0] * dra[2],
+            wa[0] * dra[1] - wa[1] * dra[0]
+        };
+        double wxb[3] = {
+            wb[1] * drb[2] - wb[2] * drb[1],
+            wb[2] * drb[0] - wb[0] * drb[2],
+            wb[0] * drb[1] - wb[1] * drb[0]
+        };
+        // Exact kinematic dual of the 50/50 end-plate wrench split in v2_transfer_and_apply_wrench_kernel:
+        // guarantees F_a.v_a + tau_a.w_a + F_b.v_b + tau_b.w_b == F_w.vw_lin + tau_w.ww (0 W residual).
         double ww[3] = {
             0.5 * (wa[0] + wb[0]),
             0.5 * (wa[1] + wb[1]),
             0.5 * (wa[2] + wb[2])
         };
-        double wxr[3] = {
-            ww[1] * dr_w[2] - ww[2] * dr_w[1],
-            ww[2] * dr_w[0] - ww[0] * dr_w[2],
-            ww[0] * dr_w[1] - ww[1] * dr_w[0]
+        double vw_lin[3] = {
+            0.5 * ((va[0] + wxa[0]) + (vbp[0] + wxb[0])),
+            0.5 * ((va[1] + wxa[1]) + (vbp[1] + wxb[1])),
+            0.5 * ((va[2] + wxa[2]) + (vbp[2] + wxb[2]))
         };
-        double vw_lin[3] = { vmid[0] + wxr[0], vmid[1] + wxr[1], vmid[2] + wxr[2] };
 
         float3 pw32 = make_float3((float)pw[0], (float)pw[1], (float)pw[2]);
         float4 qw32 = make_float4((float)qseg[0], (float)qseg[1], (float)qseg[2], (float)qseg[3]);
@@ -318,6 +334,49 @@ __global__ void v2_build_grass_hull_capsules_kernel(
     cap_b_world[off + 2] = pos.z + rb.z;
 }
 
+__device__ __forceinline__ bool v2_solve_sym3x3(
+    const double A[3][3],
+    const double b[3],
+    double x[3]
+) {
+    // Unpivoted 3x3 Cholesky for SPD I_G = I_O - m*(||r||^2 I - r r^T)
+    double l00 = A[0][0];
+    if (!(l00 > 1e-12) || !isfinite(l00)) return false;
+    l00 = sqrt(l00);
+    double inv00 = 1.0 / l00;
+    double l10 = A[1][0] * inv00;
+    double l20 = A[2][0] * inv00;
+    double d11 = A[1][1] - l10 * l10;
+    if (!(d11 > 1e-12) || !isfinite(d11)) return false;
+    double l11 = sqrt(d11);
+    double inv11 = 1.0 / l11;
+    double l21 = (A[2][1] - l20 * l10) * inv11;
+    double d22 = A[2][2] - l20 * l20 - l21 * l21;
+    if (!(d22 > 1e-12) || !isfinite(d22)) return false;
+    double l22 = sqrt(d22);
+    double inv22 = 1.0 / l22;
+
+    double y0 = b[0] * inv00;
+    double y1 = (b[1] - l10 * y0) * inv11;
+    double y2 = (b[2] - l20 * y0 - l21 * y1) * inv22;
+
+    x[2] = y2 * inv22;
+    x[1] = (y1 - l21 * x[2]) * inv11;
+    x[0] = (y0 - l10 * x[1] - l20 * x[2]) * inv00;
+    return isfinite(x[0]) && isfinite(x[1]) && isfinite(x[2]);
+}
+
+__device__ __forceinline__ double v2_takeup_raw(double sv, double radius, double guide, int crank_mode) {
+    double chord = sqrt(fmax(guide * guide + radius * radius - 2.0 * guide * radius * cos(sv), 0.0));
+    if (crank_mode) {
+        return chord;
+    }
+    double rg = fmin(fmax(radius / fmax(guide, 1e-9), -1.0), 1.0);
+    double alpha = acos(rg);
+    double tang_base = sqrt(fmax(guide * guide - radius * radius, 0.0));
+    return (sv <= alpha) ? chord : (tang_base + radius * (sv - alpha));
+}
+
 __device__ __forceinline__ void v2_apply_wrench_impulse(
     double fx, double fy, double fz,
     double tx, double ty, double tz,
@@ -327,63 +386,134 @@ __device__ __forceinline__ void v2_apply_wrench_impulse(
     double max_dv_lin,
     double max_dv_ang,
     double m_plate,
-    const double inv_I[3],
+    const double I_O_loc[3],
+    const double com_loc[3],
+    int has_com,
     const double R[9],
     double* __restrict__ pv,
-    double* __restrict__ out_stats // nullable: [f_over, tau_over, dv_over, dw_over, rf2, af2, ri2, ai2]
+    double* __restrict__ out_stats, // nullable: [f_over, tau_over, dv_over, dw_over, rf2, af2, ri2, ai2]
+    double* __restrict__ out_applied_fz // nullable: exact applied vertical force (N) after stability clipping
 ) {
+    // Reject non-finite wrench components BEFORE computing norms (prevents Inf * 0 = NaN poisoning).
+    if (!isfinite(fx) || !isfinite(fy) || !isfinite(fz) ||
+        !isfinite(tx) || !isfinite(ty) || !isfinite(tz)) {
+        if (out_stats != nullptr) {
+            out_stats[0] = 1.0; out_stats[1] = 1.0; out_stats[2] = 1.0; out_stats[3] = 1.0;
+            out_stats[4] = 0.0; out_stats[5] = 0.0; out_stats[6] = 0.0; out_stats[7] = 0.0;
+        }
+        if (out_applied_fz != nullptr) *out_applied_fz = 0.0;
+        return;
+    }
+
     double f_norm2 = fx * fx + fy * fy + fz * fz;
     double f_norm = sqrt(f_norm2);
     double f_scale = fmin(1.0, force_clip / fmax(f_norm, 1e-12));
-    double fc0 = fx * f_scale, fc1 = fy * f_scale, fc2 = fz * f_scale;
 
     double t_norm2 = tx * tx + ty * ty + tz * tz;
     double t_norm = sqrt(t_norm2);
     double t_scale = fmin(1.0, torque_clip / fmax(t_norm, 1e-12));
-    double tc0 = tx * t_scale, tc1 = ty * t_scale, tc2 = tz * t_scale;
 
-    double inv_m_dt = dt_c / m_plate;
-    double dv_raw[3] = { fc0 * inv_m_dt, fc1 * inv_m_dt, fc2 * inv_m_dt };
-    double dv_norm = sqrt(dv_raw[0] * dv_raw[0] + dv_raw[1] * dv_raw[1] + dv_raw[2] * dv_raw[2]);
-    double dv_scale = fmin(1.0, max_dv_lin / fmax(dv_norm, 1e-12));
-    double dv0 = dv_raw[0] * dv_scale, dv1 = dv_raw[1] * dv_scale, dv2 = dv_raw[2] * dv_scale;
+    // Common scalar preserves the effective line of action (F, tau) under stability clipping.
+    double pre_scale = fmin(f_scale, t_scale);
+    double fc0 = fx * pre_scale, fc1 = fy * pre_scale, fc2 = fz * pre_scale;
+    double tc0 = tx * pre_scale, tc1 = ty * pre_scale, tc2 = tz * pre_scale;
 
-    double tau_loc[3] = {
-        R[0] * tc0 + R[3] * tc1 + R[6] * tc2,
-        R[1] * tc0 + R[4] * tc1 + R[7] * tc2,
-        R[2] * tc0 + R[5] * tc1 + R[8] * tc2
+    // Solve exact 6x6 eccentric rigid-body impulse M_O * [dv_O; dw] = [P_O; L_O] in body frame:
+    //   L_G = L_O - r x P_O,   I_G * dw = L_G,   dv_O = P_O / m - dw x r.
+    double P_w[3] = { fc0 * dt_c, fc1 * dt_c, fc2 * dt_c };
+    double L_w[3] = { tc0 * dt_c, tc1 * dt_c, tc2 * dt_c };
+    double P_loc[3] = {
+        R[0] * P_w[0] + R[3] * P_w[1] + R[6] * P_w[2],
+        R[1] * P_w[0] + R[4] * P_w[1] + R[7] * P_w[2],
+        R[2] * P_w[0] + R[5] * P_w[1] + R[8] * P_w[2]
     };
-    double dw_loc[3] = {
-        tau_loc[0] * inv_I[0],
-        tau_loc[1] * inv_I[1],
-        tau_loc[2] * inv_I[2]
+    double L_loc[3] = {
+        R[0] * L_w[0] + R[3] * L_w[1] + R[6] * L_w[2],
+        R[1] * L_w[0] + R[4] * L_w[1] + R[7] * L_w[2],
+        R[2] * L_w[0] + R[5] * L_w[1] + R[8] * L_w[2]
+    };
+    double dv_G_loc[3] = { P_loc[0] / m_plate, P_loc[1] / m_plate, P_loc[2] / m_plate };
+    double dv_loc[3] = { dv_G_loc[0], dv_G_loc[1], dv_G_loc[2] };
+    double dw_loc[3];
+    bool solved_ecc = false;
+    if (has_com) {
+        double rx = com_loc[0], ry = com_loc[1], rz = com_loc[2];
+        double r2 = rx * rx + ry * ry + rz * rz;
+        if (r2 > 0.0) {
+            double rxP[3] = {
+                ry * P_loc[2] - rz * P_loc[1],
+                rz * P_loc[0] - rx * P_loc[2],
+                rx * P_loc[1] - ry * P_loc[0]
+            };
+            double L_G[3] = { L_loc[0] - rxP[0], L_loc[1] - rxP[1], L_loc[2] - rxP[2] };
+            double I_G[3][3] = {
+                { I_O_loc[0] - m_plate * (r2 - rx * rx),  m_plate * rx * ry,                      m_plate * rx * rz },
+                { m_plate * ry * rx,                      I_O_loc[1] - m_plate * (r2 - ry * ry),  m_plate * ry * rz },
+                { m_plate * rz * rx,                      m_plate * rz * ry,                      I_O_loc[2] - m_plate * (r2 - rz * rz) }
+            };
+            if (v2_solve_sym3x3(I_G, L_G, dw_loc)) {
+                double wxr[3] = {
+                    dw_loc[1] * rz - dw_loc[2] * ry,
+                    dw_loc[2] * rx - dw_loc[0] * rz,
+                    dw_loc[0] * ry - dw_loc[1] * rx
+                };
+                dv_loc[0] = dv_G_loc[0] - wxr[0];
+                dv_loc[1] = dv_G_loc[1] - wxr[1];
+                dv_loc[2] = dv_G_loc[2] - wxr[2];
+                solved_ecc = true;
+            }
+        }
+    }
+    if (!solved_ecc) {
+        dw_loc[0] = L_loc[0] / fmax(I_O_loc[0], 1e-6);
+        dw_loc[1] = L_loc[1] / fmax(I_O_loc[1], 1e-6);
+        dw_loc[2] = L_loc[2] / fmax(I_O_loc[2], 1e-6);
+    }
+
+    double dv_raw[3] = {
+        R[0] * dv_loc[0] + R[1] * dv_loc[1] + R[2] * dv_loc[2],
+        R[3] * dv_loc[0] + R[4] * dv_loc[1] + R[5] * dv_loc[2],
+        R[6] * dv_loc[0] + R[7] * dv_loc[1] + R[8] * dv_loc[2]
     };
     double dw_raw[3] = {
         R[0] * dw_loc[0] + R[1] * dw_loc[1] + R[2] * dw_loc[2],
         R[3] * dw_loc[0] + R[4] * dw_loc[1] + R[5] * dw_loc[2],
         R[6] * dw_loc[0] + R[7] * dw_loc[1] + R[8] * dw_loc[2]
     };
+
+    double dv_norm = sqrt(dv_raw[0] * dv_raw[0] + dv_raw[1] * dv_raw[1] + dv_raw[2] * dv_raw[2]);
+    double dv_scale = fmin(1.0, max_dv_lin / fmax(dv_norm, 1e-12));
     double dw_norm = sqrt(dw_raw[0] * dw_raw[0] + dw_raw[1] * dw_raw[1] + dw_raw[2] * dw_raw[2]);
     double dw_scale = fmin(1.0, max_dv_ang / fmax(dw_norm, 1e-12));
-    double dw0 = dw_raw[0] * dw_scale, dw1 = dw_raw[1] * dw_scale, dw2 = dw_raw[2] * dw_scale;
+    double vel_scale = fmin(dv_scale, dw_scale);
 
-    pv[0] += dv0;
-    pv[1] += dv1;
-    pv[2] += dv2;
-    pv[3] += dw0;
-    pv[4] += dw1;
-    pv[5] += dw2;
+    double dv0 = dv_raw[0] * vel_scale, dv1 = dv_raw[1] * vel_scale, dv2 = dv_raw[2] * vel_scale;
+    double dw0 = dw_raw[0] * vel_scale, dw1 = dw_raw[1] * vel_scale, dw2 = dw_raw[2] * vel_scale;
+    double total_scale = pre_scale * vel_scale;
+
+    double nv0 = pv[0] + dv0, nv1 = pv[1] + dv1, nv2 = pv[2] + dv2;
+    double nw0 = pv[3] + dw0, nw1 = pv[4] + dw1, nw2 = pv[5] + dw2;
+    bool applied = isfinite(nv0) && isfinite(nv1) && isfinite(nv2) &&
+                   isfinite(nw0) && isfinite(nw1) && isfinite(nw2);
+    if (applied) {
+        pv[0] = nv0; pv[1] = nv1; pv[2] = nv2;
+        pv[3] = nw0; pv[4] = nw1; pv[5] = nw2;
+    }
+    if (out_applied_fz != nullptr) {
+        double afz = fz * total_scale;
+        *out_applied_fz = (applied && isfinite(afz)) ? afz : 0.0;
+    }
 
     if (out_stats != nullptr) {
+        double af0 = fx * total_scale, af1 = fy * total_scale, af2 = fz * total_scale;
         out_stats[0] = (f_norm > force_clip) ? 1.0 : 0.0;
         out_stats[1] = (t_norm > torque_clip) ? 1.0 : 0.0;
         out_stats[2] = (dv_norm > max_dv_lin) ? 1.0 : 0.0;
         out_stats[3] = (dw_norm > max_dv_ang) ? 1.0 : 0.0;
         out_stats[4] = f_norm2;
-        out_stats[5] = fc0 * fc0 + fc1 * fc1 + fc2 * fc2;
+        out_stats[5] = af0 * af0 + af1 * af1 + af2 * af2;
         out_stats[6] = (fx * dt_c) * (fx * dt_c) + (fy * dt_c) * (fy * dt_c) + (fz * dt_c) * (fz * dt_c);
-        double ai0 = m_plate * dv0, ai1 = m_plate * dv1, ai2 = m_plate * dv2;
-        out_stats[7] = ai0 * ai0 + ai1 * ai1 + ai2 * ai2;
+        out_stats[7] = (af0 * dt_c) * (af0 * dt_c) + (af1 * dt_c) * (af1 * dt_c) + (af2 * dt_c) * (af2 * dt_c);
     }
 }
 
@@ -434,9 +564,11 @@ __device__ __forceinline__ void v2_floor_local_pt_accum(
     v2_floor_pt_accum(wpt_x, wpt_y, wpt_z, px, pv, z_floor, 1.0, fx, fy, fz, tx, ty, tz);
 }
 
-// Transfer 24-body terrain wrench to 12 plates, apply clipped symplectic velocity impulse to `core_v[0..12]`,
-// apply unilateral bed floor contact, apply cantilevered overhang gravity torque to plates 0 & 11,
-// and accumulate terrain clamp statistics & fz trace.
+// Transfer 24-body terrain wrench to 12 plates, apply stability-bounded eccentric spatial impulse to `core_v[0..12]`,
+// apply unilateral bed floor contact, and accumulate terrain clamp statistics & fz trace.
+// Note: gravity overhang torque + exact 6x6 spatial inertia M_O live inside `segment_solve_kernel_v3_*`
+// (no independent velocity-kick torque here, preventing free-fall fake pitch and standalone/coupled mismatch).
+// Note: `force_clip`/`max_dv_lin` are post-terrain stability bounds applied with a common scalar across (F, tau).
 // Launch: grid=(B, 1, 1), block=(12, 1, 1)
 __global__ void v2_transfer_and_apply_wrench_kernel(
     int B,
@@ -451,7 +583,7 @@ __global__ void v2_transfer_and_apply_wrench_kernel(
     double* __restrict__ core_v,                 // [B, D, 6]
     const double* __restrict__ plate_masses,     // [B, 12]
     const double* __restrict__ mass_scale,       // [B]
-    const double* __restrict__ plate_inertia_3,  // [3]
+    const double* __restrict__ plate_inertia,    // [3] if !per_plate_inertia; [12, 3] (36 f64, I_O) if per_plate_inertia
     const float* __restrict__ wrench_24,         // [B, 24, 6]
     const float* __restrict__ wheel_poses_12,    // [B, 12, 7]
     int active_record,
@@ -464,7 +596,10 @@ __global__ void v2_transfer_and_apply_wrench_kernel(
     const double* __restrict__ caster_pts_loc,   // [2, 3]
     const double* __restrict__ head_pts_loc,     // [6, 3]
     const double* __restrict__ tail_pts_loc,     // [3, 3]
-    const double* __restrict__ mid_hull_bot_loc  // [3]
+    const double* __restrict__ mid_hull_bot_loc, // [3]
+    double gravity_z,
+    int per_plate_inertia,
+    const double* __restrict__ plate_com_offsets // nullable [12, 3] body-frame CoM offset (already scaled by overhang_scale)
 ) {
     int b = blockIdx.x;
     int p = threadIdx.x; // 0..11
@@ -516,26 +651,43 @@ __global__ void v2_transfer_and_apply_wrench_kernel(
         tz += th2 + (rx * fh1 - ry * fh0);
     }
 
-    s_fz[p] = fz;
+    (void)gravity_z;
 
     // 3. Terrain wrench impulse
-    double m_plate = fmax(plate_masses[(uint64_t)b * 12 + p] * mass_scale[b], 1e-4);
+    double ms = fmax(mass_scale[b], 1e-4);
+    double m_plate = fmax(plate_masses[(uint64_t)b * 12 + p] * ms, 1e-4);
     double R[9];
     v2_quat_to_mat_f64(px + 3, R);
-    double I_scale = fmax(m_plate / 0.28, 1e-4);
-    double inv_I[3] = {
-        dt_c / fmax(I_scale * plate_inertia_3[0], 1e-6),
-        dt_c / fmax(I_scale * plate_inertia_3[1], 1e-6),
-        dt_c / fmax(I_scale * plate_inertia_3[2], 1e-6)
-    };
+    double I_O_loc[3];
+    if (per_plate_inertia != 0) {
+        const double* pi = plate_inertia + p * 3;
+        I_O_loc[0] = fmax(ms * pi[0], 1e-6);
+        I_O_loc[1] = fmax(ms * pi[1], 1e-6);
+        I_O_loc[2] = fmax(ms * pi[2], 1e-6);
+    } else {
+        double I_scale = fmax(m_plate / 0.28, 1e-4);
+        I_O_loc[0] = fmax(I_scale * plate_inertia[0], 1e-6);
+        I_O_loc[1] = fmax(I_scale * plate_inertia[1], 1e-6);
+        I_O_loc[2] = fmax(I_scale * plate_inertia[2], 1e-6);
+    }
+    double com_loc[3] = {0.0, 0.0, 0.0};
+    int has_com = 0;
+    if (per_plate_inertia != 0 && overhang_scale != 0.0 && plate_com_offsets != nullptr) {
+        com_loc[0] = plate_com_offsets[p * 3 + 0];
+        com_loc[1] = plate_com_offsets[p * 3 + 1];
+        com_loc[2] = plate_com_offsets[p * 3 + 2];
+        has_com = 1;
+    }
     double st[8];
+    double fz_terrain_applied = 0.0;
     v2_apply_wrench_impulse(
         fx, fy, fz, tx, ty, tz,
         dt_c, force_clip, torque_clip, max_dv_lin, max_dv_ang,
-        m_plate, inv_I, R, pv, st
+        m_plate, I_O_loc, com_loc, has_com, R, pv, st, &fz_terrain_applied
     );
 
     // 4. Unilateral Kelvin-Voigt + Coulomb bed floor contact (wheels 50/50 + casters + hulls)
+    double fz_floor_applied = 0.0;
     {
         double ffx = 0.0, ffy = 0.0, ffz = 0.0;
         double ftx = 0.0, fty = 0.0, ftz = 0.0;
@@ -570,39 +722,13 @@ __global__ void v2_transfer_and_apply_wrench_kernel(
         if ((ffx * ffx + ffy * ffy + ffz * ffz + ftx * ftx + fty * fty + ftz * ftz) > 0.0) {
             v2_apply_wrench_impulse(
                 ffx, ffy, ffz, ftx, fty, ftz,
-                dt_c, 160.0, 16.0, 1.0, 12.0,
-                m_plate, inv_I, R, pv, nullptr
+                dt_c, 160.0, 16.0, 1.0, fmax(max_dv_ang, 12.0),
+                m_plate, I_O_loc, com_loc, has_com, R, pv, nullptr, &fz_floor_applied
             );
         }
     }
-
-    // 5. Overhang cantilever gravity torques for p==0 (tail) & p==11 (head) when overhang_scale != 0.0
-    if (overhang_scale != 0.0 && (p == 0 || p == 11)) {
-        double r_x = (p == 0) ? 0.0135 : -0.0639;
-        double r_w[3] = { R[0] * r_x, R[3] * r_x, R[6] * r_x };
-        // tau_w = r_w x [0, 0, -m_plate * 9.81]
-        double tw_o[3] = {
-            -9.81 * m_plate * r_w[1] * overhang_scale,
-            9.81 * m_plate * r_w[0] * overhang_scale,
-            0.0
-        };
-        double tl_o[3] = {
-            R[0] * tw_o[0] + R[3] * tw_o[1] + R[6] * tw_o[2],
-            R[1] * tw_o[0] + R[4] * tw_o[1] + R[7] * tw_o[2],
-            R[2] * tw_o[0] + R[5] * tw_o[1] + R[8] * tw_o[2]
-        };
-        double dwl_o[3] = { tl_o[0] * inv_I[0], tl_o[1] * inv_I[1], tl_o[2] * inv_I[2] };
-        double dwo[3] = {
-            R[0] * dwl_o[0] + R[1] * dwl_o[1] + R[2] * dwl_o[2],
-            R[3] * dwl_o[0] + R[4] * dwl_o[1] + R[5] * dwl_o[2],
-            R[6] * dwl_o[0] + R[7] * dwl_o[1] + R[8] * dwl_o[2]
-        };
-        double dwo_norm = sqrt(dwo[0] * dwo[0] + dwo[1] * dwo[1] + dwo[2] * dwo[2]);
-        double dwo_scale = fmin(1.0, 12.0 / fmax(dwo_norm, 1e-12));
-        pv[3] += dwo[0] * dwo_scale;
-        pv[4] += dwo[1] * dwo_scale;
-        pv[5] += dwo[2] * dwo_scale;
-    }
+    s_fz[p] = (isfinite(fz_terrain_applied) ? fz_terrain_applied : 0.0)
+            + (isfinite(fz_floor_applied) ? fz_floor_applied : 0.0);
 
     s_f_over[p]   = (int)st[0];
     s_tau_over[p] = (int)st[1];
@@ -656,7 +782,10 @@ __global__ void v2_accumulate_work_kernel(
     const double* __restrict__ last_yaw_torque, // [1, 5]
     double* __restrict__ prev_sv,               // [12]
     double* __restrict__ prev_yw,               // [5]
-    double* __restrict__ accum_4                // [work_tendon_j, work_yaw_j, up_z_sum, up_z_count]
+    double* __restrict__ accum_4,               // [work_tendon_j, work_yaw_j, up_z_sum, up_z_count]
+    double horn_r,
+    double guide_d,
+    int crank_mode
 ) {
     int p = threadIdx.x;
     if (p >= 12) return;
@@ -671,9 +800,16 @@ __global__ void v2_accumulate_work_kernel(
     __syncthreads();
 
     double cur_sv = core_servo[p];
-    double d_sv = fabs(cur_sv - prev_sv[p]);
+    double old_sv = prev_sv[p];
+    double r_h = (horn_r > 0.0) ? horn_r : 0.0250;
+    double g_d = (guide_d > 0.0) ? guide_d : 0.0360;
     double ten_sum = core_tension[p * 2] + core_tension[p * 2 + 1];
-    s_wt[p] = ten_sum * d_sv * 0.0235;
+    double wt_p = 0.0;
+    if (isfinite(cur_sv) && isfinite(old_sv) && isfinite(ten_sum)) {
+        double d_takeup = v2_takeup_raw(cur_sv, r_h, g_d, crank_mode) - v2_takeup_raw(old_sv, r_h, g_d, crank_mode);
+        wt_p = ten_sum * fmax(d_takeup, 0.0);
+    }
+    s_wt[p] = isfinite(wt_p) ? wt_p : 0.0;
 
     double cur_yw = 0.0;
     if (p < 5) {
@@ -685,8 +821,16 @@ __global__ void v2_accumulate_work_kernel(
         double r00 = Ra[0] * Rb[0] + Ra[3] * Rb[3] + Ra[6] * Rb[6];
         double r10 = Ra[1] * Rb[0] + Ra[4] * Rb[3] + Ra[7] * Rb[6];
         cur_yw = atan2(r10, r00);
-        double d_yw = fabs(cur_yw - prev_yw[p]);
-        s_wy[p] = fabs(last_yaw_torque[p]) * d_yw;
+        double old_yw = prev_yw[p];
+        double yt = last_yaw_torque[p];
+        double wy_p = 0.0;
+        if (isfinite(cur_yw) && isfinite(old_yw) && isfinite(yt)) {
+            double diff_yw = cur_yw - old_yw;
+            double d_yw_wrapped = atan2(sin(diff_yw), cos(diff_yw));
+            // Signed positive actuator work (braking torque * velocity < 0 is not charged as positive work).
+            wy_p = fmax(yt * d_yw_wrapped, 0.0);
+        }
+        s_wy[p] = isfinite(wy_p) ? wy_p : 0.0;
     }
     __syncthreads();
 

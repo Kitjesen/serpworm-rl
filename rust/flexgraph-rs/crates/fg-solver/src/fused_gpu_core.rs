@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use fg_robots::{
     SerpWormV2Topology, V2_ELEMENTS_PER_STRIP, V2_NUM_PLATES, V2_NUM_SEGMENTS, V2_NUM_STRIPS,
-    V2_PLATE_INERTIA_DIAG, V2_TOTAL_NODES,
+    V2_TOTAL_NODES,
 };
 
 use crate::kernels::build_fused_physics_source;
@@ -35,6 +35,7 @@ pub struct RustFusedGpuCore {
     pub ground_contact: bool,
     pub gravity_z: f64,
     pub weight_n: f64,
+    pub beam_mass_kg: f64,
 
     _module: CudaModule,
     fn_ext: CudaFunction,
@@ -66,7 +67,7 @@ pub struct RustFusedGpuCore {
     d_last_strip_wall_force: CudaDeviceBuf,// [B, S]
     d_last_strip_min_z: CudaDeviceBuf,     // [B, S]
     d_strip_buf: CudaDeviceBuf,            // [max(1, E-2), 78, B*S]
-    d_failed: CudaDeviceBuf,               // [1] bool/u8
+    d_failed: CudaDeviceBuf,               // [1] aligned uint32_t atomic failure flag
 
     // Static / parameter buffers
     d_rest_x: CudaDeviceBuf,               // [B, D, 7]
@@ -89,7 +90,10 @@ pub struct RustFusedGpuCore {
     d_anchors: CudaDeviceBuf,              // [4, 3]
     d_guides: CudaDeviceBuf,               // [4, 3]
     d_conn_arm: CudaDeviceBuf,             // [3]
-    d_plate_inertia: CudaDeviceBuf,        // [3]
+    d_plate_inertia: CudaDeviceBuf,        // [P, 3] per-plate diagonal inertia (parallel-axis applied)
+    d_has_wheel: CudaDeviceBuf,            // [P] i32 active wheel/caster mask
+    d_strip_arc_lengths: CudaDeviceBuf,    // [S] f64 true discretized strip arc lengths
+    d_plate_com_offsets: CudaDeviceBuf,    // [P, 3] f64 body-frame CoM offsets (scaled by overhang_scale)
     d_env_terrain: CudaDeviceBuf,          // [B, 5]
     d_wall_cfg: CudaDeviceBuf,             // [B, 5]
     d_env_dynamics: CudaDeviceBuf,         // [B, 8]
@@ -158,8 +162,9 @@ impl RustFusedGpuCore {
         let d_rest_x = rt.alloc_slice(&rest_flat)?;
         let d_x = rt.alloc_slice(&rest_flat)?;
         let d_v = rt.alloc_zeros(b * d * 6 * std::mem::size_of::<f64>())?;
-        let d_servo = rt.alloc_zeros(b * p * std::mem::size_of::<f64>())?;
-        let d_target = rt.alloc_zeros(b * p * std::mem::size_of::<f64>())?;
+        let neutral_rad = hw.servo_neutral_deg.to_radians();
+        let d_servo = rt.alloc_slice(&vec![neutral_rad; b * p])?;
+        let d_target = rt.alloc_slice(&vec![neutral_rad; b * p])?;
         let d_yaw_tgt = rt.alloc_zeros(b * (c - 1) * std::mem::size_of::<f64>())?;
         let d_spin = rt.alloc_zeros(b * p * 2 * std::mem::size_of::<f64>())?;
         let d_angle = rt.alloc_zeros(b * p * 2 * std::mem::size_of::<f64>())?;
@@ -178,7 +183,7 @@ impl RustFusedGpuCore {
         let d_last_strip_min_z = rt.alloc_slice(&vec![0.10_f64; b * s])?;
         let strip_buf_len = e.saturating_sub(2).max(1) * 78 * b * s;
         let d_strip_buf = rt.alloc_zeros(strip_buf_len * std::mem::size_of::<f64>())?;
-        let d_failed = rt.alloc_zeros(1)?;
+        let d_failed = rt.alloc_zeros(std::mem::size_of::<u32>())?;
 
         let d_wheel_mu = rt.alloc_slice(&vec![hw.wheel_mu; b])?;
         let d_mass_scale = rt.alloc_slice(&vec![1.0_f64; b])?;
@@ -236,7 +241,18 @@ impl RustFusedGpuCore {
         let d_anchors = rt.alloc_slice(&anchors_flat)?;
         let d_guides = rt.alloc_slice(&guides_flat)?;
         let d_conn_arm = rt.alloc_slice(&topo.connector_arm)?;
-        let d_plate_inertia = rt.alloc_slice(&V2_PLATE_INERTIA_DIAG)?;
+        let mut plate_inertia_flat = Vec::with_capacity(p * 3);
+        for row in &topo.plate_inertias {
+            plate_inertia_flat.extend_from_slice(row);
+        }
+        let d_plate_inertia = rt.alloc_slice(&plate_inertia_flat)?;
+        let d_has_wheel = rt.alloc_slice(&topo.has_wheel)?;
+        let d_strip_arc_lengths = rt.alloc_slice(&topo.strip_arc_lengths)?;
+        let mut plate_com_flat = Vec::with_capacity(p * 3);
+        for row in &topo.plate_com_offsets {
+            plate_com_flat.extend_from_slice(row);
+        }
+        let d_plate_com_offsets = rt.alloc_slice(&plate_com_flat)?;
 
         let env_t_1 = [
             hw.wheel_rolling,
@@ -298,6 +314,7 @@ impl RustFusedGpuCore {
             ground_contact,
             gravity_z,
             weight_n,
+            beam_mass_kg: beam_mass_sum,
             _module: module,
             fn_ext,
             fn_seg_e16,
@@ -348,6 +365,9 @@ impl RustFusedGpuCore {
             d_guides,
             d_conn_arm,
             d_plate_inertia,
+            d_has_wheel,
+            d_strip_arc_lengths,
+            d_plate_com_offsets,
             d_env_terrain,
             d_wall_cfg,
             d_env_dynamics,
@@ -378,8 +398,6 @@ impl RustFusedGpuCore {
         unsafe {
             self.d_x.copy_from_device_async(&self.d_rest_x, self.d_rest_x.size_bytes(), stream)?;
             self.d_v.zero_async(stream)?;
-            self.d_servo.zero_async(stream)?;
-            self.d_target.zero_async(stream)?;
             self.d_yaw_tgt.zero_async(stream)?;
             self.d_spin.zero_async(stream)?;
             self.d_angle.zero_async(stream)?;
@@ -403,15 +421,25 @@ impl RustFusedGpuCore {
         }
         let n_minz = self.batch * V2_NUM_STRIPS;
         let minz_vals = vec![0.10_f64; n_minz];
+        let neutral_vals = vec![self.topo.hw.servo_neutral_deg.to_radians(); self.batch * V2_NUM_PLATES];
         unsafe {
+            self.d_servo.copy_from_host_async(&neutral_vals, stream)?;
+            self.d_target.copy_from_host_async(&neutral_vals, stream)?;
             self.d_last_strip_min_z.copy_from_host_async(&minz_vals, stream)?;
             self.rt.synchronize_stream(stream)?;
         }
         Ok(())
     }
 
-    /// Clear velocities, wheel spins, contact play/memory, and failure flag after pre-settle.
+    /// Clear velocities, wheel spins, contact play/memory after pre-settle.
+    /// Synchronizes and checks `d_failed` FIRST so a pre-settle numerical failure is NEVER erased.
     pub fn clear_post_presettle_state(&self, stream: *mut c_void) -> Result<(), String> {
+        unsafe {
+            self.rt.synchronize_stream(stream)?;
+        }
+        if self.is_failed()? {
+            return Err("clear_post_presettle_state: pre-settle solver reported failure; aborting without clearing failure flag".into());
+        }
         unsafe {
             self.d_v.zero_async(stream)?;
             self.d_spin.zero_async(stream)?;
@@ -419,7 +447,6 @@ impl RustFusedGpuCore {
             self.d_memory.zero_async(stream)?;
             self.d_ratchet_play.zero_async(stream)?;
             self.d_soil_sinkage.zero_async(stream)?;
-            self.d_failed.zero_async(stream)?;
         }
         Ok(())
     }
@@ -435,26 +462,56 @@ impl RustFusedGpuCore {
         Ok(())
     }
 
-    /// Upload 12 servo target angles and 5 yaw target angles (all envs broadcast if slice matches 1 env).
+    /// Upload 12 servo target angles and 5 yaw target angles.
+    /// When `batch > 1` and a single-env slice (`len == 12` / `len == 5`) is passed, tiles it across
+    /// all environments safely (synchronizes `stream` before synchronous host upload so temporary
+    /// tiled memory never aliases an in-flight async copy).
     pub unsafe fn upload_targets_async(
         &self,
         target_12: &[f64],
         yaw_5: &[f64],
         stream: *mut c_void,
     ) -> Result<(), String> {
+        let need_sync_tile = (target_12.len() == V2_NUM_PLATES && self.batch > 1)
+            || (yaw_5.len() == V2_NUM_SEGMENTS - 1 && self.batch > 1);
+        if need_sync_tile {
+            self.rt.synchronize_stream(stream)?;
+        }
         if target_12.len() == V2_NUM_PLATES && self.batch == 1 {
             self.d_target.copy_from_host_async(target_12, stream)?;
+        } else if target_12.len() == V2_NUM_PLATES && self.batch > 1 {
+            let mut tiled = Vec::with_capacity(self.batch * V2_NUM_PLATES);
+            for _ in 0..self.batch {
+                tiled.extend_from_slice(target_12);
+            }
+            self.d_target.copy_from_host(&tiled)?;
         } else if target_12.len() == self.batch * V2_NUM_PLATES {
             self.d_target.copy_from_host_async(target_12, stream)?;
         } else {
-            return Err("upload_targets_async: invalid target_12 length".into());
+            return Err(format!(
+                "upload_targets_async: invalid target_12 length {} (expected {} or {})",
+                target_12.len(),
+                V2_NUM_PLATES,
+                self.batch * V2_NUM_PLATES
+            ));
         }
         if yaw_5.len() == V2_NUM_SEGMENTS - 1 && self.batch == 1 {
             self.d_yaw_tgt.copy_from_host_async(yaw_5, stream)?;
+        } else if yaw_5.len() == V2_NUM_SEGMENTS - 1 && self.batch > 1 {
+            let mut tiled = Vec::with_capacity(self.batch * (V2_NUM_SEGMENTS - 1));
+            for _ in 0..self.batch {
+                tiled.extend_from_slice(yaw_5);
+            }
+            self.d_yaw_tgt.copy_from_host(&tiled)?;
         } else if yaw_5.len() == self.batch * (V2_NUM_SEGMENTS - 1) {
             self.d_yaw_tgt.copy_from_host_async(yaw_5, stream)?;
         } else {
-            return Err("upload_targets_async: invalid yaw_5 length".into());
+            return Err(format!(
+                "upload_targets_async: invalid yaw_5 length {} (expected {} or {})",
+                yaw_5.len(),
+                V2_NUM_SEGMENTS - 1,
+                self.batch * (V2_NUM_SEGMENTS - 1)
+            ));
         }
         Ok(())
     }
@@ -536,8 +593,14 @@ impl RustFusedGpuCore {
         let mut pobs = self.d_obs_field.device_ptr();
         let mut trb = hw.tendon_rest_base;
         let mut wrad = hw.wheel_radius;
+        let mut sv_min_rad = hw.servo_min_deg.to_radians();
+        let mut sv_max_rad = hw.servo_max_deg.to_radians();
+        let mut yw_hard_rad = hw.yaw_hard_limit_deg.to_radians();
+        let mut caster_rad = self.topo.manifest.front_caster_radius_m;
+        let mut p_hw = self.d_has_wheel.device_ptr();
+        let mut sv_neu_rad = hw.servo_neutral_deg.to_radians();
 
-        let mut ext_args: [*mut c_void; 67] = [
+        let mut ext_args: [*mut c_void; 73] = [
             (&mut b_i as *mut i32).cast(),
             (&mut cnt_i as *mut i32).cast(),
             (&mut d_i as *mut i32).cast(),
@@ -605,6 +668,12 @@ impl RustFusedGpuCore {
             (&mut pobs as *mut u64).cast(),
             (&mut trb as *mut f64).cast(),
             (&mut wrad as *mut f64).cast(),
+            (&mut sv_min_rad as *mut f64).cast(),
+            (&mut sv_max_rad as *mut f64).cast(),
+            (&mut yw_hard_rad as *mut f64).cast(),
+            (&mut caster_rad as *mut f64).cast(),
+            (&mut p_hw as *mut u64).cast(),
+            (&mut sv_neu_rad as *mut f64).cast(),
         ];
 
         const ENVS_PER_EXT_BLK: u32 = 8;
@@ -640,8 +709,11 @@ impl RustFusedGpuCore {
         let mut plswf = self.d_last_strip_wall_force.device_ptr();
         let mut plsmz = self.d_last_strip_min_z.device_ptr();
         let mut gz_f = self.gravity_z;
+        let mut per_plate_inertia: i32 = 1;
+        let mut p_arc = self.d_strip_arc_lengths.device_ptr();
+        let mut p_com = self.d_plate_com_offsets.device_ptr();
 
-        let mut seg_args: [*mut c_void; 33] = [
+        let mut seg_args: [*mut c_void; 36] = [
             (&mut b_i as *mut i32).cast(),
             (&mut cnt_i as *mut i32).cast(),
             (&mut s_i as *mut i32).cast(),
@@ -675,6 +747,9 @@ impl RustFusedGpuCore {
             (&mut plsmz as *mut u64).cast(),
             (&mut gz_f as *mut f64).cast(),
             (&mut pobs as *mut u64).cast(),
+            (&mut per_plate_inertia as *mut i32).cast(),
+            (&mut p_arc as *mut u64).cast(),
+            (&mut p_com as *mut u64).cast(),
         ];
 
         let seg_fn = match V2_ELEMENTS_PER_STRIP {
@@ -788,11 +863,57 @@ impl RustFusedGpuCore {
         Ok(out)
     }
 
-    /// Download failed flag (`true` if solver blew up).
+    /// Download failed flag (`true` if solver blew up). Uses aligned `u32` matching CUDA `atomicExch`.
     pub fn is_failed(&self) -> Result<bool, String> {
-        let mut flag = [0u8; 1];
+        let mut flag = [0u32; 1];
         self.d_failed.copy_to_host(&mut flag)?;
         Ok(flag[0] != 0)
+    }
+
+    /// Compute live per-environment robot weights `(plate_masses * mass_scale + beam_mass_kg) * |gravity_z|`.
+    pub fn live_weight_n_all(&self) -> Result<Vec<f64>, String> {
+        let mut pm = vec![0.0_f64; self.batch * V2_NUM_PLATES];
+        let mut ms = vec![0.0_f64; self.batch];
+        self.d_plate_masses.copy_to_host(&mut pm)?;
+        self.d_mass_scale.copy_to_host(&mut ms)?;
+        let g_abs = self.gravity_z.abs();
+        let mut out = Vec::with_capacity(self.batch);
+        for b in 0..self.batch {
+            let psum: f64 = pm[b * V2_NUM_PLATES..(b + 1) * V2_NUM_PLATES].iter().sum();
+            out.push((psum * ms[b] + self.beam_mass_kg) * g_abs);
+        }
+        Ok(out)
+    }
+
+    /// Compute live env-0 robot weight `|gravity_z| * (sum(plate_masses * mass_scale) + beam_mass_kg)`.
+    pub fn live_weight_n(&self) -> Result<f64, String> {
+        let mut pm = [0.0_f64; V2_NUM_PLATES];
+        let mut ms = [0.0_f64; 1];
+        self.d_plate_masses.copy_to_host(&mut pm)?;
+        self.d_mass_scale.copy_to_host(&mut ms)?;
+        let psum: f64 = pm.iter().sum();
+        Ok((psum * ms[0] + self.beam_mass_kg) * self.gravity_z.abs())
+    }
+
+    /// Update per-env mass scale buffer `[B]` (used by live-weight CoT tests and DR).
+    pub fn set_mass_scale(&self, scales: &[f64]) -> Result<(), String> {
+        if scales.len() == 1 && self.batch > 1 {
+            self.d_mass_scale.copy_from_host(&vec![scales[0]; self.batch])
+        } else if scales.len() == self.batch {
+            self.d_mass_scale.copy_from_host(scales)
+        } else {
+            Err(format!(
+                "set_mass_scale: invalid length {} (expected 1 or {})",
+                scales.len(),
+                self.batch
+            ))
+        }
+    }
+
+    /// Test/diagnostic helper to set the aligned `u32` failure flag directly on GPU.
+    #[cfg(test)]
+    fn force_failed_flag_for_test(&self, val: u32) -> Result<(), String> {
+        self.d_failed.copy_from_host(&[val])
     }
 
     // Device pointer accessors for GPU coupling kernels & FFI
@@ -805,7 +926,20 @@ impl RustFusedGpuCore {
     #[inline] pub fn last_yaw_torque_ptr(&self) -> u64 { self.d_last_yaw_torque.device_ptr() }
     #[inline] pub fn plate_masses_ptr(&self) -> u64 { self.d_plate_masses.device_ptr() }
     #[inline] pub fn mass_scale_ptr(&self) -> u64 { self.d_mass_scale.device_ptr() }
+    /// Scale uploaded per-plate CoM offsets `[P, 3]` (used by `overhang_gravity_scale`).
+    pub fn set_plate_com_offsets_scale(&self, scale: f64) -> Result<(), String> {
+        let mut flat = Vec::with_capacity(V2_NUM_PLATES * 3);
+        for row in &self.topo.plate_com_offsets {
+            flat.push(row[0] * scale);
+            flat.push(row[1] * scale);
+            flat.push(row[2] * scale);
+        }
+        self.d_plate_com_offsets.copy_from_host(&flat)
+    }
+
     #[inline] pub fn plate_inertia_ptr(&self) -> u64 { self.d_plate_inertia.device_ptr() }
+    #[inline] pub fn plate_com_offsets_ptr(&self) -> u64 { self.d_plate_com_offsets.device_ptr() }
+    #[inline] pub fn has_wheel_ptr(&self) -> u64 { self.d_has_wheel.device_ptr() }
 }
 
 #[cfg(test)]
@@ -860,5 +994,48 @@ mod tests {
         let v = core.download_full_v().unwrap();
         assert!(x.iter().all(|f| f.is_finite()));
         assert!(v.iter().all(|f| f.is_finite()));
+    }
+
+    #[test]
+    fn test_fused_gpu_core_presettle_failure_and_batch_broadcast_live_weight() {
+        let rt = match NvrtcCudaRuntime::init(0, &[]) {
+            Ok(r) => Arc::new(r),
+            Err(_) => return,
+        };
+        let topo = SerpWormV2Topology::load_or_default(None, 0.0005)
+            .expect("load PA12 v2 topology");
+        let core = RustFusedGpuCore::new(Arc::clone(&rt), topo.clone(), 3, false)
+            .expect("init batched RustFusedGpuCore");
+        let stream = rt.create_stream().expect("stream");
+
+        // Pre-settle failure flag MUST be preserved (never silently erased)
+        core.force_failed_flag_for_test(1).expect("set failed flag");
+        assert!(core.is_failed().expect("read failed"));
+        assert!(core.clear_post_presettle_state(stream.raw()).is_err());
+        assert!(core.is_failed().expect("failed flag must stay set after abort"));
+
+        // Batch target broadcast for batch=3 with single-env [12] / [5] slices
+        let tgt = [90.0_f64.to_radians(); V2_NUM_PLATES];
+        let yw = [0.1_f64, -0.05, 0.0, 0.05, -0.1];
+        unsafe {
+            core.upload_targets_async(&tgt, &yw, stream.raw())
+                .expect("broadcast targets across batch=3");
+            rt.synchronize_stream(stream.raw()).expect("sync");
+        }
+        let mut read_tgt = vec![0.0_f64; 3 * V2_NUM_PLATES];
+        core.d_target.copy_to_host(&mut read_tgt).expect("read tgt");
+        for b in 0..3 {
+            assert_eq!(&read_tgt[b * V2_NUM_PLATES..(b + 1) * V2_NUM_PLATES], &tgt);
+        }
+
+        // Live weight responds to mass_scale changes per env
+        core.set_mass_scale(&[1.0, 1.5, 0.5]).expect("set mass_scale");
+        let ws = core.live_weight_n_all().expect("live weights");
+        let m_plates: f64 = topo.hw.plate_masses.iter().sum();
+        for (b, &s) in [1.0_f64, 1.5, 0.5].iter().enumerate() {
+            let expected = (m_plates * s + core.beam_mass_kg) * core.gravity_z.abs();
+            assert!((ws[b] - expected).abs() < 1e-9, "env {b}: got {}, exp {expected}", ws[b]);
+        }
+        assert!((core.live_weight_n().expect("env0 weight") - ws[0]).abs() < 1e-12);
     }
 }

@@ -45,6 +45,15 @@ V2_MESH_DIR = REPO_ROOT / 'assets' / 'cad' / 'meshes' / 'integrated_head_v2'
 
 __all__ = [
     'V2_MESH_DIR',
+    'V2_CASTER_RADIUS_M',
+    'V2_WHEEL_HALF_EXTENTS',
+    'V2_OVERHANG_COM_X_M',
+    'V2_TERRAIN_ANISO_MU',
+    'safe_core_gravity_z',
+    'compute_live_robot_weight_n',
+    'compute_v2_plate_inertia_diag',
+    'compute_tendon_horn_lever',
+    'compute_tendon_takeup',
     'V2SandCfg',
     'V2CohesiveSoilCfg',
     'V2MudCfg',
@@ -55,6 +64,102 @@ __all__ = [
     'V2GrassTask',
     'run_v2_4terrain_demos',
 ]
+
+
+def safe_core_gravity_z(core: Any, default_gz: float = -9.81) -> float:
+    """Safely read signed Z gravity across GPUCore and RomHyperCore/RomCore backends."""
+    fn = getattr(core, '_get_gravity_z', None)
+    if callable(fn):
+        return float(fn())
+    g_t = getattr(core, 'gravity', None)
+    if g_t is not None:
+        return float(g_t[0, 0, 2].item())
+    return float(default_gz)
+
+
+def compute_live_robot_weight_n(core: Any, strip_mass_kg: float = 0.0) -> float:
+    """Live total weight (N) for env 0 from current ``plate_masses * mass_scale``, ``strip_mass_kg``, and ``gravity_z``."""
+    g_abs = abs(safe_core_gravity_z(core))
+    m_plates = float((core.plate_masses[0] * core.mass_scale[0]).sum().item())
+    return max((m_plates + float(strip_mass_kg)) * g_abs, 1e-4)
+
+# Shared physical constants aligned 1:1 with Rust `fg-robots::serpworm_v2` & `v2_coupling.cu`
+V2_CASTER_RADIUS_M: float = 0.0079375  # CY-15A omni ball Ø15.875 mm (5/8 in)
+V2_WHEEL_HALF_EXTENTS: tuple[float, float, float] = (0.0115, 0.0095, 0.0115)  # r=11.5 mm, no upper wall plow
+# Cantilever CoM x-offsets relative to plate origin (p=0 tail, p=11 head).
+# Note: r_y=r_z=0 is a documented CAD-remeasure assumption (battery STL sits in assembly coords);
+# GPUCore keeps com_local=0 so overhang gravity torque acts solely via _apply_overhang_gravity_torques (no double-count).
+V2_OVERHANG_COM_X_M: tuple[float, float] = (0.0135, -0.0639)
+# Mechanical needle-clutch + tire bearing rolling drag for 3D deformable coupling
+# (3D MPM/DEM/root-mat already computes physical sinkage/bulldozing resistance via contact normal;
+# avoids double-counting 1D C_rr_tire and keeps mud mu_fwd/mu_lat = 0.090 < 0.25 free-rolling).
+V2_TERRAIN_ANISO_MU: dict[str, tuple[float, float, float]] = {
+    'sand':   (0.032, 0.88, 0.924),
+    'soil':   (0.042, 0.92, 1.058),
+    'mud':    (0.055, 0.58, 0.609),
+    'gravel': (0.038, 0.80, 0.880),
+    'grass':  (0.028, 0.95, 1.045),
+}
+
+
+def compute_v2_plate_inertia_diag(
+    m_plate: torch.Tensor,
+    base_inertia_diag: torch.Tensor,
+) -> torch.Tensor:
+    """Per-plate diagonal inertia ``[..., 12, 3]`` with parallel-axis shifts for p=0 & p=11 overhangs."""
+    I_scale = (m_plate / 0.28).clamp_min(1e-4)
+    I_diag = (I_scale[..., None] * base_inertia_diag.reshape(*([1] * (m_plate.ndim - 1)), 1, 3)).clone()
+    r0_sq = V2_OVERHANG_COM_X_M[0] ** 2
+    r11_sq = V2_OVERHANG_COM_X_M[1] ** 2
+    I_diag[..., 0, 1].add_(m_plate[..., 0] * r0_sq)
+    I_diag[..., 0, 2].add_(m_plate[..., 0] * r0_sq)
+    I_diag[..., 11, 1].add_(m_plate[..., 11] * r11_sq)
+    I_diag[..., 11, 2].add_(m_plate[..., 11] * r11_sq)
+    return I_diag.clamp_min(1e-6)
+
+
+def compute_tendon_horn_lever(
+    servo_rad: torch.Tensor,
+    horn_radius_m: float,
+    guide_dist_m: float,
+    *,
+    crank_mode: bool = True,
+) -> torch.Tensor:
+    """Exact nonlinear tendon horn moment arm (m), matching ``fg-solver::v2_coupling.cu``."""
+    r = float(horn_radius_m)
+    g = float(guide_dist_m)
+    chord = torch.sqrt((g * g + r * r) - (2.0 * g * r) * torch.cos(servo_rad)).clamp_min(1e-9)
+    if crank_mode:
+        return (r * g * torch.sin(servo_rad).abs() / chord).clamp_max(r)
+    alpha = math.acos(max(-1.0, min(1.0, r / max(g, 1e-9))))
+    return torch.where(servo_rad <= alpha, (r * g * torch.sin(servo_rad).abs() / chord).clamp_max(r), torch.full_like(servo_rad, r))
+
+
+def compute_tendon_takeup(
+    servo_rad: torch.Tensor,
+    horn_radius_m: float,
+    guide_dist_m: float,
+    *,
+    crank_mode: bool = True,
+    neutral_ref_rad: float = 0.0,
+) -> torch.Tensor:
+    """Exact tendon cord take-up (m) relative to ``neutral_ref_rad`` (zero preload at calibrated neutral)."""
+    r = float(horn_radius_m)
+    g = float(guide_dist_m)
+
+    def _raw_takeup(sv: torch.Tensor) -> torch.Tensor:
+        chord = torch.sqrt((g * g + r * r) - (2.0 * g * r) * torch.cos(sv)).clamp_min(1e-12)
+        if crank_mode:
+            return chord - (g - r)
+        alpha = math.acos(max(-1.0, min(1.0, r / max(g, 1e-9))))
+        tangent = math.sqrt(max(g * g - r * r, 0.0))
+        return torch.where(sv <= alpha, chord, tangent + r * (sv - alpha)) - (g - r)
+
+    out = _raw_takeup(servo_rad)
+    if abs(float(neutral_ref_rad)) > 0.0:
+        ref = torch.full_like(servo_rad, float(neutral_ref_rad))
+        out = out - _raw_takeup(ref)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +200,10 @@ def _make_v2_hardware(manifest: dict[str, Any]) -> HardwareConfig:
         min_upright_cos=0.35,
         yaw_kp_nm_rad=12.0,
         yaw_kd_nms_rad=0.15,
-        wheel_mass_kg=0.012,
+        strip_thin_shell_compat=True,
+        timoshenko_shear=True,
+        tendon_neutral_ref_rad=math.radians(90.0),  # zeroes neutral-pose preload (0 N / 0 Nm / 0 J at 90 deg)
+        wheel_mass_kg=0.0179,  # measured passive ratchet wheel mass (total weight remains 36.761631 N)
         wheel_radius_m=float(manifest.get('wheel_radius_m', 0.0115)),
     )
 
@@ -135,8 +243,6 @@ def _init_v2_rig(
         core._guides_c = core.guides.contiguous()
 
     core_steps = max(1, int(round(float(coupling_dt) / float(core_dt))))
-    if core.device.type == 'cuda' and core.plate_solver == 'fused_cuda':
-        core.capture(core_steps)
     dt_tick = float(core_steps) * float(core_dt)
     weight_n = float(-core.mass_action(core.gravity)[0, :, 2].sum().item())
 
@@ -159,6 +265,8 @@ def _init_v2_rig(
     wheel_seg_ids_t = torch.tensor(wheel_seg_ids, device=device, dtype=torch.long)
 
     seg_mid_rest = 0.5 * (core.rest[0, 0:12:2, :3] + core.rest[0, 1:12:2, :3])
+    # Preserve authentic CAD L/R wheel asymmetry relative to segment midpoint:
+    # left (+y=0.026557, z=-0.066728) vs right (-y=-0.028404, z=-0.065962) -> dy=1.847 mm, dz=0.766 mm.
     w_left_rel = torch.tensor(manifest['wheel_left_rel_seg_mid_w'], device=device, dtype=core.dtype)
     w_right_rel = torch.tensor(manifest['wheel_right_rel_seg_mid_w'], device=device, dtype=core.dtype)
     w_rel_pair = torch.stack((w_left_rel, w_right_rel), dim=0)  # [2, 3]
@@ -171,13 +279,14 @@ def _init_v2_rig(
         [[0.0, 0.0, box_z_off]] * 12, device=device, dtype=torch.float32,
     ).contiguous()
 
-    # Twin front CY-15A omni ball casters (短档 + 1 mm shim, Ø15.875 mm balls under PA12 head bracket)
+    # Twin front CY-15A omni ball casters (短档 + 1 mm shim, Ø15.875 mm spheres, r=0.0079375 m)
+    caster_r = float(manifest.get('front_caster_radius_m', V2_CASTER_RADIUS_M))
     caster_centers = manifest.get(
         'front_casters_rel_p11_m',
         [[-0.11120, +0.03000, -0.070607], [-0.11120, -0.03000, -0.070607]],
     )
     caster_bot_z = float(manifest.get('front_caster_bot_z_rel_plate_m', -0.078545))
-    front_caster_box_z = caster_bot_z + float(wheel_half_extents[2])
+    front_caster_box_z = caster_bot_z + caster_r
     front_box_off = torch.tensor(
         [
             [float(caster_centers[0][0]), float(caster_centers[0][1]), front_caster_box_z],
@@ -191,7 +300,11 @@ def _init_v2_rig(
          torch.tensor([11, 11], device=device, dtype=torch.int32)),
         dim=0,
     ).contiguous()
-    box_half_14 = torch.tensor([wheel_half_extents] * 14, device=device, dtype=torch.float32).contiguous()
+    # Equal hx=hy=hz=0.0079375 flags exact sphere SDF colliders for the twin CY-15A omni casters
+    box_half_14 = torch.tensor(
+        [wheel_half_extents] * 12 + [(caster_r, caster_r, caster_r)] * 2,
+        device=device, dtype=torch.float32,
+    ).contiguous()
     box_aniso_14 = torch.tensor(
         [aniso_mu] * 12 + [(0.015, 0.015, 0.015)] * 2, device=device, dtype=torch.float32,
     ).contiguous()
@@ -200,8 +313,27 @@ def _init_v2_rig(
     rest_wheel_bot_z = float(core.rest[0, 0, 2].item()) + float(manifest['wheel_bot_z_rel_plate_m'])
 
     plate_mass_12 = (core.plate_masses * core.mass_scale[:, None]).to(torch.float32).contiguous()
+    # Numerical virtual coupling mass (kg) for explicit MPM/DEM/Grass stability — distinct from physical wheel_mass_kg=0.0179
     wheel_virtual_mass = torch.full((batch, 12), 0.22, device=device, dtype=torch.float32)
     couple_mass_24 = torch.cat((plate_mass_12, wheel_virtual_mass), dim=1).contiguous()
+    core.plate_inertia_per_plate = compute_v2_plate_inertia_diag(core.plate_masses_base[None], core.plate_inertia_diag)[0]
+    com_off = torch.zeros((12, 3), device=device, dtype=core.dtype)
+    com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
+    com_off[11, 0] = V2_OVERHANG_COM_X_M[1]
+    core.plate_com_offsets = com_off
+    has_wh = torch.zeros((12,), device=device, dtype=torch.bool)
+    has_wh[[0, 2, 4, 6, 8, 10, 11]] = True
+    core.plate_has_wheel = has_wh
+    core.caster_plate_mask.zero_()
+    core.caster_plate_mask[11] = True
+    core.caster_radius = caster_r
+    radii_p = torch.full((12,), wheel_r, device=device, dtype=core.dtype)
+    radii_p[11] = caster_r
+    core.plate_wheel_radii = radii_p
+    if core.device.type == 'cuda' and core.plate_solver == 'fused_cuda':
+        core.capture(core_steps)
+    area_s = float(core.parameters['strip_width_m']) * float(core.parameters['strip_thickness_m'])
+    strip_mass_kg = float(core.lengths.sum().item()) * area_s * float(core.parameters['steel_density_kg_m3'])
 
     # Extreme underside sample points relative to p=11 (head) & p=0 (tail) for ground-clearance audit
     head_pts_loc = torch.tensor(
@@ -243,6 +375,7 @@ def _init_v2_rig(
         'core_steps': core_steps,
         'dt_tick': dt_tick,
         'weight_n': weight_n,
+        'strip_mass_kg': strip_mass_kg,
         'strip_nodes_np': strip_nodes_np,
         'strip_knot_ids_t': torch.tensor(strip_nodes_np[:, (0, 2, 4, 6, 8)], device=device, dtype=torch.long),
         'strip_pa_ids': torch.tensor(strip_nodes_np[:, 0], device=device, dtype=torch.long),
@@ -271,6 +404,7 @@ def _init_v2_rig(
         'grass_cap_owner': grass_cap_owner,
         'couple_mass_24': couple_mass_24,
         'wheel_radius_m': wheel_r,
+        'caster_radius_m': caster_r,
         'caster_pts_loc': torch.tensor(
             [
                 [float(caster_centers[0][0]), float(caster_centers[0][1]), caster_bot_z],
@@ -290,11 +424,11 @@ def _init_v2_rig(
     }
 
 
-def _zero_core_state(core: GPUCore) -> None:
+def _zero_core_state(core: GPUCore, neutral_rad: float = math.pi * 0.5) -> None:
     core.x.copy_(core.rest)
     core.v.zero_()
-    core.servo.zero_()
-    core.target.zero_()
+    core.servo.fill_(float(neutral_rad))
+    core.target.fill_(float(neutral_rad))
     core.yaw.zero_()
     core.spin.zero_()
     core.angle.zero_()
@@ -451,7 +585,7 @@ def _apply_n_plate_wrench_impulse(
     force_clip: float = 120.0,
     torque_clip: float = 12.0,
     max_dv_lin: float = 1.0,
-    max_dv_ang: float = 12.0,
+    max_dv_ang: float = 120.0,
     stats_out: dict[str, float] | None = None,
     stats_gpu: torch.Tensor | None = None,
 ) -> None:
@@ -465,16 +599,34 @@ def _apply_n_plate_wrench_impulse(
     tau, tau_over = _clip_vec3(tau_raw, torque_clip)
 
     m_plate = (core.plate_masses * core.mass_scale[:, None]).clamp_min(1e-4)
-    dv_lin_raw = f * ((1.0 / m_plate)[:, :, None] * dt_f)
-    dv_lin, dv_over = _clip_vec3(dv_lin_raw, max_dv_lin)
-
     R = quat_to_mat(core.x[:, :P, 3:7])
+    # Exact 6x6 spatial CoM Schur-complement impulse for plates with offset CoM (p=0, p=11):
+    # tau_c = tau - r_w x f; dv_c = f*(dt/m); dw = R*((R^T*tau_c)*dt/I_cm); dv_p = dv_c - dw x r_w.
+    key = (core.device, core.dtype)
+    r_ends = _OVERHANG_CONST_CACHE.get(key)
+    if r_ends is None:
+        r_ends = torch.tensor(
+            [[V2_OVERHANG_COM_X_M[0], 0.0, 0.0], [V2_OVERHANG_COM_X_M[1], 0.0, 0.0]],
+            device=core.device, dtype=core.dtype,
+        )
+        _OVERHANG_CONST_CACHE[key] = r_ends
+    r_loc_all = torch.zeros((P, 3), device=core.device, dtype=core.dtype)
+    if P >= 12:
+        r_loc_all[0] = r_ends[0]
+        r_loc_all[11] = r_ends[1]
+    r_w = (R @ r_loc_all[None, :, :, None])[..., 0]
+    tau_c = tau - torch.cross(r_w, f, dim=-1)
+
     I_scale = (m_plate / 0.28).clamp_min(1e-4)
-    inv_I_diag = 1.0 / (I_scale[:, :, None] * core.plate_inertia_diag[None, None, :]).clamp_min(1e-6)
-    tau_loc = (R.transpose(-1, -2) @ tau[..., None])[..., 0]
-    dw_loc = tau_loc * (inv_I_diag * dt_f)
+    I_cm_diag = (I_scale[:, :, None] * core.plate_inertia_diag[None, None, :]).clamp_min(1e-6)
+    tau_c_loc = (R.transpose(-1, -2) @ tau_c[..., None])[..., 0]
+    dw_loc = tau_c_loc * (dt_f / I_cm_diag)
     dv_ang_raw = (R @ dw_loc[..., None])[..., 0]
     dv_ang, dw_over = _clip_vec3(dv_ang_raw, max_dv_ang)
+
+    dv_c_raw = f * ((1.0 / m_plate)[:, :, None] * dt_f)
+    dv_c, dv_over = _clip_vec3(dv_c_raw, max_dv_lin)
+    dv_lin = dv_c - torch.cross(dv_ang, r_w, dim=-1)
 
     if stats_gpu is not None:
         raw_imp = f_raw * dt_f
@@ -508,33 +660,15 @@ def _apply_n_plate_wrench_impulse(
 
 
 def _apply_overhang_gravity_torques(core: GPUCore, dt_c: float) -> None:
-    """Apply authentic CAD cantilevered gravity moments on head (p=11) & tail (p=0)."""
-    dt_f = float(dt_c)
-    m_plate = (core.plate_masses * core.mass_scale[:, None]).clamp_min(1e-4)
-    I_scale = (m_plate / 0.28).clamp_min(1e-4)
-    inv_I_diag = 1.0 / (I_scale[:, :, None] * core.plate_inertia_diag[None, None, :]).clamp_min(1e-6)
+    """No-op for uniform gravity on offset-CoM rigid plates (exact free fall gives ``alpha == 0``).
 
-    key = (core.device, core.dtype)
-    consts = _OVERHANG_CONST_CACHE.get(key)
-    if consts is None:
-        r_loc = torch.tensor(
-            [[0.0135, 0.0, 0.0], [-0.0639, 0.0, 0.0]], device=core.device, dtype=core.dtype,
-        )
-        g_w = torch.tensor([0.0, 0.0, -9.81], device=core.device, dtype=core.dtype).view(1, 1, 3)
-        consts = (r_loc, g_w)
-        _OVERHANG_CONST_CACHE[key] = consts
-    r_loc, g_w_base = consts
-
-    R_ends = quat_to_mat(core.x[:, (0, 11), 3:7])  # [B, 2, 3, 3]
-    r_w = (R_ends @ r_loc[None, :, :, None])[..., 0]
-    g_w = g_w_base.expand_as(r_w)
-    f_g = m_plate[:, (0, 11), None] * g_w
-    tau_w = torch.cross(r_w, f_g, dim=-1)
-    tau_loc = (R_ends.transpose(-1, -2) @ tau_w[..., None])[..., 0]
-    dw_loc = tau_loc * (inv_I_diag[:, (0, 11), :] * dt_f)
-    dv_ang, _ = _clip_vec3((R_ends @ dw_loc[..., None])[..., 0], 12.0)
-    core.v[:, 0, 3:6].add_(dv_ang[:, 0])
-    core.v[:, 11, 3:6].add_(dv_ang[:, 1])
+    With the full 6x6 spatial inertia ``M = [[mI, -m[r]x], [m[r]x, I_o]]`` inside ``GPUCore.plate_mass()``
+    and the Schur-complement CoM impulse in ``_apply_n_plate_wrench_impulse``, uniform gravity yields
+    ``a_p = g, alpha = 0`` in free fall and exact cantilever moments ``r x F`` when supported.
+    Retained as a safe public symbol for backward compatibility with callers and tests.
+    """
+    _ = (safe_core_gravity_z(core), float(dt_c))
+    return
 
 
 def _apply_bed_floor_contact(
@@ -644,7 +778,7 @@ def _apply_bed_floor_contact(
     if has_hit:
         _apply_n_plate_wrench_impulse(
             core, w_floor, dt_f,
-            force_clip=160.0, torque_clip=16.0, max_dv_lin=1.0, max_dv_ang=12.0,
+            force_clip=160.0, torque_clip=16.0, max_dv_lin=1.0, max_dv_ang=120.0,
         )
 
 
@@ -661,8 +795,17 @@ def _compute_v2_gait_with_heading(
     rope_phase_deg: float,
     heading_kp_y: float,
     heading_kp_psi: float,
+    *,
+    dt_tick: float | None = None,
+    apply_servo_filter: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """6-segment 60 deg peristaltic gait + front yaw heading controller."""
+    """6-segment 60 deg peristaltic gait + front yaw heading controller.
+
+    When ``apply_servo_filter=True`` and ``dt_tick`` is provided, applies the same
+    first-order exponential filter and slew-rate cap as ``_V2RLPolicyController._step_actuator``
+    relative to ``core.target`` / ``core.yaw``; defaults to raw sinusoidal commands for
+    open-loop compatibility.
+    """
     B = core.batch
     dev = core.device
     t_gait = max(0.0, float(sim_time_s) - float(settle_s))
@@ -696,6 +839,17 @@ def _compute_v2_gait_with_heading(
         psi = torch.atan2(dy_ht, dx_ht)
         steer = (heading_kp_y * y_err + heading_kp_psi * psi).clamp(-0.08, 0.08)
         yw = yw + steer[:, None]
+    if apply_servo_filter and dt_tick is not None:
+        dt_f = max(float(dt_tick), 1e-6)
+        g_s = 1.0 - math.exp(-dt_f / max(float(hw.servo_filter_tau_s), 1e-4))
+        s_cap = max(float(hw.servo_slew_rad_s), 1e-3) * dt_f
+        g_y = 1.0 - math.exp(-dt_f / max(float(hw.yaw_filter_tau_s), 1e-4))
+        y_cap = max(float(hw.yaw_slew_rad_s), 1e-3) * dt_f
+        ten_lo = math.radians(max(float(hw.servo_min_deg), 4.0))
+        ten_hi = math.radians(min(float(hw.servo_max_deg), 176.0))
+        yaw_lim = math.radians(float(hw.yaw_hard_limit_deg))
+        tgt = (core.target + (g_s * (tgt - core.target)).clamp(-s_cap, s_cap)).clamp(ten_lo, ten_hi)
+        yw = (core.yaw + (g_y * (yw - core.yaw)).clamp(-y_cap, y_cap)).clamp(-yaw_lim, yaw_lim)
     return tgt, yw
 
 
@@ -985,8 +1139,14 @@ class _WorkTracker:
     def __init__(self, core: GPUCore) -> None:
         self.prev_sv = core.servo[0].clone()
         self.prev_yw = self._actual_yaw(core).clone()
+        self._horn_r = float(getattr(core, 'horn_radius', 0.0250))
+        self._guide_d = float(getattr(core, 'guide_dist', 0.0360))
+        self._crank_mode = bool(getattr(core, 'tendon_crank_mode', True))
+        self._neutral_ref_rad = float(getattr(core, 'tendon_neutral_ref_rad', 0.0))
         self._work_tendon_t = torch.zeros((), device=core.device, dtype=torch.float64)
         self._work_yaw_t = torch.zeros((), device=core.device, dtype=torch.float64)
+        self._work_yaw_pos_t = torch.zeros((), device=core.device, dtype=torch.float64)
+        self._work_yaw_diss_t = torch.zeros((), device=core.device, dtype=torch.float64)
         self.active_s = 0.0
 
     @property
@@ -1002,33 +1162,53 @@ class _WorkTracker:
         self.prev_yw.copy_(self._actual_yaw(core))
         self._work_tendon_t.zero_()
         self._work_yaw_t.zero_()
+        self._work_yaw_pos_t.zero_()
+        self._work_yaw_diss_t.zero_()
         self.active_s = 0.0
 
     def accumulate(self, core: GPUCore, dt_tick: float, active: bool) -> None:
         cur_yw = self._actual_yaw(core)
         if active:
-            d_sv = (core.servo[0] - self.prev_sv).abs()
-            d_yw = (cur_yw - self.prev_yw).abs()
+            # Exact tendon chord take-up work: T * max(takeup(q_new) - takeup(q_old), 0.0)
+            tu_new = compute_tendon_takeup(
+                core.servo[0], self._horn_r, self._guide_d,
+                crank_mode=self._crank_mode, neutral_ref_rad=self._neutral_ref_rad,
+            )
+            tu_old = compute_tendon_takeup(
+                self.prev_sv, self._horn_r, self._guide_d,
+                crank_mode=self._crank_mode, neutral_ref_rad=self._neutral_ref_rad,
+            )
+            d_tu = (tu_new - tu_old).clamp_min(0.0)
             ten_sum = core.tension[0].reshape(12, 2).sum(dim=-1)
-            self._work_tendon_t.add_((ten_sum * d_sv * 0.0235).sum())
-            self._work_yaw_t.add_((core.last_yaw_torque[0].abs() * d_yw).sum())
+            self._work_tendon_t.add_((ten_sum * d_tu).sum())
+            # Signed yaw work separating positive motor work and dissipated braking
+            d_yw = torch.atan2(torch.sin(cur_yw - self.prev_yw), torch.cos(cur_yw - self.prev_yw))
+            w_yw = core.last_yaw_torque[0] * d_yw
+            self._work_yaw_t.add_(w_yw.sum())
+            self._work_yaw_pos_t.add_(w_yw.clamp_min(0.0).sum())
+            self._work_yaw_diss_t.add_((-w_yw).clamp_min(0.0).sum())
             self.active_s += float(dt_tick)
         self.prev_sv.copy_(core.servo[0])
         self.prev_yw.copy_(cur_yw)
 
     def metrics(self, weight_n: float, dist_m: float, control_mode: str) -> dict[str, Any]:
-        work_ten, work_yaw = float(self._work_tendon_t.item()), float(self._work_yaw_t.item())
-        work_tot = work_ten + work_yaw
+        work_ten = float(self._work_tendon_t.item())
+        work_yaw = float(self._work_yaw_t.item())
+        work_yaw_pos = float(self._work_yaw_pos_t.item())
+        work_yaw_diss = float(self._work_yaw_diss_t.item())
+        work_tot = work_ten + work_yaw_pos
         denom = max(float(weight_n) * max(float(dist_m), 0.05), 1e-4)
         return {
             'control_mode': str(control_mode),
             'work_tendon_j': work_ten,
             'work_yaw_j': work_yaw,
+            'work_yaw_pos_j': work_yaw_pos,
+            'work_yaw_diss_j': work_yaw_diss,
             'work_total_j': float(work_tot),
             'mean_power_w': float(work_tot / max(self.active_s, 1e-4)),
             'cot': float(work_tot / denom),
             'cot_tendon': float(work_ten / denom),
-            'cot_yaw': float(work_yaw / denom),
+            'cot_yaw': float(work_yaw_pos / denom),
         }
 
 
@@ -1088,9 +1268,9 @@ class V2SandCfg:
     sdf_mu: float = 0.90
     body_k: float | None = 180.0
     body_c: float | None = 1.6
-    wheel_half_extents: tuple[float, float, float] = (0.0205, 0.0145, 0.0340)
-    aniso_mu: tuple[float, float, float] = (0.005, 1.0, 0.95)
-    strip_capsule_radius_m: float = 0.004
+    wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
+    aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['sand']
+    strip_capsule_radius_m: float = 0.0015
     strip_mu: float = 0.025
     rope_amp_deg: float = 54.0
     yaw_amp_deg: float = 14.0
@@ -1104,6 +1284,7 @@ class V2SandCfg:
     mesh_hf_ny: int = 124
     loose_grain_count: int = 16000
     settle_mpm_ticks: int = 32
+    apply_servo_filter: bool = False
     device: str = 'cuda'
 
     def __post_init__(self) -> None:
@@ -1129,8 +1310,8 @@ class V2CohesiveSoilCfg(V2SandCfg):
     sdf_mu: float = 0.95
     body_k: float | None = 160.0
     body_c: float | None = 1.4
-    wheel_half_extents: tuple[float, float, float] = (0.0165, 0.0120, 0.0340)
-    aniso_mu: tuple[float, float, float] = (0.006, 1.0, 0.95)
+    wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
+    aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['soil']
     strip_mu: float = 0.03
     settle_mpm_ticks: int = 42
 
@@ -1151,8 +1332,8 @@ class V2MudCfg(V2SandCfg):
     sdf_mu: float = 0.85
     body_k: float | None = 140.0
     body_c: float | None = 1.8
-    wheel_half_extents: tuple[float, float, float] = (0.0185, 0.0135, 0.0340)
-    aniso_mu: tuple[float, float, float] = (0.015, 0.70, 0.64)
+    wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
+    aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['mud']
     strip_mu: float = 0.055
     settle_mpm_ticks: int = 44
 
@@ -1302,6 +1483,8 @@ class V2SandSoilTask:
                     self.sim_time_s, c.settle_s, c.ramp_s,
                     c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
                     c.heading_kp_y, c.heading_kp_psi,
+                    dt_tick=self._dt_tick,
+                    apply_servo_filter=bool(c.apply_servo_filter),
                 )
                 self.core.target.copy_(tgt)
                 self.core.yaw.copy_(yw)
@@ -1324,7 +1507,7 @@ class V2SandSoilTask:
 
             _apply_n_plate_wrench_impulse(
                 self.core, w_12, self._dt_tick,
-                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=12.0,
+                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=120.0,
                 stats_gpu=self._clamp_stats_gpu,
             )
             _apply_bed_floor_contact(self.core, rig, w_poses, float(c.z_bottom), self._dt_tick)
@@ -1374,6 +1557,8 @@ class V2SandSoilTask:
         self._fz_trace = fz_arr.tolist()
         mean_fz = float(fz_arr.mean()) if fz_arr.size > 0 else 0.0
         dist_m = float((self._init_mean_x[0] - self.core.x[0, :12, 0].mean()).item())
+        live_weight_n = compute_live_robot_weight_n(self.core, self._rig['strip_mass_kg'])
+        self.robot_weight_n = live_weight_n
         self.update_clearance_sample()
         return {
             'robot_model': 'integrated_head_v2',
@@ -1383,10 +1568,10 @@ class V2SandSoilTask:
             'num_plates': 12,
             'n_particles': int(self.mpm.N),
             'duration_s': float(self.sim_time_s),
-            'robot_weight_n': float(self.robot_weight_n),
+            'robot_weight_n': float(live_weight_n),
             'mean_total_fz_n': mean_fz,
             'fz_std_n': float(fz_arr.std()) if fz_arr.size > 0 else 0.0,
-            'fz_rel_err': abs(mean_fz - self.robot_weight_n) / max(self.robot_weight_n, 1e-6),
+            'fz_rel_err': abs(mean_fz - live_weight_n) / max(live_weight_n, 1e-6),
             'forward_distance_m': dist_m,
             'mean_up_z': float(self._up_z_sum_t.item()) / max(1, self._up_z_count),
             'mean_y_mm': float(self.core.x[0, :12, 1].mean().item() * 1000.0),
@@ -1396,7 +1581,7 @@ class V2SandSoilTask:
             'clamp_stats': _flush_clamp_stats(self._clamp_stats_gpu),
             'finite': bool(self.mpm.check_finite() and torch.isfinite(self.core.x).all().item()),
             **self._work_tracker.metrics(
-                self.robot_weight_n,
+                live_weight_n,
                 dist_m,
                 'rl_min_cot' if self.policy_ctrl is not None else 'open_loop',
             ),
@@ -1486,10 +1671,10 @@ class V2GravelCfg:
     dem_substeps: int = 18
     bed_x_range: tuple[float, float] = (-2.55, 0.30)
     bed_y_range: tuple[float, float] = (-0.42, 0.42)
-    bed_z_bottom: float = -0.023
-    n_layers: int = 2
+    bed_z_bottom: float = -0.0365
+    n_layers: int = 3
     xy_spacing_m: float = 0.0168
-    z_spacing_m: float = 0.0138
+    z_spacing_m: float = 0.0132
     radius_range_m: tuple[float, float] = (0.0062, 0.0082)
     density: float = 2600.0
     youngs_modulus: float = 2.4e6
@@ -1504,9 +1689,9 @@ class V2GravelCfg:
     body_k: float | None = 3000.0
     body_c: float | None = 24.0
     strip_mu: float = 0.03
-    wheel_half_extents: tuple[float, float, float] = (0.0210, 0.0145, 0.0360)
-    aniso_mu: tuple[float, float, float] = (0.008, 1.0, 0.95)
-    strip_capsule_radius_m: float = 0.004
+    wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
+    aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['gravel']
+    strip_capsule_radius_m: float = 0.0015
     rope_amp_deg: float = 54.0
     yaw_amp_deg: float = 12.0
     heading_kp_y: float = 1.6
@@ -1516,6 +1701,7 @@ class V2GravelCfg:
     settle_s: float = 0.14
     ramp_s: float = 0.28
     settle_dem_ticks: int = 200
+    apply_servo_filter: bool = False
     seed: int = 2039
     device: str = 'cuda'
 
@@ -1672,6 +1858,8 @@ class V2GravelTask:
                     self.sim_time_s, c.settle_s, c.ramp_s,
                     c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
                     c.heading_kp_y, c.heading_kp_psi,
+                    dt_tick=self._dt_tick,
+                    apply_servo_filter=bool(c.apply_servo_filter),
                 )
                 self.core.target.copy_(tgt)
                 self.core.yaw.copy_(yw)
@@ -1693,7 +1881,7 @@ class V2GravelTask:
 
             _apply_n_plate_wrench_impulse(
                 self.core, w_12, self._dt_tick,
-                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=12.0,
+                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=120.0,
                 stats_gpu=self._clamp_stats_gpu,
             )
             _apply_bed_floor_contact(self.core, rig, w_poses, float(c.bed_z_bottom), self._dt_tick)
@@ -1718,6 +1906,8 @@ class V2GravelTask:
         self._fz_trace = fz_arr.tolist()
         mean_fz = float(fz_arr.mean()) if fz_arr.size > 0 else 0.0
         dist_m = float((self._init_mean_x[0] - self.core.x[0, :12, 0].mean()).item())
+        live_weight_n = compute_live_robot_weight_n(self.core, self._rig['strip_mass_kg'])
+        self.robot_weight_n = live_weight_n
         self.update_clearance_sample()
         return {
             'robot_model': 'integrated_head_v2',
@@ -1727,10 +1917,10 @@ class V2GravelTask:
             'num_plates': 12,
             'n_stones': int(self.dem.N),
             'duration_s': float(self.sim_time_s),
-            'robot_weight_n': float(self.robot_weight_n),
+            'robot_weight_n': float(live_weight_n),
             'mean_total_fz_n': mean_fz,
             'fz_std_n': float(fz_arr.std()) if fz_arr.size > 0 else 0.0,
-            'fz_rel_err': abs(mean_fz - self.robot_weight_n) / max(self.robot_weight_n, 1e-6),
+            'fz_rel_err': abs(mean_fz - live_weight_n) / max(live_weight_n, 1e-6),
             'forward_distance_m': dist_m,
             'mean_up_z': float(self._up_z_sum_t.item()) / max(1, self._up_z_count),
             'mean_y_mm': float(self.core.x[0, :12, 1].mean().item() * 1000.0),
@@ -1741,7 +1931,7 @@ class V2GravelTask:
             'clamp_stats': _flush_clamp_stats(self._clamp_stats_gpu),
             'finite': bool(self.dem.check_finite() and torch.isfinite(self.core.x).all().item()),
             **self._work_tracker.metrics(
-                self.robot_weight_n,
+                live_weight_n,
                 dist_m,
                 'rl_min_cot' if self.policy_ctrl is not None else 'open_loop',
             ),
@@ -1839,9 +2029,9 @@ class V2GrassCfg:
     soil_damp: float = 3.2e4
     mu_stem: float = 0.44
     strip_mu: float = 0.04
-    wheel_half_extents: tuple[float, float, float] = (0.0220, 0.0160, 0.0360)
-    aniso_mu: tuple[float, float, float] = (0.010, 0.96, 0.92)
-    strip_capsule_radius_m: float = 0.004
+    wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
+    aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['grass']
+    strip_capsule_radius_m: float = 0.0015
     rope_amp_deg: float = 54.0
     yaw_amp_deg: float = 15.0
     heading_kp_y: float = 1.6
@@ -1850,6 +2040,7 @@ class V2GrassCfg:
     rope_phase_deg: float = 60.0
     settle_s: float = 0.14
     ramp_s: float = 0.28
+    apply_servo_filter: bool = False
     seed: int = 2026
     device: str = 'cuda'
 
@@ -1970,6 +2161,8 @@ class V2GrassTask:
                     self.sim_time_s, c.settle_s, c.ramp_s,
                     c.rope_amp_deg, c.yaw_amp_deg, c.period_s, c.rope_phase_deg,
                     c.heading_kp_y, c.heading_kp_psi,
+                    dt_tick=self._dt_tick,
+                    apply_servo_filter=bool(c.apply_servo_filter),
                 )
                 self.core.target.copy_(tgt)
                 self.core.yaw.copy_(yw)
@@ -1992,7 +2185,7 @@ class V2GrassTask:
 
             _apply_n_plate_wrench_impulse(
                 self.core, w_12, self._dt_tick,
-                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=12.0,
+                force_clip=120.0, torque_clip=12.0, max_dv_lin=1.0, max_dv_ang=120.0,
                 stats_gpu=self._clamp_stats_gpu,
             )
             _apply_bed_floor_contact(self.core, rig, w_poses, float(c.soil_z0) - 0.035, self._dt_tick)
@@ -2032,6 +2225,8 @@ class V2GrassTask:
         self._fz_trace = fz_arr.tolist()
         mean_fz = float(fz_arr.mean()) if fz_arr.size > 0 else 0.0
         dist_m = float((self._init_mean_x[0] - self.core.x[0, :12, 0].mean()).item())
+        live_weight_n = compute_live_robot_weight_n(self.core, self._rig['strip_mass_kg'])
+        self.robot_weight_n = live_weight_n
         self.update_clearance_sample()
         return {
             'robot_model': 'integrated_head_v2',
@@ -2041,10 +2236,10 @@ class V2GrassTask:
             'num_plates': 12,
             'n_blades': int(self.grass.N),
             'duration_s': float(self.sim_time_s),
-            'robot_weight_n': float(self.robot_weight_n),
+            'robot_weight_n': float(live_weight_n),
             'mean_total_fz_n': mean_fz,
             'fz_std_n': float(fz_arr.std()) if fz_arr.size > 0 else 0.0,
-            'fz_rel_err': abs(mean_fz - self.robot_weight_n) / max(self.robot_weight_n, 1e-6),
+            'fz_rel_err': abs(mean_fz - live_weight_n) / max(live_weight_n, 1e-6),
             'forward_distance_m': dist_m,
             'mean_up_z': float(self._up_z_sum_t.item()) / max(1, self._up_z_count),
             'mean_y_mm': float(self.core.x[0, :12, 1].mean().item() * 1000.0),
@@ -2055,7 +2250,7 @@ class V2GrassTask:
             'clamp_stats': _flush_clamp_stats(self._clamp_stats_gpu),
             'finite': bool(self.grass.check_finite() and torch.isfinite(self.core.x).all().item()),
             **self._work_tracker.metrics(
-                self.robot_weight_n,
+                live_weight_n,
                 dist_m,
                 'rl_min_cot' if self.policy_ctrl is not None else 'open_loop',
             ),

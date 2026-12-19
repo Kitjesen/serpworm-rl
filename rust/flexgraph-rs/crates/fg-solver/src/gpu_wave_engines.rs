@@ -13,11 +13,13 @@
 //!   (`wave_cosserat_mega.cu`) + CUDA Graph replay.
 
 use crate::nvrtc_driver::{
-    CudaEvent, CudaFunction, CudaGraphExec, CudaModule, CudaStream, NvrtcCudaRuntime,
+    CudaDeviceBuf, CudaEvent, CudaFunction, CudaGraphExec, CudaModule, CudaStream,
+    NvrtcCudaRuntime,
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const WAVE_CCD_TOI_SRC: &str = include_str!("../kernels/wave_ccd_toi.cu");
 pub const WAVE_TERRAMECH_SRC: &str = include_str!("../kernels/wave_terramech.cu");
@@ -1727,11 +1729,11 @@ pub struct FgTerramechGpuStepParams {
 struct TerramechGraphKey {
     ints: [i32; 15],
     bits: [u64; 30],
-    ptrs: [u64; 17],
+    ptrs: [u64; 18],
 }
 
 impl TerramechGraphKey {
-    fn from_params(p: &FgTerramechGpuStepParams) -> Self {
+    fn from_params(p: &FgTerramechGpuStepParams, rut_targets_ptr: u64) -> Self {
         Self {
             ints: [
                 p.batch,
@@ -1800,6 +1802,7 @@ impl TerramechGraphKey {
                 p.out_fn,
                 p.out_tau,
                 p.out_active,
+                rut_targets_ptr,
             ],
         }
     }
@@ -1810,13 +1813,17 @@ pub struct RustDeformableTerrainGpu {
     rt: NvrtcCudaRuntime,
     _module: CudaModule,
     fn_contact: CudaFunction,
+    fn_update_terrain: CudaFunction,
     fn_avalanche: CudaFunction,
     stream: CudaStream,
     ev_in: CudaEvent,
     ev_out: CudaEvent,
     is_fp64: bool,
+    d_rut_targets: Option<(usize, CudaDeviceBuf)>,
+    avalanche_parity: AtomicU32,
     cached_key: Option<TerramechGraphKey>,
-    cached_graph: Option<CudaGraphExec>,
+    cached_graph_fwd: Option<CudaGraphExec>,
+    cached_graph_rev: Option<CudaGraphExec>,
 }
 
 impl RustDeformableTerrainGpu {
@@ -1836,6 +1843,7 @@ impl RustDeformableTerrainGpu {
         let module = rt.load_module(&art.binary)?;
         Ok(Self {
             fn_contact: module.get_function("terramech_contact_kernel")?,
+            fn_update_terrain: module.get_function("terramech_update_terrain_kernel")?,
             fn_avalanche: module.get_function("terramech_avalanche_kernel")?,
             stream: rt.create_stream()?,
             ev_in: rt.create_event()?,
@@ -1843,8 +1851,11 @@ impl RustDeformableTerrainGpu {
             rt,
             _module: module,
             is_fp64,
+            d_rut_targets: None,
+            avalanche_parity: AtomicU32::new(0),
             cached_key: None,
-            cached_graph: None,
+            cached_graph_fwd: None,
+            cached_graph_rev: None,
         })
     }
 
@@ -1860,13 +1871,42 @@ impl RustDeformableTerrainGpu {
 
     #[inline]
     pub fn invalidate_graph(&mut self) {
-        self.cached_graph = None;
+        self.cached_graph_fwd = None;
+        self.cached_graph_rev = None;
         self.cached_key = None;
+    }
+
+    fn ensure_rut_targets_buf(&mut self, p: &FgTerramechGpuStepParams) -> Result<u64, String> {
+        if p.update_terrain == 0 || p.batch <= 0 || p.m_contacts <= 0 {
+            return Ok(0);
+        }
+        let total = (p.batch as usize)
+            .checked_mul(p.m_contacts as usize)
+            .ok_or_else(|| "terramech contact buffer count overflow".to_string())?;
+        let need_alloc = match &self.d_rut_targets {
+            Some((cap, _)) => *cap < total,
+            None => true,
+        };
+        if need_alloc {
+            let elem_bytes = if self.is_fp64 {
+                std::mem::size_of::<f64>()
+            } else {
+                std::mem::size_of::<f32>()
+            };
+            let nbytes = total
+                .checked_mul(elem_bytes)
+                .ok_or_else(|| "terramech rut_targets byte size overflow".to_string())?;
+            let buf = self.rt.alloc_zeros(nbytes)?;
+            self.d_rut_targets = Some((total, buf));
+            self.invalidate_graph();
+        }
+        Ok(self.d_rut_targets.as_ref().unwrap().1.device_ptr())
     }
 
     unsafe fn launch_contact(
         &self,
         p: &FgTerramechGpuStepParams,
+        rut_targets_ptr: u64,
         stream: *mut c_void,
     ) -> Result<(), String> {
         let total = (p.batch as usize).saturating_mul(p.m_contacts as usize);
@@ -1935,8 +1975,9 @@ impl RustDeformableTerrainGpu {
         let mut p_ofn = p.out_fn;
         let mut p_ot = p.out_tau;
         let mut p_oa = p.out_active;
+        let mut p_rt = rut_targets_ptr;
 
-        let mut args: [*mut c_void; 59] = [
+        let mut args: [*mut c_void; 60] = [
             (&mut b as *mut i32).cast(),
             (&mut m as *mut i32).cast(),
             (&mut nx as *mut i32).cast(),
@@ -1996,9 +2037,72 @@ impl RustDeformableTerrainGpu {
             (&mut p_ofn as *mut u64).cast(),
             (&mut p_ot as *mut u64).cast(),
             (&mut p_oa as *mut u64).cast(),
+            (&mut p_rt as *mut u64).cast(),
         ];
         self.rt.launch_kernel(
             self.fn_contact,
+            grid_1d(total),
+            [BLOCK_THREADS, 1, 1],
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    unsafe fn launch_update_terrain(
+        &self,
+        p: &FgTerramechGpuStepParams,
+        rut_targets_ptr: u64,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if p.update_terrain == 0 || p.batch <= 0 || p.m_contacts <= 0 || rut_targets_ptr == 0 {
+            return Ok(());
+        }
+        let total = (p.batch as usize).saturating_mul(p.m_contacts as usize);
+        let is64 = self.is_fp64;
+        let mut b = p.batch;
+        let mut m = p.m_contacts;
+        let mut nx = p.nx;
+        let mut ny = p.ny;
+        let mut hra = p.has_r_arr;
+        let mut rb = p.r_batched;
+        let mut x0 = ScalarArg::from_f64(p.x0, is64);
+        let mut x1 = ScalarArg::from_f64(p.x1, is64);
+        let mut y0 = ScalarArg::from_f64(p.y0, is64);
+        let mut y1 = ScalarArg::from_f64(p.y1, is64);
+        let mut dx = ScalarArg::from_f64(p.dx, is64);
+        let mut dy = ScalarArg::from_f64(p.dy, is64);
+        let mut r_sc = ScalarArg::from_f64(p.r_scalar, is64);
+        let mut rim_f = ScalarArg::from_f64(p.rim_fraction, is64);
+        let mut p_pos = p.pos_w;
+        let mut p_ra = p.r_arr;
+        let mut p_rt = rut_targets_ptr;
+        let mut p_rut = p.rut_grid;
+        let mut p_rim = p.rim_grid;
+
+        let mut args: [*mut c_void; 19] = [
+            (&mut b as *mut i32).cast(),
+            (&mut m as *mut i32).cast(),
+            (&mut nx as *mut i32).cast(),
+            (&mut ny as *mut i32).cast(),
+            (&mut hra as *mut i32).cast(),
+            (&mut rb as *mut i32).cast(),
+            x0.as_mut_ptr(),
+            x1.as_mut_ptr(),
+            y0.as_mut_ptr(),
+            y1.as_mut_ptr(),
+            dx.as_mut_ptr(),
+            dy.as_mut_ptr(),
+            r_sc.as_mut_ptr(),
+            rim_f.as_mut_ptr(),
+            (&mut p_pos as *mut u64).cast(),
+            (&mut p_ra as *mut u64).cast(),
+            (&mut p_rt as *mut u64).cast(),
+            (&mut p_rut as *mut u64).cast(),
+            (&mut p_rim as *mut u64).cast(),
+        ];
+        self.rt.launch_kernel(
+            self.fn_update_terrain,
             grid_1d(total),
             [BLOCK_THREADS, 1, 1],
             0,
@@ -2011,6 +2115,7 @@ impl RustDeformableTerrainGpu {
         &self,
         p: &FgTerramechGpuStepParams,
         iters: i32,
+        start_parity: u32,
         stream: *mut c_void,
     ) -> Result<(), String> {
         if iters <= 0 || p.batch <= 0 || p.nx < 2 || p.ny < 2 {
@@ -2031,7 +2136,7 @@ impl RustDeformableTerrainGpu {
             (7, (p.nx - 1) / 2, ny_m1, d_diag * tan_phi_s),
         ];
         for it in 0..iters {
-            let rev = (it & 1) != 0;
+            let rev = (((start_parity as i32) + it) & 1) != 0;
             for k in 0..8 {
                 let (pid, npx, npy, ds_tp) = if rev { passes[7 - k] } else { passes[k] };
                 let n_tot = (p.batch as usize)
@@ -2083,7 +2188,8 @@ impl RustDeformableTerrainGpu {
         Ok(())
     }
 
-    /// Capture (on first call or param/ptr change) and replay `n_steps` via CUDA Graph.
+    /// Capture (on first call or param/ptr change) and replay `n_steps` via CUDA Graph,
+    /// maintaining persistent alternating forward/reverse checkerboard avalanche parity across calls.
     ///
     /// # Safety
     /// All nonzero device pointers in `p` must remain valid and allocated across replays.
@@ -2097,17 +2203,34 @@ impl RustDeformableTerrainGpu {
         if n_steps == 0 || p.batch == 0 || (p.m_contacts == 0 && p.avalanche_iters == 0) {
             return Ok(());
         }
-        let key = TerramechGraphKey::from_params(p);
-        if self.cached_key != Some(key) || self.cached_graph.is_none() {
-            self.cached_graph = None;
-            self.cached_key = None;
+        let rut_targets_ptr = self.ensure_rut_targets_buf(p)?;
+        let key = TerramechGraphKey::from_params(p, rut_targets_ptr);
+        if self.cached_key != Some(key) {
+            self.invalidate_graph();
+            self.cached_key = Some(key);
+        }
+        let start_parity = self.avalanche_parity.load(Ordering::Relaxed) & 1;
+        let odd_av = (p.avalanche_iters & 1) != 0;
+        let need_fwd = start_parity == 0 || (odd_av && n_steps >= 2);
+        let need_rev = start_parity == 1 || (odd_av && n_steps >= 2);
+
+        if need_fwd && self.cached_graph_fwd.is_none() {
             let graph = self.rt.capture_graph(&self.stream, || {
-                self.launch_contact(p, self.stream.raw())?;
-                self.launch_avalanche_iters(p, p.avalanche_iters, self.stream.raw())?;
+                self.launch_contact(p, rut_targets_ptr, self.stream.raw())?;
+                self.launch_update_terrain(p, rut_targets_ptr, self.stream.raw())?;
+                self.launch_avalanche_iters(p, p.avalanche_iters, 0, self.stream.raw())?;
                 Ok(())
             })?;
-            self.cached_graph = Some(graph);
-            self.cached_key = Some(key);
+            self.cached_graph_fwd = Some(graph);
+        }
+        if need_rev && self.cached_graph_rev.is_none() {
+            let graph = self.rt.capture_graph(&self.stream, || {
+                self.launch_contact(p, rut_targets_ptr, self.stream.raw())?;
+                self.launch_update_terrain(p, rut_targets_ptr, self.stream.raw())?;
+                self.launch_avalanche_iters(p, p.avalanche_iters, 1, self.stream.raw())?;
+                Ok(())
+            })?;
+            self.cached_graph_rev = Some(graph);
         }
         let handoff = StreamHandoff::begin(
             &self.rt,
@@ -2116,14 +2239,23 @@ impl RustDeformableTerrainGpu {
             &self.ev_out,
             caller_stream,
         )?;
-        let graph = self.cached_graph.as_ref().unwrap();
+        let mut parity = start_parity;
+        let step_av = p.avalanche_iters.max(0) as u32;
         for _ in 0..n_steps {
+            let graph = if parity == 0 {
+                self.cached_graph_fwd.as_ref().unwrap()
+            } else {
+                self.cached_graph_rev.as_ref().unwrap()
+            };
             self.rt.launch_graph(graph, self.stream.raw())?;
+            parity = (parity + step_av) & 1;
         }
+        self.avalanche_parity.store(parity, Ordering::Relaxed);
         handoff.finish()
     }
 
-    /// Execute standalone angle-of-repose avalanche relaxation without contact evaluation.
+    /// Execute standalone angle-of-repose avalanche relaxation without contact evaluation,
+    /// advancing the persistent checkerboard scan parity across calls.
     ///
     /// # Safety
     /// `p.base_h`, `p.rut_grid`, and `p.rim_grid` must be valid device pointers.
@@ -2147,7 +2279,10 @@ impl RustDeformableTerrainGpu {
             &self.ev_out,
             caller_stream,
         )?;
-        self.launch_avalanche_iters(p, n_iters, self.stream.raw())?;
+        let start_parity = self.avalanche_parity.load(Ordering::Relaxed) & 1;
+        self.launch_avalanche_iters(p, n_iters, start_parity, self.stream.raw())?;
+        self.avalanche_parity
+            .store((start_parity + (n_iters as u32)) & 1, Ordering::Relaxed);
         handoff.finish()
     }
 }

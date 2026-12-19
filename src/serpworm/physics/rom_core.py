@@ -295,6 +295,10 @@ class RomCore:
     def tensor(self, x, dtype=None) -> torch.Tensor:
         return torch.as_tensor(x, device=self.device, dtype=dtype or self.dtype)
 
+    def _get_gravity_z(self) -> float:
+        """Return vertical gravitational acceleration matching ROM CUDA kernels (-9.81 m/s^2)."""
+        return -9.81
+
     def capture(self, steps: int = 1) -> None:
         """No-op: persistent warp-SMEM CUDA kernel already executes all substeps in 1 launch."""
         _ = steps

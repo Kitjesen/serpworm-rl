@@ -54,6 +54,9 @@ pub mod terramech;
 pub mod terrain_gpu;
 pub mod unified_world;
 pub mod v2_coupled_gpu;
+pub mod v2_policy_gpu;
+pub mod v2_renderer;
+pub mod v2_telemetry_gpu;
 pub mod vbd_tet;
 pub mod world;
 
@@ -174,5 +177,8 @@ pub use v2_coupled_gpu::{
     RustV2CoupledEngine, V2ClampStats, V2CommandSource, V2PathTrackingSummary, V2PolicySource,
     V2TerrainConfig, V2TerrainKind, V2TerrainSummary,
 };
+pub use v2_policy_gpu::GpuV2PolicyRunner;
+pub use v2_renderer::{write_rgb_png, V2CudaRenderer, V2RenderConfig, V2RenderFrameInput};
+pub use v2_telemetry_gpu::TerrainTelemetryGpu;
 pub use vbd_tet::{solve_sym3x3_ldlt, VbdTetConfig, VbdTetMesh, VbdTetSolverRs};
 pub use world::FlexGraphWorld;

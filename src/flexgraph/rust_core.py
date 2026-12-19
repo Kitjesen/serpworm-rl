@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any, Sequence
 
 import numpy as np
@@ -55,6 +56,8 @@ __all__ = [
     'tree_to_rust_json',
 ]
 
+_LIB_CACHE_LOCK = threading.RLock()
+_CDLL_CACHE: dict[str, ctypes.CDLL] = {}
 _CACHED_LIB_PATH: Path | None = None
 _CACHED_CDLL: ctypes.CDLL | None = None
 
@@ -553,27 +556,38 @@ def _bind_rust_core_symbols(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
+def _norm_lib_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
 def load_rust_core_ffi(lib_path: str | Path | None = None) -> ctypes.CDLL:
-    """Load and bind the native `fg_ffi` shared library."""
+    """Load and bind the native `fg_ffi` shared library (thread-safe path-keyed cache)."""
     global _CACHED_LIB_PATH, _CACHED_CDLL
-    if lib_path is None and _CACHED_CDLL is not None:
-        return _CACHED_CDLL
+    with _LIB_CACHE_LOCK:
+        if lib_path is None and _CACHED_CDLL is not None:
+            return _CACHED_CDLL
 
-    resolved = Path(lib_path).resolve() if lib_path is not None else find_flexgraph_ffi_lib()
-    if resolved is None or not resolved.is_file():
-        raise FileNotFoundError(
-            'Could not locate fg_ffi native library. Build with `cargo build --release -p fg-ffi`.'
-        )
+        resolved = Path(lib_path).resolve() if lib_path is not None else find_flexgraph_ffi_lib()
+        if resolved is None or not resolved.is_file():
+            raise FileNotFoundError(
+                'Could not locate fg_ffi native library. Build with `cargo build --release -p fg-ffi`.'
+            )
 
-    if _CACHED_CDLL is not None and _CACHED_LIB_PATH == resolved:
-        return _CACHED_CDLL
+        key = _norm_lib_key(resolved)
+        cached = _CDLL_CACHE.get(key)
+        if cached is not None:
+            if lib_path is None:
+                _CACHED_LIB_PATH = resolved
+                _CACHED_CDLL = cached
+            return cached
 
-    cdll = ctypes.CDLL(str(resolved))
-    _bind_rust_core_symbols(cdll)
-    if lib_path is None:
-        _CACHED_LIB_PATH = resolved
-        _CACHED_CDLL = cdll
-    return cdll
+        cdll = ctypes.CDLL(str(resolved))
+        _bind_rust_core_symbols(cdll)
+        _CDLL_CACHE[key] = cdll
+        if lib_path is None:
+            _CACHED_LIB_PATH = resolved
+            _CACHED_CDLL = cdll
+        return cdll
 
 
 def is_rust_core_available(lib_path: str | Path | None = None) -> bool:
