@@ -7,7 +7,12 @@ from typing import Any
 import torch
 from torch.nn import functional as F
 
-from flexgraph.engine.integrated_head_v2 import _apply_overhang_gravity_torques
+from flexgraph.engine.integrated_head_v2 import (
+    V2_CASTER_RADIUS_M,
+    V2_OVERHANG_COM_X_M,
+    _apply_overhang_gravity_torques,
+    compute_v2_plate_inertia_diag,
+)
 from serpworm.config import HardwareConfig
 from serpworm.physics.gpu_core import GPUCore, matrix
 from serpworm.physics.pipe_geometry import (
@@ -205,14 +210,34 @@ class V2ThesisEnv:
             else:
                 new_mounts[p, 0] = c.tensor([0.0, +y_half, 0.50])
                 new_mounts[p, 1] = c.tensor([0.0, -y_half, 0.50])
-        z_front = spec.front_caster_bot_z_rel_plate_m + wheel_r
+        caster_r = float(spec.manifest.get('front_caster_radius_m', V2_CASTER_RADIUS_M))
+        z_front = spec.front_caster_bot_z_rel_plate_m + caster_r
         casters = spec.front_casters_rel_p11_m
         new_mounts[11, 0] = c.tensor([casters[0][0], casters[0][1], z_front])
         new_mounts[11, 1] = c.tensor([casters[1][0], casters[1][1], z_front])
         c.mounts.copy_(new_mounts)
+        # Canonical 6-segment integrated_head_v2 overrides matching v2_rl_terrain_env & dynamics_v2:
+        c.caster_plate_mask.zero_()
+        c.caster_plate_mask[11] = True
+        c.caster_radius = caster_r
+        radii = torch.full((12,), wheel_r, device=self.device, dtype=self.dtype)
+        radii[11] = caster_r
+        c.plate_wheel_radii = radii
+        c.plate_inertia_per_plate = compute_v2_plate_inertia_diag(
+            c.plate_masses_base[None], c.plate_inertia_diag
+        )[0]
+        com_off = torch.zeros((12, 3), device=self.device, dtype=self.dtype)
+        com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
+        com_off[11, 0] = V2_OVERHANG_COM_X_M[1]
+        c.plate_com_offsets = com_off
+        has_wh = torch.zeros((12,), device=self.device, dtype=torch.bool)
+        has_wh[[0, 2, 4, 6, 8, 10, 11]] = True
+        c.plate_has_wheel = has_wh
         c._mounts_c = c.mounts.contiguous()
         c._anchors_c = c.anchors.contiguous()
         c._guides_c = c.guides.contiguous()
+        if hasattr(c, 'refresh_static_consts'):
+            c.refresh_static_consts()
 
         # Shift rest pose so wheels sit cleanly on z=0 with zero drop shock
         rest_bot_z = float(c.rest[0, 0, 2].item()) + spec.wheel_bot_z_rel_plate_m

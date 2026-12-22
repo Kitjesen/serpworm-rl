@@ -226,16 +226,16 @@ def make_v2_wood_calibrated_hardware(
 ) -> HardwareConfig:
     """Return wood-board calibrated ``HardwareConfig`` for 6-segment ``integrated_head_v2``."""
     params: dict[str, Any] = {
-        'wheel_mu': 0.309793,
-        'wheel_mu_lat_ratio': 1.173617,
-        'wheel_rolling': 0.040740,
-        'wheel_clutch_drag_nm': 0.000729,
-        'wheel_patch_radius_m': 0.007898,
-        'yaw_kp': 15.016647,
-        'yaw_kd': 0.064350,
-        'yaw_torque_limit_nm': 1.221212,
-        'yaw_speed_limit_rad_s': 6.751250,
-        'servo_neutral_deg': 102.659780,
+        'wheel_mu': 0.315704,
+        'wheel_mu_lat_ratio': 1.143415,
+        'wheel_rolling': 0.039181,
+        'wheel_clutch_drag_nm': 0.000697,
+        'wheel_patch_radius_m': 0.003200,
+        'yaw_kp': 13.760492,
+        'yaw_kd': 0.029875,
+        'yaw_torque_limit_nm': 1.212812,
+        'yaw_speed_limit_rad_s': 6.527635,
+        'servo_neutral_deg': 103.024580,
     }
     rp = Path(report_path) if report_path is not None else (
         Path(__file__).resolve().parents[3] / 'runs' / 'v2_wood_sim2real' / 'calibration_report_v2_wood.json'

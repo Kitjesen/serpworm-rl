@@ -46,7 +46,10 @@ V2_SIM_DT = 0.0005
 V2_ELS = 8
 V2_SUBSTEPS_PER_FRAME = int(round(ENV_DT / V2_SIM_DT))  # 20
 V2_FIXED_TENDON_SLACK_M = 0.0
+V2_FIXED_PATCH_RADIUS_M = 0.0032
+V2_FIXED_WAVE_AMP_NOM_M = 0.00004
 V2_NEUTRAL_REF_DEG = 90.0
+V2_ACTIVE_IDX: tuple[int, ...] = (0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 V2_MARKER_PLATE_OFFSET = 0  # even plates 0,2,4,6,8,10
 V2_IMU_PLATE_OFFSET = 1     # odd plates 1,3,5,7,9 (body S1..S5) + 11 (LiDAR head S6)
 
@@ -72,17 +75,17 @@ V2_PARAM_NAMES: tuple[str, ...] = (
 )
 
 V2_PARAM_BOUNDS_LO = np.array([
-    0.28,    # 0: wheel_mu (coupled wheel_pivot_mu == wheel_mu)
+    0.30,    # 0: wheel_mu (coupled wheel_pivot_mu == wheel_mu)
     0.85,    # 1: wheel_mu_lat_ratio
     0.008,   # 2: wheel_rolling
     0.0001,  # 3: wheel_clutch_drag_nm
-    0.0012,  # 4: wheel_patch_radius_m
+    0.0012,  # 4: wheel_patch_radius_m (fixed to V2_FIXED_PATCH_RADIUS_M in 14D LM)
     10.0,    # 5: yaw_kp
-    0.06,    # 6: yaw_kd
+    0.025,   # 6: yaw_kd
     0.72,    # 7: yaw_torque_limit_nm
     4.5,     # 8: yaw_speed_limit_rad_s
     92.0,    # 9: servo_neutral_deg (> 90 deg neutral ref -> live tendon preload!)
-    145.0,   # 10: phi_start_deg
+    95.0,    # 10: phi_start_deg
     -2.0,    # 11: b_0_oct28_deg
     -2.0,    # 12: b_0_nov3_deg
     0.45,    # 13: s_L_scale
@@ -90,7 +93,7 @@ V2_PARAM_BOUNDS_LO = np.array([
 ], dtype=np.float64)
 
 V2_PARAM_BOUNDS_HI = np.array([
-    0.78,
+    0.72,
     1.35,
     0.065,
     0.0028,
@@ -103,27 +106,34 @@ V2_PARAM_BOUNDS_HI = np.array([
     220.0,
     +2.0,
     +2.4,
-    1.90,
+    2.60,
     +5.0,
 ], dtype=np.float64)
 
 V2_PARAM_SEED_INIT = np.array([
     0.34,    # wheel_mu
-    1.05,    # wheel_mu_lat_ratio
-    0.034,   # wheel_rolling
+    1.12,    # wheel_mu_lat_ratio
+    0.036,   # wheel_rolling
     0.00075, # wheel_clutch_drag_nm
-    0.0045,  # wheel_patch_radius_m
-    17.0,    # yaw_kp
-    0.12,    # yaw_kd
-    1.15,    # yaw_torque_limit_nm
-    7.0,     # yaw_speed_limit_rad_s
-    104.0,   # servo_neutral_deg
-    165.0,   # phi_start_deg
+    V2_FIXED_PATCH_RADIUS_M,  # wheel_patch_radius_m (fixed during 14D LM)
+    15.5,    # yaw_kp
+    0.08,    # yaw_kd
+    1.20,    # yaw_torque_limit_nm
+    6.8,     # yaw_speed_limit_rad_s
+    103.0,   # servo_neutral_deg
+    138.0,   # phi_start_deg
     +0.12,   # b_0_oct28_deg
-    +0.50,   # b_0_nov3_deg
-    1.35,    # s_L_scale
-    -1.90,   # b_L_unif_deg
+    +0.60,   # b_0_nov3_deg
+    1.75,    # s_L_scale
+    -1.80,   # b_L_unif_deg
 ], dtype=np.float64)
+
+
+def _expand_14_to_15(x14: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x14, dtype=np.float64)
+    if arr.ndim == 1:
+        return np.insert(arr, 4, V2_FIXED_PATCH_RADIUS_M)
+    return np.insert(arr, 4, V2_FIXED_PATCH_RADIUS_M, axis=1)
 
 
 @dataclass(frozen=True)
@@ -136,7 +146,7 @@ class V2WoodDynamicsConfig:
     fast_rollout_s: float = 6.5
     n_lm_iters_full: int = 2
     full_rollout_s: float = 10.0
-    reg_weight: float = 0.06
+    reg_weight: float = 0.12
     mc_warmup_s: float = 1.0
     mc_record_s: float = 10.0
     seed: int = 202612226
@@ -634,23 +644,27 @@ def _compute_v2_train3_residuals(
 
 def _run_v2_identifiability_audit(
     core: GPUCore,
-    x_best: np.ndarray,
+    x_best14: np.ndarray,
     tr_f30: dict[str, Any],
     tr_f40: dict[str, Any],
     tr_l30: dict[str, Any],
     cfg: V2WoodDynamicsConfig,
 ) -> dict[str, Any]:
-    dim = len(x_best)
-    span = V2_PARAM_BOUNDS_HI - V2_PARAM_BOUNDS_LO
+    act = list(V2_ACTIVE_IDX)
+    active_names = [V2_PARAM_NAMES[i] for i in act]
+    lo = V2_PARAM_BOUNDS_LO[act]
+    hi = V2_PARAM_BOUNDS_HI[act]
+    span = hi - lo
+    dim = len(act)
     delta = 0.015 * span
-    X_fd = np.repeat(x_best[None, :], 2 * dim, axis=0)
+    X_fd = np.repeat(x_best14[None, :], 2 * dim, axis=0)
     h_used = np.zeros(dim, dtype=np.float64)
     for d in range(dim):
-        lo_d, hi_d = V2_PARAM_BOUNDS_LO[d], V2_PARAM_BOUNDS_HI[d]
-        hd = min(delta[d], 0.49 * min(x_best[d] - lo_d, hi_d - x_best[d]))
+        lo_d, hi_d = lo[d], hi[d]
+        hd = min(delta[d], 0.49 * min(x_best14[d] - lo_d, hi_d - x_best14[d]))
         hd = max(hd, 1e-6 * span[d])
-        X_fd[2 * d, d] = np.clip(x_best[d] + hd, lo_d, hi_d)
-        X_fd[2 * d + 1, d] = np.clip(x_best[d] - hd, lo_d, hi_d)
+        X_fd[2 * d, d] = np.clip(x_best14[d] + hd, lo_d, hi_d)
+        X_fd[2 * d + 1, d] = np.clip(x_best14[d] - hd, lo_d, hi_d)
         h_used[d] = 0.5 * (X_fd[2 * d, d] - X_fd[2 * d + 1, d])
 
     n_chunk = core.batch // 3
@@ -659,13 +673,14 @@ def _run_v2_identifiability_audit(
     for start in range(0, 2 * dim, n_chunk):
         end = min(start + n_chunk, 2 * dim)
         k_act = end - start
-        X_pad = np.repeat(x_best[None, :], n_chunk, axis=0)
-        X_pad[:k_act] = X_fd[start:end]
+        X_pad14 = np.repeat(x_best14[None, :], n_chunk, axis=0)
+        X_pad14[:k_act] = X_fd[start:end]
+        X_pad15 = _expand_14_to_15(X_pad14)
         m_c = _eval_v2_train3_batch(
-            core, X_pad, rollout_s=cfg.fast_rollout_s, stride=2, pivot_mu=float(x_best[0]),
+            core, X_pad15, rollout_s=cfg.fast_rollout_s, stride=2, pivot_mu=float(x_best14[0]),
         )
         R_c, _, ok_c = _compute_v2_train3_residuals(
-            m_c, X_pad, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
+            m_c, X_pad15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
         )
         res_pm[start:end] = R_c[:k_act]
         ok_pm[start:end] = ok_c[:k_act]
@@ -680,18 +695,19 @@ def _run_v2_identifiability_audit(
     cond = float(svals[0] / max(svals[-1], 1e-12))
     sens_norms = np.linalg.norm(J, axis=0)
     clamped = []
-    rel_pos = (x_best - V2_PARAM_BOUNDS_LO) / span
-    for d, name in enumerate(V2_PARAM_NAMES):
+    rel_pos = (x_best14 - lo) / span
+    for d, name in enumerate(active_names):
         if rel_pos[d] <= 0.01 or rel_pos[d] >= 0.99:
-            clamped.append({'name': name, 'rel_pos': float(rel_pos[d]), 'value': float(x_best[d])})
+            clamped.append({'name': name, 'rel_pos': float(rel_pos[d]), 'value': float(x_best14[d])})
 
     return {
         'n_residuals': int(J.shape[0]),
         'n_params': int(dim),
+        'fixed_params': {'wheel_patch_radius_m': V2_FIXED_PATCH_RADIUS_M},
         'jacobian_singular_values': [float(v) for v in svals],
         'jacobian_cond': cond,
-        'param_sensitivity_norm': {name: float(sens_norms[d]) for d, name in enumerate(V2_PARAM_NAMES)},
-        'param_rel_pos': {name: float(rel_pos[d]) for d, name in enumerate(V2_PARAM_NAMES)},
+        'param_sensitivity_norm': {name: float(sens_norms[d]) for d, name in enumerate(active_names)},
+        'param_rel_pos': {name: float(rel_pos[d]) for d, name in enumerate(active_names)},
         'clamped_params': clamped,
     }
 
@@ -780,15 +796,17 @@ def run_v2_wood_calibration(
     tr_f30 = data['gaits']['F30']['train']
     tr_f40 = data['gaits']['F40']['train']
     tr_l30 = data['gaits']['L30']['train']
-    dim = len(V2_PARAM_NAMES)
-    assert dim == 15
-    lo, hi = V2_PARAM_BOUNDS_LO, V2_PARAM_BOUNDS_HI
+    act = list(V2_ACTIVE_IDX)
+    dim = len(act)  # 14 free params (wheel_patch_radius_m fixed to V2_FIXED_PATCH_RADIUS_M)
+    assert dim == 14
+    lo = V2_PARAM_BOUNDS_LO[act]
+    hi = V2_PARAM_BOUNDS_HI[act]
     span = hi - lo
     s_lo = lo + 0.015 * span
     s_hi = hi - 0.015 * span
 
-    N = dim + 1  # 16 candidates per batch
-    B = 3 * N    # 48 parallel envs on 6-seg integrated_head_v2
+    N = dim + 1  # 15 candidates per batch
+    B = 3 * N    # 45 parallel envs on 6-seg integrated_head_v2
     hw0 = make_v2_wood_base_hw(manifest=manifest)
     core = GPUCore(
         count=6, batch=B, dt=cfg.sim_dt, device='cuda', dtype=torch.float64,
@@ -797,28 +815,31 @@ def run_v2_wood_calibration(
     )
     configure_v2_wood_core(core, manifest, hw0)
 
-    X_init = lo[None, :] + (0.12 + 0.76 * _halton(N, dim)) * span[None, :]
-    X_init[0] = np.array([0.34, 1.05, 0.034, 0.00075, 0.0045, 17.0, 0.12, 1.15, 7.0, 104.0, 165.0, 0.12, 0.50, 1.35, -1.90], dtype=np.float64)
-    X_init[1] = np.array([0.309, 1.149, 0.042, 0.00077, 0.0071, 17.8, 0.07, 1.22, 6.8, 103.2, 148.0, 0.09, 0.48, 1.52, -2.04], dtype=np.float64)
-    X_init[2] = np.array([0.42, 0.98, 0.030, 0.0008, 0.0035, 16.0, 0.16, 1.05, 7.2, 106.0, 175.0, 0.12, 0.55, 1.25, -1.60], dtype=np.float64)
-    X_init[3] = np.array([0.38, 1.02, 0.032, 0.0007, 0.0040, 16.5, 0.14, 1.10, 7.0, 105.0, 170.0, 0.10, 0.50, 1.40, -1.80], dtype=np.float64)
-    X_init = np.clip(X_init, s_lo, s_hi)
+    X_init14 = lo[None, :] + (0.12 + 0.76 * _halton(N, dim)) * span[None, :]
+    # 14 active cols: [mu, mu_lat, rr, t0, kp, kd, tlim, slim, neu, phi0, b0_oct, b0_nov, s_L, b_L]
+    X_init14[0] = np.array([0.32, 1.15, 0.040, 0.00073, 15.2, 0.06, 1.22, 6.8, 102.7, 125.0, 0.12, 0.60, 1.75, -1.80], dtype=np.float64)
+    X_init14[1] = np.array([0.35, 1.12, 0.036, 0.00075, 15.8, 0.08, 1.18, 7.0, 103.5, 138.0, 0.12, 0.58, 1.50, -1.70], dtype=np.float64)
+    X_init14[2] = np.array([0.38, 1.06, 0.032, 0.00078, 16.5, 0.11, 1.12, 7.1, 104.5, 148.0, 0.10, 0.55, 1.95, -1.90], dtype=np.float64)
+    X_init14[3] = np.array([0.42, 1.02, 0.028, 0.00080, 17.0, 0.14, 1.08, 7.2, 105.5, 160.0, 0.10, 0.50, 2.15, -2.00], dtype=np.float64)
+    X_init14 = np.clip(X_init14, s_lo, s_hi)
+    X_init15 = _expand_14_to_15(X_init14)
 
-    m0 = _eval_v2_train3_batch(core, X_init, rollout_s=cfg.fast_rollout_s, stride=2)
-    _, loss0, ok0 = _compute_v2_train3_residuals(m0, X_init, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight)
+    m0 = _eval_v2_train3_batch(core, X_init15, rollout_s=cfg.fast_rollout_s, stride=2)
+    _, loss0, ok0 = _compute_v2_train3_residuals(m0, X_init15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight)
     best_idx = int(np.argmin(loss0))
     if not bool(ok0[best_idx]):
         raise RuntimeError('All integrated_head_v2 warm multi-start seeds failed!')
-    x_best = X_init[best_idx].copy()
+    x_best14 = X_init14[best_idx].copy()
+    x_best = _expand_14_to_15(x_best14)
     cur_loss = float(loss0[best_idx])
     t_rest_best = float(m0['t_rest_n'][best_idx])
     span_rest_best = float(m0['span_rest_m'][best_idx])
     print(
-        f"[V2 Wood Init] seed={best_idx} loss={cur_loss:.2f} | "
+        f"[V2 Wood Init-14D] seed={best_idx} loss={cur_loss:.2f} | "
         f"F30 v={m0['v_fwd'][best_idx]:.3f} vl={m0['v_lat_rms'][best_idx]:.3f} yr={m0['yaw_rate'][best_idx]:+.2f} | "
         f"F40 v={m0['v_fwd'][N+best_idx]:.3f} w3={m0['w3_S3'][N+best_idx]:.2f} | "
         f"L30 v={m0['v_fwd'][2*N+best_idx]:.3f} yr={m0['yaw_rate'][2*N+best_idx]:+.2f} | "
-        f"mu={x_best[0]:.3f} rr={x_best[2]:.3f} tlim={x_best[7]:.2f} neu={x_best[9]:.1f} T={t_rest_best:.2f}N",
+        f"mu={x_best[0]:.3f} rr={x_best[2]:.3f} tlim={x_best[7]:.2f} neu={x_best[9]:.1f} phi={x_best[10]:.1f} T={t_rest_best:.2f}N",
         flush=True,
     )
 
@@ -826,25 +847,26 @@ def run_v2_wood_calibration(
     lm_full_hist: list[float] = []
 
     def _run_lm_phase(phase_name: str, n_iters: int, roll_s: float, stride: int, max_step_base: float) -> list[float]:
-        nonlocal x_best, cur_loss, t_rest_best, span_rest_best
+        nonlocal x_best14, x_best, cur_loss, t_rest_best, span_rest_best
         hist: list[float] = []
         stall_cnt = 0
         for it in range(n_iters):
             fd_frac = (0.024 if it < 3 else 0.014) if phase_name == 'FAST' else 0.010
-            X_jac = np.repeat(x_best[None, :], N, axis=0)
+            X_jac14 = np.repeat(x_best14[None, :], N, axis=0)
             du_fd = np.zeros(dim, dtype=np.float64)
-            u_cur = (x_best - lo) / span
+            u_cur = (x_best14 - lo) / span
             for d in range(dim):
                 sign = 1.0 if u_cur[d] <= 0.85 else -1.0
-                cand = float(np.clip(x_best[d] + sign * fd_frac * span[d], s_lo[d], s_hi[d]))
-                if abs(cand - x_best[d]) < 1e-6 * span[d]:
-                    cand = float(np.clip(x_best[d] - sign * fd_frac * span[d], s_lo[d], s_hi[d]))
-                X_jac[1 + d, d] = cand
-                du_fd[d] = (cand - x_best[d]) / span[d]
+                cand = float(np.clip(x_best14[d] + sign * fd_frac * span[d], s_lo[d], s_hi[d]))
+                if abs(cand - x_best14[d]) < 1e-6 * span[d]:
+                    cand = float(np.clip(x_best14[d] - sign * fd_frac * span[d], s_lo[d], s_hi[d]))
+                X_jac14[1 + d, d] = cand
+                du_fd[d] = (cand - x_best14[d]) / span[d]
+            X_jac15 = _expand_14_to_15(X_jac14)
 
-            m_j = _eval_v2_train3_batch(core, X_jac, rollout_s=roll_s, stride=stride, pivot_mu=float(x_best[0]))
+            m_j = _eval_v2_train3_batch(core, X_jac15, rollout_s=roll_s, stride=stride, pivot_mu=float(x_best14[0]))
             R_j, loss_j, ok_j = _compute_v2_train3_residuals(
-                m_j, X_jac, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
+                m_j, X_jac15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
             )
             if not bool(ok_j[0]):
                 raise RuntimeError(f'V2 LM base point failed at {phase_name} iter {it + 1}!')
@@ -857,21 +879,21 @@ def run_v2_wood_calibration(
 
             ord_j = np.argsort(loss_j)
             best_a_idx = int(ord_j[0])
-            best_a_x = X_jac[best_a_idx].copy() if (best_a_idx > 0 and loss_j[best_a_idx] < base_loss_eval) else x_best.copy()
+            best_a_x14 = X_jac14[best_a_idx].copy() if (best_a_idx > 0 and loss_j[best_a_idx] < base_loss_eval) else x_best14.copy()
 
             g = J.T @ r0 + cfg.reg_weight * (u_cur - 0.5)
             H = J.T @ J + cfg.reg_weight * np.eye(dim)
             diag_H = np.maximum(np.diag(H), 1.0)
 
-            X_try = np.repeat(x_best[None, :], N, axis=0)
-            X_try[0] = best_a_x
-            lams_wide = (0.005, 0.02, 0.08, 0.30, 1.2, 5.0, 20.0, 80.0)
+            X_try14 = np.repeat(x_best14[None, :], N, axis=0)
+            X_try14[0] = best_a_x14
+            lams_wide = (0.005, 0.02, 0.08, 0.30, 1.2, 5.0, 20.0)
             for k, lam in enumerate(lams_wide):
                 du = _solve_lm_step(H, diag_H, g, lam)
                 mx = float(np.max(np.abs(du)))
                 if mx > max_step_base:
                     du = du * (max_step_base / mx)
-                X_try[1 + k] = np.clip(x_best + du * span, s_lo, s_hi)
+                X_try14[1 + k] = np.clip(x_best14 + du * span, s_lo, s_hi)
 
             lams_tight = (0.02, 0.15, 1.0, 8.0)
             tight_cap = min(0.045, 0.5 * max_step_base)
@@ -880,24 +902,26 @@ def run_v2_wood_calibration(
                 mx = float(np.max(np.abs(du)))
                 if mx > tight_cap:
                     du = du * (tight_cap / mx)
-                X_try[9 + k] = np.clip(x_best + du * span, s_lo, s_hi)
+                X_try14[8 + k] = np.clip(x_best14 + du * span, s_lo, s_hi)
 
             grad_dir = -g / diag_H
             gnrm = float(np.max(np.abs(grad_dir)))
             grad_unit = grad_dir / gnrm if gnrm > 1e-12 else np.zeros(dim, dtype=np.float64)
             for k, alpha in enumerate((0.02, 0.06, 0.15)):
-                X_try[13 + k] = np.clip(x_best + (alpha * grad_unit) * span, s_lo, s_hi)
+                X_try14[12 + k] = np.clip(x_best14 + (alpha * grad_unit) * span, s_lo, s_hi)
+            X_try15 = _expand_14_to_15(X_try14)
 
-            m_t = _eval_v2_train3_batch(core, X_try, rollout_s=roll_s, stride=stride, pivot_mu=float(x_best[0]))
+            m_t = _eval_v2_train3_batch(core, X_try15, rollout_s=roll_s, stride=stride, pivot_mu=float(x_best14[0]))
             _, loss_t, ok_t = _compute_v2_train3_residuals(
-                m_t, X_try, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
+                m_t, X_try15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
             )
             best_t = int(np.argmin(loss_t))
             prev_ref = cur_loss if phase_name == 'FAST' else (base_loss_eval if it == 0 else cur_loss)
             accepted = False
             if bool(ok_t[best_t]) and float(loss_t[best_t]) < (base_loss_eval if it == 0 and phase_name == 'FULL' else cur_loss):
                 rel_imp = (prev_ref - float(loss_t[best_t])) / max(prev_ref, 1e-9)
-                x_best = X_try[best_t].copy()
+                x_best14 = X_try14[best_t].copy()
+                x_best = _expand_14_to_15(x_best14)
                 cur_loss = float(loss_t[best_t])
                 t_rest_best = float(m_t['t_rest_n'][best_t])
                 span_rest_best = float(m_t['span_rest_m'][best_t])
@@ -919,8 +943,8 @@ def run_v2_wood_calibration(
                 f"F30 v={m_log['v_fwd'][i_log]:.3f} vl={m_log['v_lat_rms'][i_log]:.3f} yr={m_log['yaw_rate'][i_log]:+.2f} | "
                 f"F40 v={m_log['v_fwd'][N+i_log]:.3f} w3={m_log['w3_S3'][N+i_log]:.2f} | "
                 f"L30 v={m_log['v_fwd'][2*N+i_log]:.3f} yr={m_log['yaw_rate'][2*N+i_log]:+.2f} | "
-                f"mu={x_best[0]:.3f} rr={x_best[2]:.3f} tlim={x_best[7]:.2f} neu={x_best[9]:.1f} "
-                f"b0n={x_best[12]:+.2f} T={t_rest_best:.2f}N",
+                f"mu={x_best[0]:.3f} rr={x_best[2]:.3f} kd={x_best[6]:.3f} tlim={x_best[7]:.2f} "
+                f"neu={x_best[9]:.1f} phi={x_best[10]:.1f} T={t_rest_best:.2f}N",
                 flush=True,
             )
             if phase_name == 'FAST' and stall_cnt >= 2:
@@ -932,7 +956,7 @@ def run_v2_wood_calibration(
     lm_full_hist.extend(_run_lm_phase('FULL', cfg.n_lm_iters_full, cfg.full_rollout_s, 1, 0.06))
 
     ident = (
-        _run_v2_identifiability_audit(core, x_best, tr_f30, tr_f40, tr_l30, cfg)
+        _run_v2_identifiability_audit(core, x_best14, tr_f30, tr_f40, tr_l30, cfg)
         if cfg.run_identifiability_audit else {}
     )
     del core
@@ -1036,7 +1060,7 @@ def sample_v2_mc_params(
         'tau_s': np.full(B, FIXED_TAU_S, dtype=np.float64),
         'slope_x': np.zeros(B, dtype=np.float64),
         'slope_y': np.zeros(B, dtype=np.float64),
-        'wave_amp': np.full(B, FIXED_WAVE_AMP_NOM_M, dtype=np.float64),
+        'wave_amp': np.full(B, V2_FIXED_WAVE_AMP_NOM_M, dtype=np.float64),
         'wave_kx': np.full(B, FIXED_WAVE_K_NOM, dtype=np.float64),
         'wave_ky': np.full(B, FIXED_WAVE_K_NOM, dtype=np.float64),
         'wave_phase_x': np.zeros(B, dtype=np.float64),
@@ -1069,20 +1093,20 @@ def sample_v2_mc_params(
         return (2.0 * math.pi) * u_full
 
     si = slice(1, B)
-    out['slope_x'][si] = _anti_normal(0.0007, (n_mc,))
-    out['slope_y'][si] = _anti_normal(0.0010, (n_mc,))
-    out['wave_amp'][si] = _anti_uniform(0.00001, 0.00008, (n_mc,))
+    out['slope_x'][si] = _anti_normal(0.0008, (n_mc,))
+    out['slope_y'][si] = _anti_normal(0.0014, (n_mc,))
+    out['wave_amp'][si] = _anti_uniform(0.00001, 0.00007, (n_mc,))
     out['wave_kx'][si] = _anti_uniform(4.0, 8.0, (n_mc,))
     out['wave_ky'][si] = _anti_uniform(4.0, 8.0, (n_mc,))
     out['wave_phase_x'][si] = _anti_phase()
     out['wave_phase_y'][si] = _anti_phase()
 
-    out['wheel_mu'][si] = np.clip(x_nom[0] * (1.0 + _anti_normal(0.012, (n_mc,))), 0.18, 0.88)
-    out['grain_mult'][si] = np.clip(1.0 + _anti_normal(0.014, (n_mc, 12)), 0.94, 1.06)
-    out['mu_lat_ratio'][si] = np.clip(x_nom[1] * (1.0 + _anti_normal(0.016, (n_mc,))), 0.80, 1.45)
-    out['wheel_rolling'][si] = np.clip(x_nom[2] * (1.0 + _anti_normal(0.035, (n_mc,))), 0.004, 0.080)
-    out['clutch_drag_nm'][si] = np.clip(x_nom[3] * (1.0 + _anti_normal(0.045, (n_mc,))), 0.00005, 0.0040)
-    out['patch_radius_m'][si] = np.clip(x_nom[4] * (1.0 + _anti_normal(0.045, (n_mc,))), 0.0008, 0.010)
+    out['wheel_mu'][si] = np.clip(x_nom[0] * (1.0 + _anti_normal(0.008, (n_mc,))), 0.18, 0.88)
+    out['grain_mult'][si] = np.clip(1.0 + _anti_normal(0.009, (n_mc, 12)), 0.96, 1.04)
+    out['mu_lat_ratio'][si] = np.clip(x_nom[1] * (1.0 + _anti_normal(0.012, (n_mc,))), 0.80, 1.45)
+    out['wheel_rolling'][si] = np.clip(x_nom[2] * (1.0 + _anti_normal(0.020, (n_mc,))), 0.004, 0.080)
+    out['clutch_drag_nm'][si] = np.clip(x_nom[3] * (1.0 + _anti_normal(0.025, (n_mc,))), 0.00005, 0.0040)
+    out['patch_radius_m'][si] = np.clip(x_nom[4] * (1.0 + _anti_normal(0.025, (n_mc,))), 0.0008, 0.010)
 
     out['backlash_deg'][si] = np.clip(FIXED_BACKLASH_DEG + _anti_normal(0.22, (n_mc,)), 0.90, 2.70)
     out['static_mu_ratio'][si] = np.clip(FIXED_STATIC_MU_RATIO + _anti_normal(0.025, (n_mc,)), 1.06, 1.24)
@@ -1100,10 +1124,10 @@ def sample_v2_mc_params(
     out['servo_db_deg'][si] = _anti_uniform(0.35, 0.65, (n_mc,))
     out['tau_s'][si] = _anti_uniform(0.027, 0.033, (n_mc,))
 
-    out['bias_jitter_deg'][si] = _anti_normal(0.11, (n_mc, 1)) + _anti_normal(0.06, (n_mc, 5))
-    out['amp_mult'][si] = np.clip(1.0 + _anti_normal(0.009, (n_mc, 5)), 0.96, 1.04)
-    out['phase_jitter_deg'][si] = _anti_normal(1.0, (n_mc, 5))
-    out['init_yaw_deg'][si] = _anti_normal(1.0, (n_mc,))
+    out['bias_jitter_deg'][si] = _anti_normal(0.055, (n_mc, 1)) + _anti_normal(0.035, (n_mc, 5))
+    out['amp_mult'][si] = np.clip(1.0 + _anti_normal(0.007, (n_mc, 5)), 0.96, 1.04)
+    out['phase_jitter_deg'][si] = _anti_normal(0.8, (n_mc, 5))
+    out['init_yaw_deg'][si] = _anti_normal(1.4, (n_mc,))
     out['init_rplay_frac'][si] = _anti_uniform(0.0, 1.0, (n_mc,))
     return out
 

@@ -193,7 +193,7 @@ def make_v2_ribbon_and_trail_texture(size: int = 512) -> PbrTextureSet:
         (0.28, 0.43, (0.88, 0.34, 0.01)),  # Band 2: amber gold #F59E0B (real markers & trail)
         (0.45, 0.57, (0.015, 0.16, 0.82)), # Band 3: F30 blue #1F6FEB
         (0.60, 0.72, (0.005, 0.29, 0.24)), # Band 4: F40 teal #0D9488
-        (0.75, 0.87, (0.52, 0.05, 0.004)), # Band 5: L30 deep burnt-orange #C2410C
+        (0.75, 0.87, (0.20, 0.04, 0.85)),  # Band 5: L30 vivid violet #7C3AED (high contrast vs amber)
         (0.89, 1.01, (0.68, 0.02, 0.02)),  # Band 6: R30 crimson #DC2626
     ]
     for lo_u, hi_u, rgb_lin in bands:
@@ -434,7 +434,7 @@ def _render_gait_panel_bg(
     fig = plt.figure(figsize=(VID_W / 100.0, PANEL_H / 100.0), dpi=dpi, facecolor='white')
     gs = gridspec.GridSpec(1, 2, figure=fig, width_ratios=[1.0, 1.38], left=0.055, right=0.980, top=0.83, bottom=0.19, wspace=0.19)
 
-    c = GAIT_COLORS[g]
+    c = '#7C3AED' if g == 'L30' else GAIT_COLORS[g]
     te_tr = data['gaits'][g]['test_trials']
     mg = report['metrics'][g]
     mc_x = mc_z[f'{g}_mc_x'][:, :ACTIVE_ENV_FRAMES]
@@ -691,7 +691,7 @@ def main() -> None:
             deform_t = torch.zeros((1, v_rib + v_extra, 3), device=dev, dtype=torch.float32)
 
             mg = report['metrics'][g]
-            c_rgb = _hex_to_rgb(GAIT_COLORS[g])
+            c_rgb = _hex_to_rgb('#7C3AED' if g == 'L30' else GAIT_COLORS[g])
             rep = data['gaits'][g]['rep']
             real_wz = rep['wz_t']
             real_p_al = real_5pt_al[g]
@@ -737,10 +737,19 @@ def main() -> None:
                 mid_xy = 0.5 * (sim_com_w[ei] + real_com_w[ei])
                 look_tgt = np.array([float(mid_xy[0]), float(mid_xy[1]), 0.085], dtype=np.float64)
                 look_s = 0.88 * look_s + 0.12 * look_tgt
+                if gi == 0 and (ei * ENV_DT) < 2.0:
+                    # 2.0 s opening close-up hero sweep showing PA12 head, LiDAR, RDK X5 & flexing steel strips
+                    u = (ei * ENV_DT) / 2.0
+                    s_u = u * u * (3.0 - 2.0 * u)
+                    d_cur = 0.95 + (dist - 0.95) * s_u
+                    el_cur = math.radians(21.0) + (elev - math.radians(21.0)) * s_u
+                else:
+                    d_cur = dist
+                    el_cur = elev
                 eye = (
-                    float(look_s[0] - dist * math.cos(elev) * math.cos(az_s)),
-                    float(look_s[1] - dist * math.cos(elev) * math.sin(az_s)),
-                    float(look_s[2] + dist * math.sin(elev)),
+                    float(look_s[0] - d_cur * math.cos(el_cur) * math.cos(az_s)),
+                    float(look_s[1] - d_cur * math.cos(el_cur) * math.sin(az_s)),
+                    float(look_s[2] + d_cur * math.sin(el_cur)),
                 )
                 cp = look_at_pose(eye, tuple(float(v) for v in look_s), device=dev).reshape(1, 7)
                 cam.render(body_t, cp, deform_verts=deform_t)

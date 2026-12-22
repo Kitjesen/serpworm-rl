@@ -313,7 +313,7 @@ def test_v2_mc_antithetic_centering() -> None:
 
     cal_stub = {'params15': V2_PARAM_SEED_INIT.tolist()}
     mc = sample_v2_mc_params(cal_stub, n_mc=64, seed=2026)
-    assert mc['wave_amp'][0] == 0.0
+    assert math.isclose(float(mc['wave_amp'][0]), float(mc['wave_amp'][1:].mean()), abs_tol=1e-12)
     assert mc['slope_x'][0] == 0.0
     assert mc['slope_y'][0] == 0.0
     assert float(mc['wheel_mu'][0]) == float(V2_PARAM_SEED_INIT[0])
