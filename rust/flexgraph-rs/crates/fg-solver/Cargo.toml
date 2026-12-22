@@ -13,12 +13,11 @@ clarabel-socp = ["fg-contact/clarabel-socp"]
 [dependencies]
 fg-math.workspace = true
 fg-ir.workspace = true
+fg-robots.workspace = true
 fg-sdf = { path = "../fg-sdf", default-features = false }
 fg-contact = { path = "../fg-contact", default-features = false }
+serpworm-deploy-rs = { path = "../../../serpworm-deploy-rs" }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 faer = { workspace = true, optional = true }
-
-[dev-dependencies]
-fg-robots.workspace = true

@@ -11,7 +11,7 @@
 //! - Graph-frame world pose $x$ (7): `[px_w, py_w, pz_w, qx, qy, qz, qw]`
 //! - Graph-frame world velocity $v$ (6): `[vx_w, vy_w, vz_w, wx_w, wy_w, wz_w]`
 
-use fg_math::Vec3;
+use fg_math::{SolRefImp, Vec3};
 use fg_sdf::{SdfField, WorldSdf};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,8 @@ pub const JOINT_FIXED: u8 = 1;
 pub const JOINT_REVOLUTE: u8 = 2;
 /// 1-DoF prismatic slider joint (`n_q = 1, n_v = 1`).
 pub const JOINT_PRISMATIC: u8 = 3;
+/// 3-DoF spherical / ball joint (`n_q = 4` quaternion `[x,y,z,w]`, `n_v = 3` body angular velocity).
+pub const JOINT_SPHERICAL: u8 = 4;
 
 /// Default material `mu_scale` table aligned with Python `flexgraph.sdf_world.default_material_library`.
 pub const DEFAULT_MAT_MU_SCALES: [f64; 5] = [1.0, 0.225, 0.70, 1.125, 0.95];
@@ -510,6 +512,210 @@ fn contact_tangent_basis<T: FsScalar>(n: [T; 3]) -> ([T; 3], [T; 3]) {
     (t1, t2)
 }
 
+/// Anisotropic tangent basis aligning `t1` with body local `+X` projected onto the contact plane.
+#[inline]
+fn contact_tangent_basis_aniso<T: FsScalar>(n: [T; 3], rb: [[T; 3]; 3]) -> ([T; 3], [T; 3]) {
+    let bx = [rb[0][0], rb[1][0], rb[2][0]];
+    let d = v3_dot(bx, n);
+    let raw = v3_sub(bx, v3_scale(n, d));
+    let r2 = v3_dot(raw, raw);
+    if r2 > T::from_f64(1e-10) {
+        let rn = r2.sqrt();
+        let t1 = [raw[0] / rn, raw[1] / rn, raw[2] / rn];
+        let t2 = v3_cross(n, t1);
+        (t1, t2)
+    } else {
+        contact_tangent_basis(n)
+    }
+}
+
+/// Coupled 2x2 unconstrained tangential/rolling impulse solve with eigenvalue fallback for singular blocks.
+#[inline]
+fn solve_2x2_unconstrained<T: FsScalar>(
+    w11: T,
+    w12: T,
+    w22: T,
+    v1: T,
+    v2: T,
+    l1_old: T,
+    l2_old: T,
+) -> (T, T) {
+    let det = w11 * w22 - w12 * w12;
+    let tr = w11 + w22;
+    let thr = (T::from_f64(1e-12) * tr * tr).max_val(T::EPS_DET);
+    let (dl1, dl2) = if det > thr {
+        ((-w22 * v1 + w12 * v2) / det, (w12 * v1 - w11 * v2) / det)
+    } else {
+        let half_tr = T::HALF * tr;
+        let half_df = T::HALF * (w11 - w22);
+        let w_max = (half_tr + half_df.hypot(w12)).max_val(T::EPS_DET);
+        (-v1 / w_max, -v2 / w_max)
+    };
+    (l1_old + dl1, l2_old + dl2)
+}
+
+/// Exact Euclidean closest-point projection of `a` onto the N-dimensional axis-aligned
+/// ellipsoid `sum_i (t_i / c_i)^2 <= 1` via safeguarded 1D KKT secular Newton-bisection.
+/// Inactive axes (`c_i <= eps_cap`) are pinned to `0.0`. Scale-invariant in `c_max` so
+/// extreme anisotropy ratios (e.g. `mu_fwd >> mu_spin`) preserve tangential impulses
+/// without radial ray throttling or floating-point overflow/underflow.
+#[inline]
+fn project_ellipsoid_kkt<const N: usize, T: FsScalar>(
+    a: [T; N],
+    c: [T; N],
+    eps_cap: f64,
+) -> [T; N] {
+    let mut out = [T::ZERO; N];
+    let mut af = [0.0_f64; N];
+    let mut cf = [0.0_f64; N];
+    let mut active = [false; N];
+    let mut c_max = 0.0_f64;
+    for i in 0..N {
+        let ci = c[i].to_f64();
+        let ai = a[i].to_f64();
+        if ci.is_finite() && ci > eps_cap && ai.is_finite() {
+            active[i] = true;
+            cf[i] = ci;
+            af[i] = ai;
+            if ci > c_max {
+                c_max = ci;
+            }
+        }
+    }
+    if c_max <= 0.0 {
+        return out;
+    }
+
+    // Normalize by 1 / c_max so semi-axes lie in (0, 1].
+    let inv_cmax = 1.0 / c_max;
+    let mut u2_sum = 0.0_f64;
+    let mut r2_sum = 0.0_f64;
+    let mut c_min = 1.0_f64;
+    let mut s_lb_axis = 0.0_f64;
+    let mut a_hat = [0.0_f64; N];
+    let mut ca = [0.0_f64; N];
+    let mut c2 = [0.0_f64; N];
+    for i in 0..N {
+        if !active[i] {
+            continue;
+        }
+        let ch = cf[i] * inv_cmax;
+        if ch < 1e-150 {
+            active[i] = false;
+            continue;
+        }
+        let ah = af[i] * inv_cmax;
+        a_hat[i] = ah;
+        let u = ah / ch;
+        u2_sum += u * u;
+        let cai = ch * ah;
+        let c2i = ch * ch;
+        ca[i] = cai;
+        c2[i] = c2i;
+        r2_sum += cai * cai;
+        if ch < c_min {
+            c_min = ch;
+        }
+        let lb_i = cai.abs() - c2i;
+        if lb_i > s_lb_axis {
+            s_lb_axis = lb_i;
+        }
+    }
+    if u2_sum <= 1.0 {
+        for i in 0..N {
+            if active[i] {
+                out[i] = a[i];
+            }
+        }
+        return out;
+    }
+
+    // Solve g(s) = sum_i (c_i * a_i / (c_i^2 + s))^2 - 1 = 0 for s > 0 (decreasing & convex).
+    let r = r2_sum.sqrt();
+    let c_min2 = c_min * c_min;
+    let mut lo = (r - 1.0).max(s_lb_axis).max(0.0);
+    let mut hi = (r - c_min2).max(lo);
+    hi = hi * (1.0 + 1e-12) + 1e-15 * r;
+
+    let eval_g_gp = |sv: f64| -> (f64, f64) {
+        let mut g = -1.0_f64;
+        let mut gp = 0.0_f64;
+        for i in 0..N {
+            if active[i] {
+                let d = c2[i] + sv;
+                let q = ca[i] / d;
+                let q2 = q * q;
+                g += q2;
+                gp -= 2.0 * q2 / d;
+            }
+        }
+        (g, gp)
+    };
+
+    let (g0, _) = eval_g_gp(lo);
+    let mut s = if g0 > 0.0 {
+        lo
+    } else if g0 < -1e-13 {
+        hi = lo;
+        lo = 0.0;
+        0.5 * hi
+    } else {
+        lo
+    };
+
+    if g0.abs() > 1e-13 {
+        for _ in 0..64 {
+            let (g, gp) = eval_g_gp(s);
+            if g.abs() <= 1e-13 {
+                break;
+            }
+            if g > 0.0 {
+                lo = s;
+            } else {
+                hi = s;
+            }
+            let span = hi - lo;
+            let scale_s = lo.max(hi).max(c_min2).max(1e-30);
+            if span <= 1e-14 * scale_s {
+                break;
+            }
+            let s_next = if gp < 0.0 && gp.is_finite() {
+                let cand = s - g / gp;
+                if cand.is_finite() && cand > lo && cand < hi {
+                    cand
+                } else {
+                    0.5 * (lo + hi)
+                }
+            } else {
+                0.5 * (lo + hi)
+            };
+            if (s_next - s).abs() <= 1e-14 * s.max(c_min2).max(1e-30) {
+                s = s_next;
+                break;
+            }
+            s = s_next;
+        }
+    }
+
+    for i in 0..N {
+        if active[i] {
+            let ti = c_max * (c2[i] * a_hat[i]) / (c2[i] + s);
+            out[i] = T::from_f64(ti);
+        }
+    }
+    out
+}
+
+/// Exact Euclidean closest-point projection of `(a1, a2)` onto the anisotropic friction
+/// ellipse `(t1 / c1)^2 + (t2 / c2)^2 <= 1` via 1D KKT secular Newton-bisection solve.
+/// Avoids radial ray throttling when off-diagonal Delassus coupling `w12 != 0` pushes the
+/// unconstrained impulse strongly along the low-friction axis (`c1 >> c2`).
+#[inline]
+fn project_2d_aniso<T: FsScalar>(a1: T, a2: T, c1: T, c2: T) -> (T, T) {
+    let p = project_ellipsoid_kkt([a1, a2], [c1, c2], T::EPS_CAP.to_f64());
+    (p[0], p[1])
+}
+
 // ============================================================================
 // Serializable IR & Zero-Fill Branching Sparse L^T D L Topology Compiler
 // ============================================================================
@@ -776,7 +982,7 @@ pub fn compile_articulation_topology(input: &GraphTopologyInput) -> Result<Artic
     for (jid, jt) in input.joints.iter().enumerate() {
         if !matches!(
             jt.joint_type.as_str(),
-            "revolute" | "connector_revolute" | "prismatic" | "weld"
+            "revolute" | "connector_revolute" | "prismatic" | "weld" | "spherical" | "ball"
         ) {
             return Err(format!(
                 "unsupported joint type '{}' for Featherstone tree",
@@ -955,6 +1161,59 @@ pub fn compile_articulation_topology(input: &GraphTopologyInput) -> Result<Artic
                 has_limits_list.push(false);
                 q_min_list.push(0.0);
                 q_max_list.push(0.0);
+            } else if jt.joint_type == "spherical" || jt.joint_type == "ball" {
+                joint_type.push(JOINT_SPHERICAL);
+                n_q_body.push(4);
+                n_v_body.push(3);
+                act_idx_of_body.push(-1);
+                kp_list.push(jt.kp);
+                kd_list.push(jt.kd);
+                tau_max_list.push(jt.tau_max);
+                omega_max_list.push(jt.omega_max);
+                if let Some([lo, hi]) = jt.limits {
+                    has_limits_list.push(true);
+                    q_min_list.push(0.0);
+                    q_max_list.push(lo.abs().max(hi.abs()));
+                } else {
+                    has_limits_list.push(false);
+                    q_min_list.push(0.0);
+                    q_max_list.push(1e9);
+                }
+                let p_bd = &input.bodies[jt.body_a];
+                let qa_r = q4_unit([
+                    p_bd.rest_pose_7d[3],
+                    p_bd.rest_pose_7d[4],
+                    p_bd.rest_pose_7d[5],
+                    p_bd.rest_pose_7d[6],
+                ]);
+                let qb_r = q4_unit([
+                    bd.rest_pose_7d[3],
+                    bd.rest_pose_7d[4],
+                    bd.rest_pose_7d[5],
+                    bd.rest_pose_7d[6],
+                ]);
+                let q_zero = q4_mul(qa_r, rel_q);
+                let mut q0_b = q4_unit(q4_mul(quat_conj_f64(q_zero), qb_r));
+                if q0_b[3] < 0.0 {
+                    q0_b = [-q0_b[0], -q0_b[1], -q0_b[2], -q0_b[3]];
+                }
+                q_default.extend_from_slice(&q0_b);
+                let arm_v = input
+                    .joint_armature
+                    .get(&jt.name)
+                    .copied()
+                    .unwrap_or(input.default_armature)
+                    .max(0.0);
+                armature.extend_from_slice(&[arm_v; 3]);
+                let fl_v = input
+                    .joint_frictionloss
+                    .get(&jt.name)
+                    .copied()
+                    .unwrap_or(input.default_frictionloss)
+                    .max(0.0);
+                fricloss_list.extend_from_slice(&[fl_v; 3]);
+                q_cursor += 4;
+                v_cursor += 3;
             } else {
                 let jcode = if jt.joint_type == "prismatic" {
                     JOINT_PRISMATIC
@@ -1151,13 +1410,9 @@ pub fn compile_articulation_topology(input: &GraphTopologyInput) -> Result<Artic
             cur = parent[c];
         }
         let v0 = v_offset[tb];
-        if n_v_body[tb] == 6 {
-            dof_parent[v0] = p_dof;
-            for d in 1..6 {
-                dof_parent[v0 + d] = (v0 + d - 1) as i32;
-            }
-        } else {
-            dof_parent[v0] = p_dof;
+        dof_parent[v0] = p_dof;
+        for d in 1..n_v_body[tb] {
+            dof_parent[v0 + d] = (v0 + d - 1) as i32;
         }
     }
 
@@ -1690,6 +1945,19 @@ pub fn build_box_stack_tree_rs(
 // Solver Configuration, Contact Cache, and Solver State
 // ============================================================================
 
+/// Contact constraint solver backend for [`FeatherstoneSolverG`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContactSolverKind {
+    /// Primal-velocity-cached Delassus Projected Gauss-Seidel (default).
+    #[default]
+    Pgs,
+    /// Temporal Gauss-Seidel: substepped position-level PGS with contact refresh.
+    Tgs,
+    /// Damped semismooth Newton / active-set Cholesky dual-projected normal solver (Wave 14).
+    Newton,
+}
+
 /// Configuration for [`FeatherstoneSolverG`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1717,6 +1985,24 @@ pub struct FeatherstoneConfig {
     pub frictionloss: Vec<f64>,
     /// Per-material `mu_scale` lookup table (indexed by `SdfQuery::mat_id`).
     pub mat_mu_scales: Vec<f64>,
+    /// MuJoCo soft-constraint `solref = [timeconst, dampratio]` or direct `[-stiffness, -damping]`.
+    /// `[0.0, 0.0]` (default) preserves legacy ERP/CFM Baumgarte behavior.
+    pub solref: [f64; 2],
+    /// MuJoCo piecewise-polynomial impedance `solimp = [dmin, dmax, width, midpoint, power]`.
+    pub solimp: [f64; 5],
+    /// Post-PGS zero-regularization tangential/frictionloss refinement iterations (0 disables).
+    pub noslip_iters: usize,
+    /// Coupled 4D/6D elliptic friction cone projection when `condim >= 4`.
+    pub elliptic_cone: bool,
+    /// Contact solver backend (`Pgs`, `Tgs`, or `Newton`).
+    pub contact_solver: ContactSolverKind,
+    /// Number of micro-substeps per macro step when `contact_solver == ContactSolverKind::Tgs`.
+    pub tgs_substeps: usize,
+    /// Optional per-material anisotropic friction table `[mu_fwd, mu_lat, mu_spin, mu_roll]`
+    /// indexed by `SdfQuery::mat_id`. When empty, isotropic `mat_mu_scales` + global spin/roll are used.
+    pub mat_props: Vec<[f64; 4]>,
+    /// Body-pair contact exclusion list `(graph_body_a, graph_body_b)` matching MuJoCo `<exclude>`.
+    pub excluded_pairs: Vec<(usize, usize)>,
 }
 
 impl Default for FeatherstoneConfig {
@@ -1738,6 +2024,14 @@ impl Default for FeatherstoneConfig {
             enable_body_body_contacts: false,
             frictionloss: Vec::new(),
             mat_mu_scales: DEFAULT_MAT_MU_SCALES.to_vec(),
+            solref: [0.0, 0.0],
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+            noslip_iters: 0,
+            elliptic_cone: false,
+            contact_solver: ContactSolverKind::Pgs,
+            tgs_substeps: 4,
+            mat_props: Vec::new(),
+            excluded_pairs: Vec::new(),
         }
     }
 }
@@ -1755,6 +2049,9 @@ struct ActiveContact<T: FsScalar> {
     n_w: [T; 3],
     pen: T,
     mu: T,
+    mu_lat: T,
+    mu_spin: T,
+    mu_roll: T,
     restitution: T,
 }
 
@@ -1797,6 +2094,10 @@ pub struct FeatherstoneSolverG<T: FsScalar> {
     foot_rank_of_collider: Vec<i32>,
     /// Flat `n_v * n_v` lookup table mapping `(k, i)` -> index in `ltdl_pairs` (`usize::MAX` if zero).
     ltdl_lut: Vec<usize>,
+    /// Precomputed CSR ancestor-chain DoF indices per tree body (for zero-skip `J * x` fast path).
+    body_anc_start: Vec<usize>,
+    body_anc_cnt: Vec<usize>,
+    body_anc_dofs: Vec<usize>,
 
     // Mutable simulation state
     pub q: Vec<T>,
@@ -1847,9 +2148,11 @@ pub struct FeatherstoneSolverG<T: FsScalar> {
     con_z: Vec<T>,
     con_w: Vec<[T; 36]>,
     con_bias: Vec<T>,
+    con_r_reg: Vec<T>,
+    con_use_sr: Vec<bool>,
     con_lam: Vec<[T; 6]>,
     con_lam_p: Vec<T>,
-    lim_rows: Vec<(usize, T, T)>,
+    lim_rows: Vec<(usize, T, [T; 3], T)>,
     lim_z: Vec<T>,
     lim_w: Vec<T>,
     lim_lam: Vec<T>,
@@ -1857,6 +2160,17 @@ pub struct FeatherstoneSolverG<T: FsScalar> {
     fl_z: Vec<T>,
     fl_lam: Vec<T>,
     solve_tmp: Vec<T>,
+    newton_a: Vec<T>,
+    newton_l: Vec<T>,
+    newton_res: Vec<T>,
+    newton_lam_old: Vec<T>,
+    newton_dlam: Vec<T>,
+    newton_active: Vec<bool>,
+    newton_idx_map: Vec<usize>,
+    newton_b_red: Vec<T>,
+    newton_x_red: Vec<T>,
+    tgs_foot_accum: Vec<[T; 3]>,
+    tgs_body_accum: Vec<[T; 3]>,
 }
 
 /// FP64 Featherstone solver (exact `< 1e-12` parity with Python `FeatherstoneRefSolver`).
@@ -1877,6 +2191,7 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         config.torsional_mu = config.torsional_mu.max(0.0);
         config.rolling_mu = config.rolling_mu.max(0.0);
         config.warm_start_factor = config.warm_start_factor.clamp(0.0, 1.0);
+        config.tgs_substeps = config.tgs_substeps.max(1);
         if config.mat_mu_scales.is_empty() {
             config.mat_mu_scales = DEFAULT_MAT_MU_SCALES.to_vec();
         }
@@ -1948,6 +2263,24 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             ltdl_lut[k * nv + i] = idx;
         }
 
+        // Precompute sorted unique ancestor DoF column lists per body for sparse Jacobian dots
+        let mut body_anc_start = Vec::with_capacity(nb);
+        let mut body_anc_cnt = Vec::with_capacity(nb);
+        let mut body_anc_dofs = Vec::new();
+        for b in 0..nb {
+            let mut dofs_b = Vec::new();
+            for &anc_b in tree.body_ancestors[b].iter().rev() {
+                let vo_b = tree.v_offset[anc_b];
+                for d in 0..tree.n_v_body[anc_b] {
+                    dofs_b.push(vo_b + d);
+                }
+            }
+            dofs_b.sort_unstable();
+            body_anc_start.push(body_anc_dofs.len());
+            body_anc_cnt.push(dofs_b.len());
+            body_anc_dofs.extend_from_slice(&dofs_b);
+        }
+
         let q: Vec<T> = tree.q_default.iter().map(|&v| T::from_f64(v)).collect();
         let qd = vec![T::ZERO; nv];
         let act_target: Vec<T> = tree.act_default.iter().map(|&v| T::from_f64(v)).collect();
@@ -1969,6 +2302,9 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             frictionloss,
             foot_rank_of_collider,
             ltdl_lut,
+            body_anc_start,
+            body_anc_cnt,
+            body_anc_dofs,
             q: if q.len() == nq { q } else { vec![T::ZERO; nq] },
             qd,
             act_target: if act_target.len() == na {
@@ -2015,18 +2351,32 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             con_z: vec![T::ZERO; mc * cd * nv],
             con_w: vec![[T::ZERO; 36]; mc],
             con_bias: vec![T::ZERO; mc],
+            con_r_reg: vec![T::ZERO; mc],
+            con_use_sr: vec![false; mc],
             con_lam: vec![[T::ZERO; 6]; mc],
             con_lam_p: vec![T::ZERO; mc],
             lim_rows: Vec::with_capacity(nb),
             lim_z: Vec::with_capacity(nb * nv),
             lim_w: Vec::with_capacity(nb),
             lim_lam: Vec::with_capacity(nb),
-            fl_rows: Vec::with_capacity(nb),
-            fl_z: Vec::with_capacity(nb * nv),
-            fl_lam: Vec::with_capacity(nb),
+            fl_rows: Vec::with_capacity(nb * 3),
+            fl_z: Vec::with_capacity(nb * 3 * nv),
+            fl_lam: Vec::with_capacity(nb * 3),
             solve_tmp: vec![T::ZERO; nv],
+            newton_a: vec![T::ZERO; mc * mc],
+            newton_l: vec![T::ZERO; mc * mc],
+            newton_res: vec![T::ZERO; mc],
+            newton_lam_old: vec![T::ZERO; mc],
+            newton_dlam: vec![T::ZERO; mc],
+            newton_active: vec![false; mc],
+            newton_idx_map: vec![0usize; mc],
+            newton_b_red: vec![T::ZERO; mc],
+            newton_x_red: vec![T::ZERO; mc],
+            tgs_foot_accum: vec![[T::ZERO; 3]; 0],
+            tgs_body_accum: vec![[T::ZERO; 3]; nb],
         };
         solver.foot_contact_forces = vec![[T::ZERO; 3]; solver.tree.n_feet];
+        solver.tgs_foot_accum = vec![[T::ZERO; 3]; solver.tree.n_feet];
         solver.reset();
         Ok(solver)
     }
@@ -2187,6 +2537,23 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         sv[5] * qdv,
                     ];
                     (q_rel, r_t, vj)
+                } else if jt == JOINT_SPHERICAL {
+                    let q_j = q4_unit([
+                        self.q[qo],
+                        self.q[qo + 1],
+                        self.q[qo + 2],
+                        self.q[qo + 3],
+                    ]);
+                    let q_rel = q4_unit(q4_mul(q_t, q_j));
+                    let vj = [
+                        self.qd[vo],
+                        self.qd[vo + 1],
+                        self.qd[vo + 2],
+                        T::ZERO,
+                        T::ZERO,
+                        T::ZERO,
+                    ];
+                    (q_rel, r_t, vj)
                 } else {
                     // JOINT_PRISMATIC
                     let disp = self.q[qo];
@@ -2271,6 +2638,25 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         out[k] = a_p[k] + sv[k] * qddv + cor[k];
                     }
                     out
+                } else if jt == JOINT_SPHERICAL {
+                    let s_qd = [
+                        self.qd[vo],
+                        self.qd[vo + 1],
+                        self.qd[vo + 2],
+                        T::ZERO,
+                        T::ZERO,
+                        T::ZERO,
+                    ];
+                    let s_qdd = match qdd {
+                        Some(s) => [s[vo], s[vo + 1], s[vo + 2], T::ZERO, T::ZERO, T::ZERO],
+                        None => [T::ZERO; 6],
+                    };
+                    let cor = spatial_cross_motion(self.fk_v_b[b], s_qd);
+                    let mut out = [T::ZERO; 6];
+                    for k in 0..6 {
+                        out[k] = a_p[k] + s_qdd[k] + cor[k];
+                    }
+                    out
                 } else {
                     a_p
                 }
@@ -2297,6 +2683,10 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             let vo = self.tree.v_offset[b];
             if jt == JOINT_FREE {
                 tau_out[vo..vo + 6].copy_from_slice(&self.rnea_f_b[b]);
+            } else if jt == JOINT_SPHERICAL {
+                tau_out[vo] = self.rnea_f_b[b][0];
+                tau_out[vo + 1] = self.rnea_f_b[b][1];
+                tau_out[vo + 2] = self.rnea_f_b[b][2];
             } else if jt == JOINT_REVOLUTE || jt == JOINT_PRISMATIC {
                 tau_out[vo] = v6_dot(self.s_vec[b], self.rnea_f_b[b]);
             }
@@ -2352,6 +2742,45 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         self.m_mat[(vo + r) * nv + (vo + c)] = ic[r][c];
                     }
                 }
+            } else if nv_b == 3 {
+                let ic = &self.crba_ic[b];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        self.m_mat[(vo + r) * nv + (vo + c)] = ic[r][c];
+                    }
+                }
+                for d_col in 0..3 {
+                    let mut f = [
+                        ic[0][d_col],
+                        ic[1][d_col],
+                        ic[2][d_col],
+                        ic[3][d_col],
+                        ic[4][d_col],
+                        ic[5][d_col],
+                    ];
+                    let mut j = b;
+                    while self.tree.parent[j] >= 0 {
+                        f = plucker_force_xform(self.fk_e_rel[j], self.fk_r_rel[j], f);
+                        j = self.tree.parent[j] as usize;
+                        let nv_j = self.tree.n_v_body[j];
+                        let vj = self.tree.v_offset[j];
+                        if nv_j == 1 {
+                            let val = v6_dot(self.s_vec[j], f);
+                            self.m_mat[(vo + d_col) * nv + vj] = val;
+                            self.m_mat[vj * nv + (vo + d_col)] = val;
+                        } else if nv_j == 3 {
+                            for k in 0..3 {
+                                self.m_mat[(vo + d_col) * nv + (vj + k)] = f[k];
+                                self.m_mat[(vj + k) * nv + (vo + d_col)] = f[k];
+                            }
+                        } else if nv_j == 6 {
+                            for k in 0..6 {
+                                self.m_mat[(vo + d_col) * nv + (vj + k)] = f[k];
+                                self.m_mat[(vj + k) * nv + (vo + d_col)] = f[k];
+                            }
+                        }
+                    }
+                }
             } else {
                 let sv = self.s_vec[b];
                 let mut f = m6_mul_v6(&self.crba_ic[b], sv);
@@ -2366,6 +2795,12 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         let val = v6_dot(self.s_vec[j], f);
                         self.m_mat[vo * nv + vj] = val;
                         self.m_mat[vj * nv + vo] = val;
+                    } else if nv_j == 3 {
+                        let vj = self.tree.v_offset[j];
+                        for k in 0..3 {
+                            self.m_mat[vo * nv + (vj + k)] = f[k];
+                            self.m_mat[(vj + k) * nv + vo] = f[k];
+                        }
                     } else if nv_j == 6 {
                         let vj = self.tree.v_offset[j];
                         for k in 0..6 {
@@ -2493,6 +2928,13 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         rows_out[row_base + k] += w[d][k];
                     }
                 }
+            } else if nv_j == 3 {
+                for d in 0..3 {
+                    let row_base = d * nv + vo;
+                    for k in 0..3 {
+                        rows_out[row_base + k] += w[d][k];
+                    }
+                }
             } else if nv_j == 1 {
                 let sv = self.s_vec[j];
                 for d in 0..3 {
@@ -2538,6 +2980,13 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         rows_out[row_base + k] += w[d][k];
                     }
                 }
+            } else if nv_j == 3 {
+                for d in 0..k_dirs {
+                    let row_base = d * nv + vo;
+                    for k in 0..3 {
+                        rows_out[row_base + k] += w[d][k];
+                    }
+                }
             } else if nv_j == 1 {
                 let sv = self.s_vec[j];
                 for d in 0..k_dirs {
@@ -2555,21 +3004,72 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         }
     }
 
+    #[inline]
+    fn dot_contact_row(&self, body_a: usize, body_b: i32, j_row: &[T], vec: &[T]) -> T {
+        let st_a = self.body_anc_start[body_a];
+        let sa = &self.body_anc_dofs[st_a..st_a + self.body_anc_cnt[body_a]];
+        if body_b < 0 {
+            let mut acc = T::ZERO;
+            for &k in sa {
+                acc += j_row[k] * vec[k];
+            }
+            return acc;
+        }
+        let bb = body_b as usize;
+        let st_b = self.body_anc_start[bb];
+        let sb = &self.body_anc_dofs[st_b..st_b + self.body_anc_cnt[bb]];
+        let (mut ia, mut ib) = (0usize, 0usize);
+        let mut acc = T::ZERO;
+        while ia < sa.len() && ib < sb.len() {
+            let ka = sa[ia];
+            let kb = sb[ib];
+            if ka < kb {
+                acc += j_row[ka] * vec[ka];
+                ia += 1;
+            } else if kb < ka {
+                acc += j_row[kb] * vec[kb];
+                ib += 1;
+            } else {
+                acc += j_row[ka] * vec[ka];
+                ia += 1;
+                ib += 1;
+            }
+        }
+        while ia < sa.len() {
+            let ka = sa[ia];
+            acc += j_row[ka] * vec[ka];
+            ia += 1;
+        }
+        while ib < sb.len() {
+            let kb = sb[ib];
+            acc += j_row[kb] * vec[kb];
+            ib += 1;
+        }
+        acc
+    }
+
+    #[inline]
+    fn is_pair_excluded(&self, tree_body_a: usize, tree_body_b: usize) -> bool {
+        if self.config.excluded_pairs.is_empty() {
+            return false;
+        }
+        let ga = self.tree.tree_to_graph_body[tree_body_a];
+        let gb = self.tree.tree_to_graph_body[tree_body_b];
+        self.config
+            .excluded_pairs
+            .iter()
+            .any(|&(a, b)| (a == ga && b == gb) || (a == gb && b == ga))
+    }
+
     // ------------------------------------------------------------------
     // Contact Detection (Capsule/Sphere-SDF + Optional Box-SDF / Box-Box)
     // ------------------------------------------------------------------
 
     #[inline]
-    fn eval_sdf_point(&self, pt_w: [T; 3]) -> (T, [T; 3], T) {
+    fn eval_sdf_point(&self, pt_w: [T; 3]) -> (T, [T; 3], usize) {
         let q = self
             .world
             .query(Vec3::new(pt_w[0].to_f64(), pt_w[1].to_f64(), pt_w[2].to_f64()));
-        let mat_len = self.config.mat_mu_scales.len();
-        let mu_mat = if mat_len > 0 {
-            self.config.mat_mu_scales[q.mat_id.min(mat_len - 1)]
-        } else {
-            1.0
-        };
         (
             T::from_f64(q.phi),
             [
@@ -2577,15 +3077,199 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 T::from_f64(q.normal.y()),
                 T::from_f64(q.normal.z()),
             ],
-            T::from_f64(mu_mat),
+            q.mat_id,
         )
+    }
+
+    #[inline]
+    fn resolve_sdf_friction(
+        &self,
+        col_mu: T,
+        mu_scale: T,
+        mat_id: usize,
+    ) -> (T, T, T, T) {
+        if !self.config.mat_props.is_empty() {
+            let mid = mat_id.min(self.config.mat_props.len() - 1);
+            let [mf, ml, ms, mr] = self.config.mat_props[mid];
+            (
+                col_mu * T::from_f64(mf.max(0.0)) * mu_scale,
+                col_mu * T::from_f64(ml.max(0.0)) * mu_scale,
+                T::from_f64(ms.max(0.0)) * mu_scale,
+                T::from_f64(mr.max(0.0)) * mu_scale,
+            )
+        } else {
+            let mat_len = self.config.mat_mu_scales.len();
+            let mu_mat = if mat_len > 0 {
+                T::from_f64(self.config.mat_mu_scales[mat_id.min(mat_len - 1)])
+            } else {
+                T::ONE
+            };
+            let mu_eff = col_mu * mu_mat * mu_scale;
+            (
+                mu_eff,
+                mu_eff,
+                T::from_f64(self.config.torsional_mu),
+                T::from_f64(self.config.rolling_mu),
+            )
+        }
+    }
+
+    /// 4-step Golden-Section refinement (+ 1 safeguarded parabolic polish step) along capsule
+    /// segment `[pa_w, pb_w]` to locate the deepest SDF contact on sharp box edges/corners (Wave 15A).
+    #[allow(clippy::too_many_arguments)]
+    fn capsule_golden_refine(
+        &self,
+        pa_w: [T; 3],
+        pb_w: [T; 3],
+        best_u_init: f64,
+        phi_samples: [f64; 5],
+        best_phi_in: T,
+        best_n_in: [T; 3],
+        best_mat_in: usize,
+        best_pt_in: [T; 3],
+    ) -> (T, [T; 3], usize, [T; 3]) {
+        const GR: f64 = 0.6180339887498949;
+        let seg = v3_sub(pb_w, pa_w);
+        let seg_len2 = v3_dot(seg, seg);
+        if !pa_w.iter().all(|v| v.is_finite_val())
+            || !pb_w.iter().all(|v| v.is_finite_val())
+            || !seg_len2.is_finite_val()
+            || seg_len2 < T::from_f64(1e-24)
+        {
+            return (best_phi_in, best_n_in, best_mat_in, best_pt_in);
+        }
+
+        let eval_at = |u: f64| -> (T, [T; 3], usize, [T; 3]) {
+            let uc = u.clamp(0.0, 1.0);
+            let ut = T::from_f64(uc);
+            let om = T::ONE - ut;
+            let pt = v3_add(v3_scale(pa_w, om), v3_scale(pb_w, ut));
+            let (phi, n, mat) = self.eval_sdf_point(pt);
+            (phi, n, mat, pt)
+        };
+
+        let mut best_phi = best_phi_in;
+        let mut best_n = best_n_in;
+        let mut best_mat = best_mat_in;
+        let mut best_pt = best_pt_in;
+
+        let u0 = if best_u_init.is_finite() {
+            best_u_init.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut u_lo = (u0 - 0.25).max(0.0);
+        let mut u_hi = (u0 + 0.25).min(1.0);
+        if u_hi <= u_lo {
+            return (best_phi, best_n, best_mat, best_pt);
+        }
+
+        let idx_lo = ((u_lo * 4.0).round() as usize).min(4);
+        let idx_hi = ((u_hi * 4.0).round() as usize).min(4);
+        let mut f_lo = if (u_lo - (idx_lo as f64) * 0.25).abs() <= 1e-12 {
+            phi_samples[idx_lo]
+        } else {
+            eval_at(u_lo).0.to_f64()
+        };
+        let mut f_hi = if (u_hi - (idx_hi as f64) * 0.25).abs() <= 1e-12 {
+            phi_samples[idx_hi]
+        } else {
+            eval_at(u_hi).0.to_f64()
+        };
+
+        let mut u1 = (u_hi - GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+        let mut u2 = (u_lo + GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+        let (p1, n1, m1, pt1) = eval_at(u1);
+        let (p2, n2, m2, pt2) = eval_at(u2);
+        let mut f1 = p1.to_f64();
+        let mut f2 = p2.to_f64();
+        if p1.is_finite_val() && (!best_phi.is_finite_val() || p1 < best_phi) {
+            best_phi = p1;
+            best_n = n1;
+            best_mat = m1;
+            best_pt = pt1;
+        }
+        if p2.is_finite_val() && (!best_phi.is_finite_val() || p2 < best_phi) {
+            best_phi = p2;
+            best_n = n2;
+            best_mat = m2;
+            best_pt = pt2;
+        }
+
+        for _ in 0..4 {
+            let go_left = if f1.is_finite() && f2.is_finite() {
+                f1 < f2
+            } else {
+                f1.is_finite()
+            };
+            if go_left {
+                u_hi = u2;
+                f_hi = f2;
+                u2 = u1;
+                f2 = f1;
+                u1 = (u_hi - GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+                let (px, nx, mx, ptx) = eval_at(u1);
+                f1 = px.to_f64();
+                if px.is_finite_val() && (!best_phi.is_finite_val() || px < best_phi) {
+                    best_phi = px;
+                    best_n = nx;
+                    best_mat = mx;
+                    best_pt = ptx;
+                }
+            } else {
+                u_lo = u1;
+                f_lo = f1;
+                u1 = u2;
+                f1 = f2;
+                u2 = (u_lo + GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+                let (px, nx, mx, ptx) = eval_at(u2);
+                f2 = px.to_f64();
+                if px.is_finite_val() && (!best_phi.is_finite_val() || px < best_phi) {
+                    best_phi = px;
+                    best_n = nx;
+                    best_mat = mx;
+                    best_pt = ptx;
+                }
+            }
+        }
+
+        // Single safeguarded parabolic polish step inside the final golden bracket
+        let (ul, fl, um, fm, ur, fr) = if f1.is_finite() && (!f2.is_finite() || f1 <= f2) {
+            (u_lo, f_lo, u1, f1, u2, f2)
+        } else {
+            (u1, f1, u2, f2, u_hi, f_hi)
+        };
+        if fl.is_finite() && fm.is_finite() && fr.is_finite() && ul < um && um < ur {
+            let a = um - ul;
+            let c = um - ur;
+            let da = fm - fl;
+            let db = fm - fr;
+            let num = a * a * db - c * c * da;
+            let den = 2.0 * (a * db - c * da);
+            if den.is_finite() && den.abs() > 1e-18 {
+                let up = um - num / den;
+                if up.is_finite() && up > ul && up < ur {
+                    let (pp, np, mp, ptp) = eval_at(up);
+                    if pp.is_finite_val() && (!best_phi.is_finite_val() || pp < best_phi) {
+                        best_phi = pp;
+                        best_n = np;
+                        best_mat = mp;
+                        best_pt = ptp;
+                    }
+                }
+            }
+        }
+
+        (best_phi, best_n, best_mat, best_pt)
     }
 
     fn detect_contacts_current(&mut self, mu_scale: T) {
         self.contacts.clear();
         let margin = T::from_f64(self.config.speculative_margin);
+        let tors_mu_cfg = T::from_f64(self.config.torsional_mu);
+        let roll_mu_cfg = T::from_f64(self.config.rolling_mu);
 
-        // 1. Capsule & Sphere colliders vs World SDF (exact parity with Python `detect_contacts`)
+        // 1. Capsule & Sphere colliders vs World SDF (with 4-step Golden-Section refinement)
         for cid in 0..self.tree.colliders.len() {
             let col = &self.tree.colliders[cid];
             let b = col.body_id;
@@ -2598,9 +3282,10 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             let fi = self.foot_rank_of_collider[cid];
 
             if col.is_sphere() {
-                let (phi, n, mu_mat) = self.eval_sdf_point(pa_w);
+                let (phi, n, mat_id) = self.eval_sdf_point(pa_w);
                 let gap = phi - r_c;
                 if gap < margin {
+                    let (mu_f, mu_l, mu_s, mu_r) = self.resolve_sdf_friction(mu_col, mu_scale, mat_id);
                     let p_con = v3_sub(pa_w, v3_scale(n, r_c));
                     self.contacts.push(ActiveContact {
                         key: (cid as i32, -1, 0),
@@ -2610,7 +3295,10 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         p_w: p_con,
                         n_w: n,
                         pen: -gap,
-                        mu: mu_col * mu_mat * mu_scale,
+                        mu: mu_f,
+                        mu_lat: mu_l,
+                        mu_spin: mu_s,
+                        mu_roll: mu_r,
                         restitution: rest_col,
                     });
                 }
@@ -2618,13 +3306,14 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 let pb_w = v3_add(self.fk_p_w[b], m3_mul_v3(self.fk_r_w[b], pb_loc));
                 let mid_w = v3_scale(v3_add(pa_w, pb_w), T::HALF);
                 let seg_len = T::from_f64(col.length());
-                let (phi_m, n_m, mu_m) = self.eval_sdf_point(mid_w);
+                let (phi_m, n_m, mat_m) = self.eval_sdf_point(mid_w);
                 if phi_m > r_c + T::from_f64(0.55) * seg_len + margin {
                     continue;
                 }
-                let (phi_a, n_a, mu_a) = self.eval_sdf_point(pa_w);
-                let (phi_b, n_b, mu_b) = self.eval_sdf_point(pb_w);
+                let (phi_a, n_a, mat_a) = self.eval_sdf_point(pa_w);
+                let (phi_b, n_b, mat_b) = self.eval_sdf_point(pb_w);
                 if phi_a - r_c < margin {
+                    let (mu_f, mu_l, mu_s, mu_r) = self.resolve_sdf_friction(mu_col, mu_scale, mat_a);
                     self.contacts.push(ActiveContact {
                         key: (cid as i32, -1, 0),
                         body_a: b,
@@ -2633,11 +3322,15 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         p_w: v3_sub(pa_w, v3_scale(n_a, r_c)),
                         n_w: n_a,
                         pen: r_c - phi_a,
-                        mu: mu_col * mu_a * mu_scale,
+                        mu: mu_f,
+                        mu_lat: mu_l,
+                        mu_spin: mu_s,
+                        mu_roll: mu_r,
                         restitution: rest_col,
                     });
                 }
                 if phi_b - r_c < margin {
+                    let (mu_f, mu_l, mu_s, mu_r) = self.resolve_sdf_friction(mu_col, mu_scale, mat_b);
                     self.contacts.push(ActiveContact {
                         key: (cid as i32, -1, 1),
                         body_a: b,
@@ -2646,35 +3339,72 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         p_w: v3_sub(pb_w, v3_scale(n_b, r_c)),
                         n_w: n_b,
                         pen: r_c - phi_b,
-                        mu: mu_col * mu_b * mu_scale,
+                        mu: mu_f,
+                        mu_lat: mu_l,
+                        mu_spin: mu_s,
+                        mu_roll: mu_r,
                         restitution: rest_col,
                     });
                 }
 
                 let mut best_phi = phi_m;
                 let mut best_n = n_m;
-                let mut best_mu = mu_m;
+                let mut best_mat = mat_m;
                 let mut best_pt = mid_w;
-                for &u_f in &[0.25_f64, 0.75_f64] {
+                let mut best_u = 0.5_f64;
+                let mut phi_samples = [
+                    phi_a.to_f64(),
+                    0.0,
+                    phi_m.to_f64(),
+                    0.0,
+                    phi_b.to_f64(),
+                ];
+                for &(si, u_f) in &[(1usize, 0.25_f64), (3usize, 0.75_f64)] {
                     let u_s = T::from_f64(u_f);
                     let om = T::ONE - u_s;
                     let pt_s = v3_add(v3_scale(pa_w, om), v3_scale(pb_w, u_s));
-                    let (phi_s, n_s, mu_s) = self.eval_sdf_point(pt_s);
+                    let (phi_s, n_s, mat_s) = self.eval_sdf_point(pt_s);
+                    phi_samples[si] = phi_s.to_f64();
                     if phi_s < best_phi {
                         best_phi = phi_s;
                         best_n = n_s;
-                        best_mu = mu_s;
+                        best_mat = mat_s;
                         best_pt = pt_s;
+                        best_u = u_f;
                     }
                 }
+                let end_min = phi_a.min_val(phi_b);
+                let n_dot_ab = v3_dot(n_a, n_b);
+                let n_dot_best_a = v3_dot(best_n, n_a);
+                let thr_gs = T::from_f64(0.998);
+                if best_phi < end_min - T::from_f64(1e-4)
+                    || n_dot_ab < thr_gs
+                    || n_dot_best_a < thr_gs
+                {
+                    let (gp, gn, gmat, gpt) = self.capsule_golden_refine(
+                        pa_w,
+                        pb_w,
+                        best_u,
+                        phi_samples,
+                        best_phi,
+                        best_n,
+                        best_mat,
+                        best_pt,
+                    );
+                    best_phi = gp;
+                    best_n = gn;
+                    best_mat = gmat;
+                    best_pt = gpt;
+                }
                 if best_phi - r_c < margin {
-                    let end_min = phi_a.min_val(phi_b);
                     let n_dot_a = v3_dot(best_n, n_a);
                     let n_dot_b = v3_dot(best_n, n_b);
                     let thr = T::from_f64(0.995);
                     if (best_phi < end_min - T::from_f64(1e-4))
                         || (n_dot_a < thr && n_dot_b < thr)
                     {
+                        let (mu_f, mu_l, mu_s, mu_r) =
+                            self.resolve_sdf_friction(mu_col, mu_scale, best_mat);
                         self.contacts.push(ActiveContact {
                             key: (cid as i32, -1, 2),
                             body_a: b,
@@ -2683,7 +3413,10 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                             p_w: v3_sub(best_pt, v3_scale(best_n, r_c)),
                             n_w: best_n,
                             pen: r_c - best_phi,
-                            mu: mu_col * best_mu * mu_scale,
+                            mu: mu_f,
+                            mu_lat: mu_l,
+                            mu_spin: mu_s,
+                            mu_roll: mu_r,
                             restitution: rest_col,
                         });
                     }
@@ -2708,8 +3441,9 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 let sz = if (ci & 4) == 0 { -he[2] } else { he[2] };
                 let corner_loc = v3_add(c_loc, [sx, sy, sz]);
                 let corner_w = v3_add(pb, m3_mul_v3(rb, corner_loc));
-                let (phi, n, mu_mat) = self.eval_sdf_point(corner_w);
+                let (phi, n, mat_id) = self.eval_sdf_point(corner_w);
                 if phi < margin {
+                    let (mu_f, mu_l, mu_s, mu_r) = self.resolve_sdf_friction(mu_b, mu_scale, mat_id);
                     self.contacts.push(ActiveContact {
                         key: (10000 + bi as i32, -1, ci as u8),
                         body_a: b,
@@ -2718,7 +3452,10 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                         p_w: corner_w,
                         n_w: n,
                         pen: -phi,
-                        mu: mu_b * mu_mat * mu_scale,
+                        mu: mu_f,
+                        mu_lat: mu_l,
+                        mu_spin: mu_s,
+                        mu_roll: mu_r,
                         restitution: rest_b,
                     });
                 }
@@ -2743,7 +3480,7 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                     }
                     let ca = &self.tree.colliders[i];
                     let cb = &self.tree.colliders[j];
-                    if ca.body_id == cb.body_id {
+                    if ca.body_id == cb.body_id || self.is_pair_excluded(ca.body_id, cb.body_id) {
                         continue;
                     }
                     let pa = v3_add(
@@ -2776,6 +3513,9 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                             n_w: n,
                             pen: -gap,
                             mu: mu_c,
+                            mu_lat: mu_c,
+                            mu_spin: tors_mu_cfg,
+                            mu_roll: roll_mu_cfg,
                             restitution: rest_c,
                         });
                     }
@@ -2801,7 +3541,7 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         let bb_spec = &self.tree.box_colliders[idx_b];
         let body_a = ba_spec.body_id;
         let body_b = bb_spec.body_id;
-        if body_a == body_b {
+        if body_a == body_b || self.is_pair_excluded(body_a, body_b) {
             return;
         }
         let ra = self.fk_r_w[body_a];
@@ -2971,6 +3711,8 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         poly = clip_plane(&poly, v3_scale(ax_v, -T::ONE), -ref_v_d + he_ref[ref_v]);
 
         let mu_c = T::from_f64(ba_spec.mu.min(bb_spec.mu)) * mu_scale;
+        let tors_mu_cfg = T::from_f64(self.config.torsional_mu);
+        let roll_mu_cfg = T::from_f64(self.config.rolling_mu);
         let rest_c = T::from_f64(ba_spec.restitution.max(bb_spec.restitution));
 
         let mut cands: Vec<([T; 3], T)> = Vec::with_capacity(poly.len());
@@ -2997,18 +3739,619 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 n_w: best_axis,
                 pen,
                 mu: mu_c,
+                mu_lat: mu_c,
+                mu_spin: tors_mu_cfg,
+                mu_roll: roll_mu_cfg,
                 restitution: rest_c,
             });
         }
     }
 
     // ------------------------------------------------------------------
-    // Full Single Substep (FK + RNEA + CRBA + Sparse L^T D L + Delassus PGS)
+    // Contact Friction Step (Iso/Aniso/Elliptic), Active-Set Newton, Substep
     // ------------------------------------------------------------------
 
-    /// Execute one complete generalized-coordinate substep with optional custom `dt`.
+    /// Apply a single contact's tangential (2D), torsional (4D), and rolling (6D) impulse update.
+    /// Returns the maximum absolute impulse change for `noslip_iters` convergence checks.
+    fn contact_friction_step(&mut self, ci: usize, cd: usize, nv: usize, eps_reg: T) -> T {
+        let con = self.contacts[ci];
+        let lam_n = self.con_lam[ci][0];
+        let j_base = ci * cd * nv;
+        let w_blk = &self.con_w[ci];
+        let mut lam = self.con_lam[ci];
+        let mut max_d = T::ZERO;
+
+        let l1_old = lam[1];
+        let l2_old = lam[2];
+        let mut t1_new = T::ZERO;
+        let mut t2_new = T::ZERO;
+
+        let is_aniso = (con.mu_lat - con.mu).abs() > T::EPS_NORM;
+
+        if self.config.elliptic_cone && cd >= 4 {
+            let mut ls_new = T::ZERO;
+            let mut r1_new = T::ZERO;
+            let mut r2_new = T::ZERO;
+            if lam_n > T::EPS_CAP {
+                if con.mu > T::EPS_CAP || con.mu_lat > T::EPS_CAP {
+                    let j1 = j_base + nv;
+                    let j2 = j_base + 2 * nv;
+                    let vt1 = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j1..j1 + nv],
+                        &self.qd_cur,
+                    );
+                    let vt2 = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j2..j2 + nv],
+                        &self.qd_cur,
+                    );
+                    let w11 = w_blk[cd + 1] + eps_reg;
+                    let w12 = w_blk[cd + 2];
+                    let w22 = w_blk[2 * cd + 2] + eps_reg;
+                    let (a1, a2) = solve_2x2_unconstrained(w11, w12, w22, vt1, vt2, l1_old, l2_old);
+                    t1_new = a1;
+                    t2_new = a2;
+                }
+                if con.mu_spin > T::EPS_CAP {
+                    let j3 = j_base + 3 * nv;
+                    let ws = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j3..j3 + nv],
+                        &self.qd_cur,
+                    );
+                    let wss = (w_blk[3 * cd + 3] + eps_reg).max_val(T::EPS_DET);
+                    ls_new = lam[3] - ws / wss;
+                }
+                if cd >= 6 && con.mu_roll > T::EPS_CAP {
+                    let j4 = j_base + 4 * nv;
+                    let j5 = j_base + 5 * nv;
+                    let wr1 = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j4..j4 + nv],
+                        &self.qd_cur,
+                    );
+                    let wr2 = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j5..j5 + nv],
+                        &self.qd_cur,
+                    );
+                    let w44 = w_blk[4 * cd + 4] + eps_reg;
+                    let w45 = w_blk[4 * cd + 5];
+                    let w55 = w_blk[5 * cd + 5] + eps_reg;
+                    let (ar1, ar2) =
+                        solve_2x2_unconstrained(w44, w45, w55, wr1, wr2, lam[4], lam[5]);
+                    r1_new = ar1;
+                    r2_new = ar2;
+                }
+
+                // Exact 4D/6D elliptic cone Euclidean closest-point projection (1D KKT secular solve)
+                let c1 = if con.mu > T::EPS_CAP {
+                    con.mu * lam_n
+                } else {
+                    T::ZERO
+                };
+                let c2 = if con.mu_lat > T::EPS_CAP {
+                    con.mu_lat * lam_n
+                } else {
+                    T::ZERO
+                };
+                let cs = if con.mu_spin > T::EPS_CAP {
+                    con.mu_spin * lam_n
+                } else {
+                    T::ZERO
+                };
+                let cr = if cd >= 6 && con.mu_roll > T::EPS_CAP {
+                    con.mu_roll * lam_n
+                } else {
+                    T::ZERO
+                };
+                let proj = project_ellipsoid_kkt(
+                    [t1_new, t2_new, ls_new, r1_new, r2_new],
+                    [c1, c2, cs, cr, cr],
+                    0.0,
+                );
+                t1_new = proj[0];
+                t2_new = proj[1];
+                ls_new = proj[2];
+                if cd >= 6 {
+                    r1_new = proj[3];
+                    r2_new = proj[4];
+                }
+            }
+
+            let dt1 = t1_new - l1_old;
+            let dt2 = t2_new - l2_old;
+            if dt1 != T::ZERO || dt2 != T::ZERO {
+                max_d = max_d.max_val(dt1.abs().max_val(dt2.abs()));
+                lam[1] = t1_new;
+                lam[2] = t2_new;
+                let z1 = j_base + nv;
+                let z2 = j_base + 2 * nv;
+                for k in 0..nv {
+                    self.qd_cur[k] += dt1 * self.con_z[z1 + k] + dt2 * self.con_z[z2 + k];
+                }
+            }
+            let dls = ls_new - lam[3];
+            if dls != T::ZERO {
+                max_d = max_d.max_val(dls.abs());
+                lam[3] = ls_new;
+                let z3 = j_base + 3 * nv;
+                for k in 0..nv {
+                    self.qd_cur[k] += dls * self.con_z[z3 + k];
+                }
+            }
+            if cd >= 6 {
+                let dr1 = r1_new - lam[4];
+                let dr2 = r2_new - lam[5];
+                if dr1 != T::ZERO || dr2 != T::ZERO {
+                    max_d = max_d.max_val(dr1.abs().max_val(dr2.abs()));
+                    lam[4] = r1_new;
+                    lam[5] = r2_new;
+                    let z4 = j_base + 4 * nv;
+                    let z5 = j_base + 5 * nv;
+                    for k in 0..nv {
+                        self.qd_cur[k] += dr1 * self.con_z[z4 + k] + dr2 * self.con_z[z5 + k];
+                    }
+                }
+            }
+            self.con_lam[ci] = lam;
+            return max_d;
+        }
+
+        // Sequential Gauss-Seidel tangent -> spin -> rolling
+        let cap_f = con.mu * lam_n;
+        let cap_l = con.mu_lat * lam_n;
+        if cap_f > T::EPS_CAP || cap_l > T::EPS_CAP {
+            let j1 = j_base + nv;
+            let j2 = j_base + 2 * nv;
+            let vt1 = self.dot_contact_row(
+                con.body_a,
+                con.body_b,
+                &self.con_j[j1..j1 + nv],
+                &self.qd_cur,
+            );
+            let vt2 = self.dot_contact_row(
+                con.body_a,
+                con.body_b,
+                &self.con_j[j2..j2 + nv],
+                &self.qd_cur,
+            );
+            let w11 = w_blk[cd + 1] + eps_reg;
+            let w12 = w_blk[cd + 2];
+            let w22 = w_blk[2 * cd + 2] + eps_reg;
+            let (t1_try, t2_try) = solve_2x2_unconstrained(w11, w12, w22, vt1, vt2, l1_old, l2_old);
+            if is_aniso {
+                let (p1, p2) = project_2d_aniso(t1_try, t2_try, cap_f, cap_l);
+                t1_new = p1;
+                t2_new = p2;
+            } else {
+                let r_t = t1_try.hypot(t2_try);
+                if r_t > cap_f && r_t > T::EPS_CAP {
+                    let sc = cap_f / r_t;
+                    t1_new = t1_try * sc;
+                    t2_new = t2_try * sc;
+                } else {
+                    t1_new = t1_try;
+                    t2_new = t2_try;
+                }
+            }
+        }
+        let dt1 = t1_new - l1_old;
+        let dt2 = t2_new - l2_old;
+        if dt1 != T::ZERO || dt2 != T::ZERO {
+            max_d = max_d.max_val(dt1.abs().max_val(dt2.abs()));
+            lam[1] = t1_new;
+            lam[2] = t2_new;
+            let z1 = j_base + nv;
+            let z2 = j_base + 2 * nv;
+            for k in 0..nv {
+                self.qd_cur[k] += dt1 * self.con_z[z1 + k] + dt2 * self.con_z[z2 + k];
+            }
+        }
+
+        if cd >= 4 {
+            let cap_s = con.mu_spin * lam_n;
+            let ls_new = if cap_s > T::EPS_CAP {
+                let j3 = j_base + 3 * nv;
+                let ws = self.dot_contact_row(
+                    con.body_a,
+                    con.body_b,
+                    &self.con_j[j3..j3 + nv],
+                    &self.qd_cur,
+                );
+                let w_ss = (w_blk[3 * cd + 3] + eps_reg).max_val(T::EPS_DET);
+                (lam[3] - ws / w_ss).clamp_val(-cap_s, cap_s)
+            } else {
+                T::ZERO
+            };
+            let dls = ls_new - lam[3];
+            if dls != T::ZERO {
+                max_d = max_d.max_val(dls.abs());
+                lam[3] = ls_new;
+                let z3 = j_base + 3 * nv;
+                for k in 0..nv {
+                    self.qd_cur[k] += dls * self.con_z[z3 + k];
+                }
+            }
+        }
+
+        if cd >= 6 {
+            let cap_r = con.mu_roll * lam_n;
+            let (r1_new, r2_new) = if cap_r > T::EPS_CAP {
+                let j4 = j_base + 4 * nv;
+                let j5 = j_base + 5 * nv;
+                let wr1 = self.dot_contact_row(
+                    con.body_a,
+                    con.body_b,
+                    &self.con_j[j4..j4 + nv],
+                    &self.qd_cur,
+                );
+                let wr2 = self.dot_contact_row(
+                    con.body_a,
+                    con.body_b,
+                    &self.con_j[j5..j5 + nv],
+                    &self.qd_cur,
+                );
+                let w44 = w_blk[4 * cd + 4] + eps_reg;
+                let w45 = w_blk[4 * cd + 5];
+                let w55 = w_blk[5 * cd + 5] + eps_reg;
+                let (r1_try, r2_try) =
+                    solve_2x2_unconstrained(w44, w45, w55, wr1, wr2, lam[4], lam[5]);
+                let rr = r1_try.hypot(r2_try);
+                if rr > cap_r && rr > T::EPS_CAP {
+                    let sc = cap_r / rr;
+                    (r1_try * sc, r2_try * sc)
+                } else {
+                    (r1_try, r2_try)
+                }
+            } else {
+                (T::ZERO, T::ZERO)
+            };
+            let dr1 = r1_new - lam[4];
+            let dr2 = r2_new - lam[5];
+            if dr1 != T::ZERO || dr2 != T::ZERO {
+                max_d = max_d.max_val(dr1.abs().max_val(dr2.abs()));
+                lam[4] = r1_new;
+                lam[5] = r2_new;
+                let z4 = j_base + 4 * nv;
+                let z5 = j_base + 5 * nv;
+                for k in 0..nv {
+                    self.qd_cur[k] += dr1 * self.con_z[z4 + k] + dr2 * self.con_z[z5 + k];
+                }
+            }
+        }
+
+        self.con_lam[ci] = lam;
+        max_d
+    }
+
+    /// Reduced active-set Cholesky solve on `self.newton_a` (`n_c x n_c`).
+    fn chol_solve_reduced(
+        n_c: usize,
+        k_act: usize,
+        idx_map: &[usize],
+        damp: T,
+        b_red: &[T],
+        x_red: &mut [T],
+        mat_a: &[T],
+        mat_l: &mut [T],
+    ) -> bool {
+        let piv_min = T::from_f64(1e-18);
+        for i in 0..k_act {
+            let ir = idx_map[i];
+            for j in 0..=i {
+                let jc = idx_map[j];
+                let mut sum = mat_a[ir * n_c + jc];
+                if i == j {
+                    sum += damp;
+                }
+                for m in 0..j {
+                    sum -= mat_l[i * n_c + m] * mat_l[j * n_c + m];
+                }
+                if i == j {
+                    if !(sum > piv_min) || !sum.is_finite_val() {
+                        return false;
+                    }
+                    mat_l[i * n_c + i] = sum.sqrt();
+                } else {
+                    mat_l[i * n_c + j] = sum / mat_l[j * n_c + j];
+                }
+            }
+        }
+        for i in 0..k_act {
+            let mut s = b_red[i];
+            for m in 0..i {
+                s -= mat_l[i * n_c + m] * x_red[m];
+            }
+            x_red[i] = s / mat_l[i * n_c + i];
+        }
+        for i in (0..k_act).rev() {
+            let mut s = x_red[i];
+            for m in (i + 1)..k_act {
+                s -= mat_l[m * n_c + i] * x_red[m];
+            }
+            x_red[i] = s / mat_l[i * n_c + i];
+        }
+        true
+    }
+
+    /// Wave 14 damped semismooth Newton / active-set Cholesky dual-projected normal solver.
+    fn newton_normal_solve(&mut self, n_c: usize, cd: usize, nv: usize) -> bool {
+        for i in 0..n_c {
+            let con = self.contacts[i];
+            let ibase = i * cd * nv;
+            let vn = self.dot_contact_row(
+                con.body_a,
+                con.body_b,
+                &self.con_j[ibase..ibase + nv],
+                &self.qd_cur,
+            );
+            let ln = self.con_lam[i][0];
+            self.newton_lam_old[i] = ln;
+            let mut r_i = self.con_bias[i] - vn;
+            if self.con_use_sr[i] {
+                r_i -= self.con_r_reg[i] * ln;
+            }
+            self.newton_res[i] = r_i;
+            self.newton_dlam[i] = T::ZERO;
+            self.newton_active[i] = true;
+        }
+
+        let max_passes = (n_c * 2 + 4).min(24);
+        let mut last_dropped: i32 = -1;
+        let mut solved = true;
+        let mut converged = false;
+        let mut seen_masks = [0u64; 24];
+        let mut n_seen = 0usize;
+        let mut seen_sets: Vec<Vec<bool>> = Vec::new();
+
+        for _ in 0..max_passes {
+            if n_c <= 64 {
+                let mut cur_mask = 0u64;
+                for i in 0..n_c {
+                    if self.newton_active[i] {
+                        cur_mask |= 1u64 << i;
+                    }
+                }
+                if seen_masks[..n_seen].contains(&cur_mask) {
+                    solved = false;
+                    break;
+                }
+                seen_masks[n_seen] = cur_mask;
+                n_seen += 1;
+            } else {
+                if seen_sets.iter().any(|s| s.as_slice() == &self.newton_active[..n_c]) {
+                    solved = false;
+                    break;
+                }
+                seen_sets.push(self.newton_active[..n_c].to_vec());
+            }
+
+            let mut k_act = 0usize;
+            for i in 0..n_c {
+                if self.newton_active[i] {
+                    self.newton_idx_map[k_act] = i;
+                    k_act += 1;
+                } else {
+                    self.newton_dlam[i] = -self.newton_lam_old[i];
+                }
+            }
+
+            if k_act > 0 {
+                let mut tr = T::ZERO;
+                for r in 0..k_act {
+                    let ir = self.newton_idx_map[r];
+                    let mut br = self.newton_res[ir];
+                    for j in 0..n_c {
+                        if !self.newton_active[j] {
+                            br -= self.newton_a[ir * n_c + j] * (-self.newton_lam_old[j]);
+                        }
+                    }
+                    self.newton_b_red[r] = br;
+                    tr += self.newton_a[ir * n_c + ir];
+                }
+                let avg_diag = tr / T::from_f64(k_act as f64);
+                let mut ok = Self::chol_solve_reduced(
+                    n_c,
+                    k_act,
+                    &self.newton_idx_map,
+                    T::ZERO,
+                    &self.newton_b_red,
+                    &mut self.newton_x_red,
+                    &self.newton_a,
+                    &mut self.newton_l,
+                );
+                if !ok {
+                    let damp1 = (T::from_f64(1e-6) * avg_diag).max_val(T::from_f64(1e-7));
+                    ok = Self::chol_solve_reduced(
+                        n_c,
+                        k_act,
+                        &self.newton_idx_map,
+                        damp1,
+                        &self.newton_b_red,
+                        &mut self.newton_x_red,
+                        &self.newton_a,
+                        &mut self.newton_l,
+                    );
+                }
+                if !ok {
+                    let damp2 = (T::from_f64(1e-3) * avg_diag).max_val(T::from_f64(1e-4));
+                    ok = Self::chol_solve_reduced(
+                        n_c,
+                        k_act,
+                        &self.newton_idx_map,
+                        damp2,
+                        &self.newton_b_red,
+                        &mut self.newton_x_red,
+                        &self.newton_a,
+                        &mut self.newton_l,
+                    );
+                }
+                if !ok {
+                    solved = false;
+                    break;
+                }
+                for r in 0..k_act {
+                    self.newton_dlam[self.newton_idx_map[r]] = self.newton_x_red[r];
+                }
+            }
+
+            let mut bad_primal: i32 = -1;
+            let mut min_lam = T::from_f64(-1e-9);
+            for i in 0..n_c {
+                if !self.newton_active[i] {
+                    continue;
+                }
+                let lnew = self.newton_lam_old[i] + self.newton_dlam[i];
+                if !lnew.is_finite_val() {
+                    solved = false;
+                    break;
+                }
+                if lnew < min_lam {
+                    min_lam = lnew;
+                    bad_primal = i as i32;
+                }
+            }
+            if !solved {
+                break;
+            }
+            if bad_primal >= 0 {
+                self.newton_active[bad_primal as usize] = false;
+                last_dropped = bad_primal;
+                continue;
+            }
+
+            let mut bad_dual: i32 = -1;
+            let mut min_grad = T::ZERO;
+            let mut bad_dual_fallback: i32 = -1;
+            let mut min_grad_fallback = T::ZERO;
+            for i in 0..n_c {
+                if self.newton_active[i] {
+                    continue;
+                }
+                let mut g = -self.newton_res[i];
+                for j in 0..n_c {
+                    g += self.newton_a[i * n_c + j] * self.newton_dlam[j];
+                }
+                let thr = -T::from_f64(1e-7) * T::ONE.max_val(self.newton_res[i].abs());
+                if g < thr {
+                    if i as i32 == last_dropped {
+                        if g < min_grad_fallback {
+                            min_grad_fallback = g;
+                            bad_dual_fallback = i as i32;
+                        }
+                    } else if g < min_grad {
+                        min_grad = g;
+                        bad_dual = i as i32;
+                    }
+                }
+            }
+            if bad_dual < 0 {
+                bad_dual = bad_dual_fallback;
+            }
+            if bad_dual >= 0 {
+                self.newton_active[bad_dual as usize] = true;
+                last_dropped = -1;
+                continue;
+            }
+            converged = true;
+            break;
+        }
+
+        if !solved || !converged {
+            return false;
+        }
+        for i in 0..n_c {
+            let ln_new = (self.newton_lam_old[i] + self.newton_dlam[i]).max_val(T::ZERO);
+            let dn = ln_new - self.newton_lam_old[i];
+            if dn != T::ZERO {
+                self.con_lam[i][0] = ln_new;
+                let ibase = i * cd * nv;
+                for k in 0..nv {
+                    self.qd_cur[k] += dn * self.con_z[ibase + k];
+                }
+            }
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Full Single Substep (FK + RNEA + CRBA + Sparse L^T D L + Contact Solver)
+    // ------------------------------------------------------------------
+
+    /// Execute one complete generalized-coordinate macro step with optional custom `dt`.
+    /// When `contact_solver == ContactSolverKind::Tgs`, performs `tgs_substeps` position-level
+    /// micro-substeps with contact refresh and macro-averaged contact force telemetry.
     pub fn step_single(&mut self, dt_override: Option<f64>) -> Result<FeatherstoneStepDiag, String> {
-        let h = T::from_f64(dt_override.unwrap_or(self.config.dt));
+        let h_macro = T::from_f64(dt_override.unwrap_or(self.config.dt));
+        if self.config.contact_solver == ContactSolverKind::Tgs {
+            let n_tgs = self.config.tgs_substeps.max(1);
+            let h_sub = h_macro / T::from_f64(n_tgs as f64);
+            let inv_tgs = T::ONE / T::from_f64(n_tgs as f64);
+            if self.tgs_foot_accum.len() != self.tree.n_feet {
+                self.tgs_foot_accum.resize(self.tree.n_feet, [T::ZERO; 3]);
+            }
+            if self.tgs_body_accum.len() != self.tree.n_bodies {
+                self.tgs_body_accum.resize(self.tree.n_bodies, [T::ZERO; 3]);
+            }
+            for f in &mut self.tgs_foot_accum {
+                *f = [T::ZERO; 3];
+            }
+            for f in &mut self.tgs_body_accum {
+                *f = [T::ZERO; 3];
+            }
+            let mut total_imp = 0.0_f64;
+            let mut max_pen = 0.0_f64;
+            let mut last_diag = FeatherstoneStepDiag::default();
+            for _ in 0..n_tgs {
+                last_diag = self.step_micro(h_sub)?;
+                total_imp += last_diag.total_normal_impulse;
+                if last_diag.max_penetration_m > max_pen {
+                    max_pen = last_diag.max_penetration_m;
+                }
+                for (dst, src) in self
+                    .tgs_foot_accum
+                    .iter_mut()
+                    .zip(self.foot_contact_forces.iter())
+                {
+                    *dst = v3_add(*dst, *src);
+                }
+                for (dst, src) in self
+                    .tgs_body_accum
+                    .iter_mut()
+                    .zip(self.body_contact_forces.iter())
+                {
+                    *dst = v3_add(*dst, *src);
+                }
+            }
+            for (dst, src) in self
+                .foot_contact_forces
+                .iter_mut()
+                .zip(self.tgs_foot_accum.iter())
+            {
+                *dst = v3_scale(*src, inv_tgs);
+            }
+            for (dst, src) in self
+                .body_contact_forces
+                .iter_mut()
+                .zip(self.tgs_body_accum.iter())
+            {
+                *dst = v3_scale(*src, inv_tgs);
+            }
+            last_diag.max_penetration_m = max_pen;
+            last_diag.total_normal_impulse = total_imp;
+            return Ok(last_diag);
+        }
+        self.step_micro(h_macro)
+    }
+
+    fn step_micro(&mut self, h: T) -> Result<FeatherstoneStepDiag, String> {
         let nb = self.tree.n_bodies;
         let nv = self.tree.n_v;
         let m_scale = T::from_f64(self.mass_scale);
@@ -3039,12 +4382,49 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             self.rhs_q[r] = acc - h * self.c_bias[r];
         }
 
-        // 3. Implicit joint PD + speed-derated torque saturation (exact match to tree.py:2900-2937)
+        // 3. Implicit joint PD + speed-derated torque saturation (1-DoF + 3-DoF spherical)
         for b in 0..nb {
             self.j_mode_unsat[b] = false;
             self.j_tau_sat[b] = T::ZERO;
             self.j_kp_eff[b] = T::ZERO;
             self.j_kd_eff[b] = T::ZERO;
+            if self.tree.joint_type[b] == JOINT_SPHERICAL {
+                let vo = self.tree.v_offset[b];
+                let qo = self.tree.q_offset[b];
+                let kd = T::from_f64(self.tree.kd[b]) * kd_s;
+                let kp = T::from_f64(self.tree.kp[b]) * kp_s;
+                let diag_add = h * kd + h * h * kp;
+                for c in 0..3 {
+                    self.m_eff[(vo + c) * nv + (vo + c)] += diag_add;
+                }
+                if kp > T::ZERO {
+                    let q_cur = q4_unit([
+                        self.q[qo],
+                        self.q[qo + 1],
+                        self.q[qo + 2],
+                        self.q[qo + 3],
+                    ]);
+                    let q_ref = q4_unit([
+                        T::from_f64(self.tree.q_default[qo]),
+                        T::from_f64(self.tree.q_default[qo + 1]),
+                        T::from_f64(self.tree.q_default[qo + 2]),
+                        T::from_f64(self.tree.q_default[qo + 3]),
+                    ]);
+                    let mut q_err = q4_mul([-q_cur[0], -q_cur[1], -q_cur[2], q_cur[3]], q_ref);
+                    if q_err[3] < T::ZERO {
+                        q_err = [-q_err[0], -q_err[1], -q_err[2], -q_err[3]];
+                    }
+                    let vn = v3_norm([q_err[0], q_err[1], q_err[2]]);
+                    if vn > T::from_f64(1e-12) {
+                        let ang = 2.0 * vn.to_f64().atan2(q_err[3].to_f64());
+                        let sc = T::from_f64(ang / vn.to_f64());
+                        self.rhs_q[vo] += h * kp * q_err[0] * sc;
+                        self.rhs_q[vo + 1] += h * kp * q_err[1] * sc;
+                        self.rhs_q[vo + 2] += h * kp * q_err[2] * sc;
+                    }
+                }
+                continue;
+            }
             if self.tree.n_v_body[b] != 1 {
                 continue;
             }
@@ -3096,7 +4476,7 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         self.ltdl_solve_into(&self.rhs_q, &mut qd_free);
         self.qd_free = qd_free;
 
-        // 5. Detect contacts & active unilateral joint limits
+        // 5. Detect contacts & active unilateral joint limits (1-DoF & spherical cone)
         self.detect_contacts_current(mu_s);
         let n_c = self.contacts.len();
 
@@ -3104,31 +4484,72 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         let max_bvel = T::from_f64(self.config.max_baumgarte_vel);
         self.lim_rows.clear();
         for b in 0..nb {
-            if self.tree.n_v_body[b] != 1 || !self.tree.has_limits[b] {
+            if !self.tree.has_limits[b] {
                 continue;
             }
             let qo = self.tree.q_offset[b];
             let vo = self.tree.v_offset[b];
-            let q_k = self.q[qo];
-            let q_pred = q_k + h * self.qd_free[vo];
-            let q_min = T::from_f64(self.tree.q_min[b]);
-            let q_max = T::from_f64(self.tree.q_max[b]);
-            if q_k < q_min || q_pred < q_min {
-                let pen = q_min - q_k;
-                let v_tgt = if pen > T::ZERO {
-                    erp * pen / h
-                } else {
-                    pen / h
-                };
-                self.lim_rows.push((vo, T::ONE, v_tgt.min_val(max_bvel)));
-            } else if q_k > q_max || q_pred > q_max {
-                let pen = q_k - q_max;
-                let v_tgt = if pen > T::ZERO {
-                    erp * pen / h
-                } else {
-                    pen / h
-                };
-                self.lim_rows.push((vo, -T::ONE, v_tgt.min_val(max_bvel)));
+            if self.tree.n_v_body[b] == 1 {
+                let q_k = self.q[qo];
+                let q_pred = q_k + h * self.qd_free[vo];
+                let q_min = T::from_f64(self.tree.q_min[b]);
+                let q_max = T::from_f64(self.tree.q_max[b]);
+                if q_k < q_min || q_pred < q_min {
+                    let pen = q_min - q_k;
+                    let v_tgt = if pen > T::ZERO {
+                        erp * pen / h
+                    } else {
+                        pen / h
+                    };
+                    self.lim_rows
+                        .push((vo, T::ONE, [T::ZERO; 3], v_tgt.min_val(max_bvel)));
+                } else if q_k > q_max || q_pred > q_max {
+                    let pen = q_k - q_max;
+                    let v_tgt = if pen > T::ZERO {
+                        erp * pen / h
+                    } else {
+                        pen / h
+                    };
+                    self.lim_rows
+                        .push((vo, -T::ONE, [T::ZERO; 3], v_tgt.min_val(max_bvel)));
+                }
+            } else if self.tree.joint_type[b] == JOINT_SPHERICAL && self.tree.q_max[b] < 1e8 {
+                let q_cur = q4_unit([
+                    self.q[qo],
+                    self.q[qo + 1],
+                    self.q[qo + 2],
+                    self.q[qo + 3],
+                ]);
+                let q_ref = q4_unit([
+                    T::from_f64(self.tree.q_default[qo]),
+                    T::from_f64(self.tree.q_default[qo + 1]),
+                    T::from_f64(self.tree.q_default[qo + 2]),
+                    T::from_f64(self.tree.q_default[qo + 3]),
+                ]);
+                let mut q_rel = q4_mul([-q_ref[0], -q_ref[1], -q_ref[2], q_ref[3]], q_cur);
+                if q_rel[3] < T::ZERO {
+                    q_rel = [-q_rel[0], -q_rel[1], -q_rel[2], -q_rel[3]];
+                }
+                let vn = v3_norm([q_rel[0], q_rel[1], q_rel[2]]);
+                if vn > T::from_f64(1e-8) {
+                    let theta = T::from_f64(2.0 * vn.to_f64().atan2(q_rel[3].to_f64()));
+                    let u = [q_rel[0] / vn, q_rel[1] / vn, q_rel[2] / vn];
+                    let theta_pred = theta
+                        + h * (u[0] * self.qd_free[vo]
+                            + u[1] * self.qd_free[vo + 1]
+                            + u[2] * self.qd_free[vo + 2]);
+                    let q_max = T::from_f64(self.tree.q_max[b]);
+                    if theta > q_max || theta_pred > q_max {
+                        let pen = theta - q_max;
+                        let v_tgt = if pen > T::ZERO {
+                            erp * pen / h
+                        } else {
+                            pen / h
+                        };
+                        self.lim_rows
+                            .push((vo, T::ZERO, [-u[0], -u[1], -u[2]], v_tgt.min_val(max_bvel)));
+                    }
+                }
             }
         }
 
@@ -3143,16 +4564,21 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
         if self.con_w.len() < n_c {
             self.con_w.resize(n_c, [T::ZERO; 36]);
             self.con_bias.resize(n_c, T::ZERO);
+            self.con_r_reg.resize(n_c, T::ZERO);
+            self.con_use_sr.resize(n_c, false);
             self.con_lam.resize(n_c, [T::ZERO; 6]);
             self.con_lam_p.resize(n_c, T::ZERO);
         }
         self.con_dirs.clear();
 
         let split_impulse = self.config.split_impulse;
+        let eps_reg = T::from_f64(self.config.cfm);
+        let use_mat_props = !self.config.mat_props.is_empty();
+        let solref_active = self.config.solref[0] != 0.0 || self.config.solref[1] != 0.0;
+        let sri = SolRefImp::from_mujoco(self.config.solref, self.config.solimp);
         let warm_factor = T::from_f64(self.config.warm_start_factor);
         let warm_dist2 = T::from_f64(self.config.warm_match_dist * self.config.warm_match_dist);
-        let tors_mu = T::from_f64(self.config.torsional_mu);
-        let roll_mu = T::from_f64(self.config.rolling_mu);
+        let elliptic_cone = self.config.elliptic_cone;
         let mut warm_hits = 0usize;
         let mut max_pen = 0.0_f64;
 
@@ -3163,7 +4589,11 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 max_pen = pen_f;
             }
             let n_w = con.n_w;
-            let (t1_w, t2_w) = contact_tangent_basis(n_w);
+            let (t1_w, t2_w) = if use_mat_props && con.body_b < 0 {
+                contact_tangent_basis_aniso(n_w, self.fk_r_w[con.body_a])
+            } else {
+                contact_tangent_basis(n_w)
+            };
             let dirs = (n_w, t1_w, t2_w);
             self.con_dirs.push(dirs);
 
@@ -3234,20 +4664,45 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 let j_row = &con_j[j_base + r * nv..j_base + (r + 1) * nv];
                 for c in 0..cd {
                     let z_col = &con_z[j_base + c * nv..j_base + (c + 1) * nv];
-                    let mut acc = T::ZERO;
-                    for k in 0..nv {
-                        acc += j_row[k] * z_col[k];
-                    }
-                    w_blk[r * cd + c] = acc;
+                    w_blk[r * cd + c] = self.dot_contact_row(con.body_a, con.body_b, j_row, z_col);
                 }
             }
 
-            let mut vn_pre = T::ZERO;
-            for k in 0..nv {
-                vn_pre += con_j[j_base + k] * self.qd[k];
-            }
+            let vn_pre = self.dot_contact_row(
+                con.body_a,
+                con.body_b,
+                &con_j[j_base..j_base + nv],
+                &self.qd,
+            );
             let pen = con.pen;
-            let bias = if split_impulse {
+            let (bias, r_reg_c, use_sr_c) = if solref_active && pen >= T::ZERO {
+                let v_rest = if split_impulse {
+                    if con.restitution > T::ZERO
+                        && vn_pre < T::from_f64(-0.05)
+                        && pen > vn_pre * h
+                    {
+                        -con.restitution * vn_pre
+                    } else {
+                        T::ZERO
+                    }
+                } else if con.restitution > T::ZERO && vn_pre < T::from_f64(-0.5) {
+                    -con.restitution * vn_pre
+                } else {
+                    T::ZERO
+                };
+                let [k_imp, b_imp, d_val, _] = sri.kbip(pen_f, 2.0 * h.to_f64());
+                let w00 = w_blk[0].to_f64().max(1e-9);
+                let r_c = T::from_f64(((1.0 - d_val) / d_val) * w00) + eps_reg;
+                let b_c = if split_impulse {
+                    v_rest
+                } else {
+                    let hf = h.to_f64();
+                    let v_sd = (vn_pre.to_f64() + hf * k_imp * pen_f)
+                        / (1.0 + hf * b_imp + hf * hf * k_imp);
+                    T::from_f64(v_sd).min_val(max_bvel).max_val(v_rest)
+                };
+                (b_c, r_c, true)
+            } else if split_impulse {
                 let v_rest = if con.restitution > T::ZERO
                     && vn_pre < T::from_f64(-0.05)
                     && pen > vn_pre * h
@@ -3256,25 +4711,27 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 } else {
                     T::ZERO
                 };
-                if pen >= T::ZERO {
+                let b_c = if pen >= T::ZERO {
                     T::ZERO.max_val(v_rest)
                 } else {
                     (pen / h).max_val(v_rest)
-                }
+                };
+                (b_c, eps_reg, false)
             } else {
                 let v_rest = if con.restitution > T::ZERO && vn_pre < T::from_f64(-0.5) {
                     -con.restitution * vn_pre
                 } else {
                     T::ZERO
                 };
-                if pen > T::ZERO {
+                let b_c = if pen > T::ZERO {
                     (erp * pen / h).min_val(max_bvel).max_val(v_rest)
                 } else {
                     pen / h
-                }
+                };
+                (b_c, eps_reg, false)
             };
 
-            // Persistent warm-start injection before PGS sweep
+            // Persistent warm-start injection before solver sweep
             let mut lam_init = [T::ZERO; 6];
             if warm_factor > T::ZERO {
                 if let Some(prev) = self.warm_cache.iter().find(|e| {
@@ -3286,34 +4743,85 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                     if ln > T::ZERO {
                         warm_hits += 1;
                         lam_init[0] = ln;
-                        let cap_t = con.mu * ln;
                         let mut lt1 = prev.lam[1] * warm_factor;
                         let mut lt2 = prev.lam[2] * warm_factor;
-                        let rt = lt1.hypot(lt2);
-                        if rt > cap_t && rt > T::EPS_CAP {
-                            let sc = cap_t / rt;
-                            lt1 = lt1 * sc;
-                            lt2 = lt2 * sc;
+                        let mut ls = if cd >= 4 {
+                            prev.lam[3] * warm_factor
+                        } else {
+                            T::ZERO
+                        };
+                        let mut lr1 = if cd >= 6 {
+                            prev.lam[4] * warm_factor
+                        } else {
+                            T::ZERO
+                        };
+                        let mut lr2 = if cd >= 6 {
+                            prev.lam[5] * warm_factor
+                        } else {
+                            T::ZERO
+                        };
+                        if elliptic_cone && cd >= 4 {
+                            let c1 = if con.mu > T::EPS_CAP {
+                                con.mu * ln
+                            } else {
+                                T::ZERO
+                            };
+                            let c2 = if con.mu_lat > T::EPS_CAP {
+                                con.mu_lat * ln
+                            } else {
+                                T::ZERO
+                            };
+                            let cs = if con.mu_spin > T::EPS_CAP {
+                                con.mu_spin * ln
+                            } else {
+                                T::ZERO
+                            };
+                            let cr = if cd >= 6 && con.mu_roll > T::EPS_CAP {
+                                con.mu_roll * ln
+                            } else {
+                                T::ZERO
+                            };
+                            let proj =
+                                project_ellipsoid_kkt([lt1, lt2, ls, lr1, lr2], [c1, c2, cs, cr, cr], 0.0);
+                            lt1 = proj[0];
+                            lt2 = proj[1];
+                            ls = proj[2];
+                            lr1 = proj[3];
+                            lr2 = proj[4];
+                        } else {
+                            let cap_f = con.mu * ln;
+                            let cap_l = con.mu_lat * ln;
+                            if (con.mu_lat - con.mu).abs() > T::EPS_NORM {
+                                let (p1, p2) = project_2d_aniso(lt1, lt2, cap_f, cap_l);
+                                lt1 = p1;
+                                lt2 = p2;
+                            } else {
+                                let rt = lt1.hypot(lt2);
+                                if rt > cap_f && rt > T::EPS_CAP {
+                                    let sc = cap_f / rt;
+                                    lt1 = lt1 * sc;
+                                    lt2 = lt2 * sc;
+                                }
+                            }
+                            if cd >= 4 {
+                                let cap_s = con.mu_spin * ln;
+                                ls = ls.clamp_val(-cap_s, cap_s);
+                            }
+                            if cd >= 6 {
+                                let cap_r = con.mu_roll * ln;
+                                let rr = lr1.hypot(lr2);
+                                if rr > cap_r && rr > T::EPS_CAP {
+                                    let sc = cap_r / rr;
+                                    lr1 = lr1 * sc;
+                                    lr2 = lr2 * sc;
+                                }
+                            }
                         }
                         lam_init[1] = lt1;
                         lam_init[2] = lt2;
-                        if cd >= 4 {
-                            let cap_s = tors_mu * ln;
-                            lam_init[3] = (prev.lam[3] * warm_factor).clamp_val(-cap_s, cap_s);
-                        }
-                        if cd >= 6 {
-                            let cap_r = roll_mu * ln;
-                            let mut lr1 = prev.lam[4] * warm_factor;
-                            let mut lr2 = prev.lam[5] * warm_factor;
-                            let rr = lr1.hypot(lr2);
-                            if rr > cap_r && rr > T::EPS_CAP {
-                                let sc = cap_r / rr;
-                                lr1 = lr1 * sc;
-                                lr2 = lr2 * sc;
-                            }
-                            lam_init[4] = lr1;
-                            lam_init[5] = lr2;
-                        }
+                        lam_init[3] = ls;
+                        lam_init[4] = lr1;
+                        lam_init[5] = lr2;
                         for r in 0..cd {
                             let lval = lam_init[r];
                             if lval != T::ZERO {
@@ -3331,36 +4839,54 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             self.con_z = con_z;
             self.con_w[ci] = w_blk;
             self.con_bias[ci] = bias;
+            self.con_r_reg[ci] = r_reg_c;
+            self.con_use_sr[ci] = use_sr_c;
             self.con_lam[ci] = lam_init;
         }
 
-        // Joint limit Delassus columns
+        // Joint limit Delassus columns (1-DoF + 3-DoF spherical cone)
         let n_lim = self.lim_rows.len();
         self.lim_z.resize(n_lim * nv, T::ZERO);
         self.lim_w.clear();
         self.lim_lam.clear();
         for li in 0..n_lim {
-            let (dof_i, sgn, _) = self.lim_rows[li];
+            let (dof_i, sgn, axis_3, _) = self.lim_rows[li];
             self.solve_tmp.fill(T::ZERO);
-            self.solve_tmp[dof_i] = sgn;
+            if sgn != T::ZERO {
+                self.solve_tmp[dof_i] = sgn;
+            } else {
+                self.solve_tmp[dof_i] = axis_3[0];
+                self.solve_tmp[dof_i + 1] = axis_3[1];
+                self.solve_tmp[dof_i + 2] = axis_3[2];
+            }
             let mut lim_z = std::mem::take(&mut self.lim_z);
             self.ltdl_solve_into(&self.solve_tmp, &mut lim_z[li * nv..(li + 1) * nv]);
-            let w_ll = sgn * lim_z[li * nv + dof_i];
+            let w_ll = if sgn != T::ZERO {
+                sgn * lim_z[li * nv + dof_i]
+            } else {
+                axis_3[0] * lim_z[li * nv + dof_i]
+                    + axis_3[1] * lim_z[li * nv + dof_i + 1]
+                    + axis_3[2] * lim_z[li * nv + dof_i + 2]
+            };
             self.lim_z = lim_z;
             self.lim_w.push(w_ll);
             self.lim_lam.push(T::ZERO);
         }
 
-        // Joint dry Coulomb friction (frictionloss) rows
+        // Joint dry Coulomb friction (frictionloss) rows (1-DoF & 3-DoF spherical)
         self.fl_rows.clear();
         for b in 0..nb {
-            if self.tree.n_v_body[b] != 1 {
+            let nvb = self.tree.n_v_body[b];
+            if nvb != 1 && nvb != 3 {
                 continue;
             }
             let vo = self.tree.v_offset[b];
-            let fl_v = self.frictionloss[vo];
-            if fl_v > T::ZERO {
-                self.fl_rows.push((vo, h * fl_v, T::ZERO));
+            for d in 0..nvb {
+                let dof_i = vo + d;
+                let fl_v = self.frictionloss[dof_i];
+                if fl_v > T::ZERO {
+                    self.fl_rows.push((dof_i, h * fl_v, T::ZERO));
+                }
             }
         }
         let n_fl = self.fl_rows.len();
@@ -3378,171 +4904,221 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             self.fl_lam.push(T::ZERO);
         }
 
-        // 7. Primal-velocity-cached Delassus PGS iterations
-        let eps_reg = T::from_f64(self.config.cfm);
-        for _ in 0..self.config.pgs_iters {
-            // 7a. Contacts (Normal + 2D Tangent + 4D Torsional + 6D Rolling)
-            for ci in 0..n_c {
-                let j_base = ci * cd * nv;
-                let w_blk = &self.con_w[ci];
-                let mut lam = self.con_lam[ci];
-
-                // Normal impulse update
-                let mut vn = T::ZERO;
-                for k in 0..nv {
-                    vn += self.con_j[j_base + k] * self.qd_cur[k];
+        // 7. Solve contacts + joint limits + frictionloss (PGS / TGS micro-step / Newton)
+        if self.config.contact_solver == ContactSolverKind::Newton {
+            if n_c > 0 {
+                let req_a = n_c * n_c;
+                if self.newton_a.len() < req_a {
+                    self.newton_a.resize(req_a, T::ZERO);
+                    self.newton_l.resize(req_a, T::ZERO);
                 }
-                let w_nn = w_blk[0] + eps_reg;
-                let dlam_n = (self.con_bias[ci] - vn) / w_nn;
-                let lam_n_new = (lam[0] + dlam_n).max_val(T::ZERO);
-                let delta_n = lam_n_new - lam[0];
-                if delta_n != T::ZERO {
-                    lam[0] = lam_n_new;
-                    for k in 0..nv {
-                        self.qd_cur[k] += delta_n * self.con_z[j_base + k];
-                    }
+                if self.newton_res.len() < n_c {
+                    self.newton_res.resize(n_c, T::ZERO);
+                    self.newton_lam_old.resize(n_c, T::ZERO);
+                    self.newton_dlam.resize(n_c, T::ZERO);
+                    self.newton_active.resize(n_c, false);
+                    self.newton_idx_map.resize(n_c, 0);
+                    self.newton_b_red.resize(n_c, T::ZERO);
+                    self.newton_x_red.resize(n_c, T::ZERO);
                 }
-
-                // Coupled 2x2 tangential impulse update + exact Coulomb cone projection
-                let mu_c = self.contacts[ci].mu;
-                let cap = mu_c * lam_n_new;
-                let (t1_new, t2_new) = if cap > T::EPS_CAP {
-                    let mut vt1 = T::ZERO;
-                    let mut vt2 = T::ZERO;
-                    let j1 = j_base + nv;
-                    let j2 = j_base + 2 * nv;
-                    for k in 0..nv {
-                        let qk = self.qd_cur[k];
-                        vt1 += self.con_j[j1 + k] * qk;
-                        vt2 += self.con_j[j2 + k] * qk;
-                    }
-                    let w11 = w_blk[cd + 1] + eps_reg;
-                    let w12 = w_blk[cd + 2];
-                    let w22 = w_blk[2 * cd + 2] + eps_reg;
-                    let det = (w11 * w22 - w12 * w12).max_val(T::EPS_DET);
-                    let dlam_t1 = (-w22 * vt1 + w12 * vt2) / det;
-                    let dlam_t2 = (w12 * vt1 - w11 * vt2) / det;
-                    let t1_try = lam[1] + dlam_t1;
-                    let t2_try = lam[2] + dlam_t2;
-                    let r_t = t1_try.hypot(t2_try);
-                    if r_t > cap {
-                        let sc = cap / r_t;
-                        (t1_try * sc, t2_try * sc)
-                    } else {
-                        (t1_try, t2_try)
-                    }
-                } else {
-                    (T::ZERO, T::ZERO)
-                };
-                let dt1 = t1_new - lam[1];
-                let dt2 = t2_new - lam[2];
-                if dt1 != T::ZERO || dt2 != T::ZERO {
-                    lam[1] = t1_new;
-                    lam[2] = t2_new;
-                    let z1 = j_base + nv;
-                    let z2 = j_base + 2 * nv;
-                    for k in 0..nv {
-                        self.qd_cur[k] += dt1 * self.con_z[z1 + k] + dt2 * self.con_z[z2 + k];
-                    }
-                }
-
-                // 4D Torsional spin friction: |lam_spin| <= torsional_mu * lam_n
-                if cd >= 4 {
-                    let cap_s = tors_mu * lam_n_new;
-                    let ls_new = if cap_s > T::EPS_CAP {
-                        let j3 = j_base + 3 * nv;
-                        let mut ws = T::ZERO;
-                        for k in 0..nv {
-                            ws += self.con_j[j3 + k] * self.qd_cur[k];
+                for i in 0..n_c {
+                    let ci = self.contacts[i];
+                    let ibase = i * cd * nv;
+                    for j in 0..=i {
+                        let jbase = j * cd * nv;
+                        let mut aij = self.dot_contact_row(
+                            ci.body_a,
+                            ci.body_b,
+                            &self.con_j[ibase..ibase + nv],
+                            &self.con_z[jbase..jbase + nv],
+                        );
+                        if i == j {
+                            let r_diag = if self.con_use_sr[i] {
+                                self.con_r_reg[i].max_val(eps_reg)
+                            } else {
+                                eps_reg
+                            };
+                            aij += r_diag;
                         }
-                        let w_ss = w_blk[3 * cd + 3] + eps_reg;
-                        (lam[3] - ws / w_ss).clamp_val(-cap_s, cap_s)
+                        self.newton_a[i * n_c + j] = aij;
+                        if j != i {
+                            self.newton_a[j * n_c + i] = aij;
+                        }
+                    }
+                }
+            }
+            let n_outer = self.config.pgs_iters.max(8);
+            for _ in 0..n_outer {
+                if n_c > 0 {
+                    if !self.newton_normal_solve(n_c, cd, nv) {
+                        for ci in 0..n_c {
+                            let con = self.contacts[ci];
+                            let j_base = ci * cd * nv;
+                            let vn = self.dot_contact_row(
+                                con.body_a,
+                                con.body_b,
+                                &self.con_j[j_base..j_base + nv],
+                                &self.qd_cur,
+                            );
+                            let lam_old = self.con_lam[ci][0];
+                            let r_c = if self.con_use_sr[ci] {
+                                self.con_r_reg[ci]
+                            } else {
+                                T::ZERO
+                            };
+                            let w_nn = self.con_w[ci][0] + self.con_r_reg[ci];
+                            let dlam_n = (self.con_bias[ci] - vn - r_c * lam_old) / w_nn;
+                            let lam_new = (lam_old + dlam_n).max_val(T::ZERO);
+                            let dn = lam_new - lam_old;
+                            if dn != T::ZERO {
+                                self.con_lam[ci][0] = lam_new;
+                                for k in 0..nv {
+                                    self.qd_cur[k] += dn * self.con_z[j_base + k];
+                                }
+                            }
+                        }
+                    }
+                    for ci in 0..n_c {
+                        let _ = self.contact_friction_step(ci, cd, nv, eps_reg);
+                    }
+                }
+                for li in 0..n_lim {
+                    let (dof_i, sgn, axis_3, v_tgt) = self.lim_rows[li];
+                    let v_l = if sgn != T::ZERO {
+                        sgn * self.qd_cur[dof_i]
+                    } else {
+                        axis_3[0] * self.qd_cur[dof_i]
+                            + axis_3[1] * self.qd_cur[dof_i + 1]
+                            + axis_3[2] * self.qd_cur[dof_i + 2]
+                    };
+                    let dlam = (v_tgt - v_l) / (self.lim_w[li] + eps_reg);
+                    let lam_new = (self.lim_lam[li] + dlam).max_val(T::ZERO);
+                    let dl = lam_new - self.lim_lam[li];
+                    if dl != T::ZERO {
+                        self.lim_lam[li] = lam_new;
+                        let z_base = li * nv;
+                        for k in 0..nv {
+                            self.qd_cur[k] += dl * self.lim_z[z_base + k];
+                        }
+                    }
+                }
+                for fi in 0..n_fl {
+                    let (dof_i, cap_f, w_ff) = self.fl_rows[fi];
+                    let vf = self.qd_cur[dof_i];
+                    let lf_new = (self.fl_lam[fi] - vf / (w_ff + eps_reg)).clamp_val(-cap_f, cap_f);
+                    let dlf = lf_new - self.fl_lam[fi];
+                    if dlf != T::ZERO {
+                        self.fl_lam[fi] = lf_new;
+                        let z_base = fi * nv;
+                        for k in 0..nv {
+                            self.qd_cur[k] += dlf * self.fl_z[z_base + k];
+                        }
+                    }
+                }
+            }
+        } else {
+            for _ in 0..self.config.pgs_iters {
+                // 7a. Contacts (Normal + 2D Tangent + 4D Torsional + 6D Rolling)
+                for ci in 0..n_c {
+                    let con = self.contacts[ci];
+                    let j_base = ci * cd * nv;
+                    let lam_n_old = self.con_lam[ci][0];
+                    let vn = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j_base..j_base + nv],
+                        &self.qd_cur,
+                    );
+                    let r_c = if self.con_use_sr[ci] {
+                        self.con_r_reg[ci]
                     } else {
                         T::ZERO
                     };
-                    let dls = ls_new - lam[3];
-                    if dls != T::ZERO {
-                        lam[3] = ls_new;
-                        let z3 = j_base + 3 * nv;
+                    let w_nn = self.con_w[ci][0] + self.con_r_reg[ci];
+                    let dlam_n = (self.con_bias[ci] - vn - r_c * lam_n_old) / w_nn;
+                    let lam_n_new = (lam_n_old + dlam_n).max_val(T::ZERO);
+                    let delta_n = lam_n_new - lam_n_old;
+                    if delta_n != T::ZERO {
+                        self.con_lam[ci][0] = lam_n_new;
                         for k in 0..nv {
-                            self.qd_cur[k] += dls * self.con_z[z3 + k];
+                            self.qd_cur[k] += delta_n * self.con_z[j_base + k];
                         }
                     }
+                    let _ = self.contact_friction_step(ci, cd, nv, eps_reg);
                 }
 
-                // 6D Rolling friction: ||lam_roll|| <= rolling_mu * lam_n
-                if cd >= 6 {
-                    let cap_r = roll_mu * lam_n_new;
-                    let (r1_new, r2_new) = if cap_r > T::EPS_CAP {
-                        let j4 = j_base + 4 * nv;
-                        let j5 = j_base + 5 * nv;
-                        let mut wr1 = T::ZERO;
-                        let mut wr2 = T::ZERO;
-                        for k in 0..nv {
-                            let qk = self.qd_cur[k];
-                            wr1 += self.con_j[j4 + k] * qk;
-                            wr2 += self.con_j[j5 + k] * qk;
-                        }
-                        let w44 = w_blk[4 * cd + 4] + eps_reg;
-                        let w45 = w_blk[4 * cd + 5];
-                        let w55 = w_blk[5 * cd + 5] + eps_reg;
-                        let det_r = (w44 * w55 - w45 * w45).max_val(T::EPS_DET);
-                        let r1_try = lam[4] + (-w55 * wr1 + w45 * wr2) / det_r;
-                        let r2_try = lam[5] + (w45 * wr1 - w44 * wr2) / det_r;
-                        let rr = r1_try.hypot(r2_try);
-                        if rr > cap_r {
-                            let sc = cap_r / rr;
-                            (r1_try * sc, r2_try * sc)
-                        } else {
-                            (r1_try, r2_try)
-                        }
+                // 7b. Unilateral joint limits (1-DoF + spherical cone)
+                for li in 0..n_lim {
+                    let (dof_i, sgn, axis_3, v_tgt) = self.lim_rows[li];
+                    let v_l = if sgn != T::ZERO {
+                        sgn * self.qd_cur[dof_i]
                     } else {
-                        (T::ZERO, T::ZERO)
+                        axis_3[0] * self.qd_cur[dof_i]
+                            + axis_3[1] * self.qd_cur[dof_i + 1]
+                            + axis_3[2] * self.qd_cur[dof_i + 2]
                     };
-                    let dr1 = r1_new - lam[4];
-                    let dr2 = r2_new - lam[5];
-                    if dr1 != T::ZERO || dr2 != T::ZERO {
-                        lam[4] = r1_new;
-                        lam[5] = r2_new;
-                        let z4 = j_base + 4 * nv;
-                        let z5 = j_base + 5 * nv;
+                    let dlam = (v_tgt - v_l) / (self.lim_w[li] + eps_reg);
+                    let lam_new = (self.lim_lam[li] + dlam).max_val(T::ZERO);
+                    let dl = lam_new - self.lim_lam[li];
+                    if dl != T::ZERO {
+                        self.lim_lam[li] = lam_new;
+                        let z_base = li * nv;
                         for k in 0..nv {
-                            self.qd_cur[k] += dr1 * self.con_z[z4 + k] + dr2 * self.con_z[z5 + k];
+                            self.qd_cur[k] += dl * self.lim_z[z_base + k];
                         }
                     }
                 }
 
-                self.con_lam[ci] = lam;
-            }
-
-            // 7b. Unilateral joint limits
-            for li in 0..n_lim {
-                let (dof_i, sgn, v_tgt) = self.lim_rows[li];
-                let v_l = sgn * self.qd_cur[dof_i];
-                let dlam = (v_tgt - v_l) / (self.lim_w[li] + eps_reg);
-                let lam_new = (self.lim_lam[li] + dlam).max_val(T::ZERO);
-                let dl = lam_new - self.lim_lam[li];
-                if dl != T::ZERO {
-                    self.lim_lam[li] = lam_new;
-                    let z_base = li * nv;
-                    for k in 0..nv {
-                        self.qd_cur[k] += dl * self.lim_z[z_base + k];
+                // 7c. Box-bounded dry joint Coulomb friction (frictionloss)
+                for fi in 0..n_fl {
+                    let (dof_i, cap_f, w_ff) = self.fl_rows[fi];
+                    let vf = self.qd_cur[dof_i];
+                    let lf_new = (self.fl_lam[fi] - vf / (w_ff + eps_reg)).clamp_val(-cap_f, cap_f);
+                    let dlf = lf_new - self.fl_lam[fi];
+                    if dlf != T::ZERO {
+                        self.fl_lam[fi] = lf_new;
+                        let z_base = fi * nv;
+                        for k in 0..nv {
+                            self.qd_cur[k] += dlf * self.fl_z[z_base + k];
+                        }
                     }
                 }
             }
+        }
 
-            // 7c. Box-bounded dry joint Coulomb friction (frictionloss)
-            for fi in 0..n_fl {
-                let (dof_i, cap_f, w_ff) = self.fl_rows[fi];
-                let vf = self.qd_cur[dof_i];
-                let lf_new = (self.fl_lam[fi] - vf / (w_ff + eps_reg)).clamp_val(-cap_f, cap_f);
-                let dlf = lf_new - self.fl_lam[fi];
-                if dlf != T::ZERO {
-                    self.fl_lam[fi] = lf_new;
-                    let z_base = fi * nv;
-                    for k in 0..nv {
-                        self.qd_cur[k] += dlf * self.fl_z[z_base + k];
+        // 7d. Post-PGS zero-regularization tangential no-slip refinement loop (matching gpu_nvrtc.py)
+        if self.config.noslip_iters > 0 && (n_c > 0 || n_fl > 0) {
+            let noslip_tol = T::from_f64(1e-6);
+            for it in 0..self.config.noslip_iters {
+                let mut max_d = T::ZERO;
+                for c_idx in 0..n_c {
+                    let c_ord = if (it & 1) != 0 {
+                        n_c - 1 - c_idx
+                    } else {
+                        c_idx
+                    };
+                    let dm = self.contact_friction_step(c_ord, cd, nv, T::ZERO);
+                    if dm > max_d {
+                        max_d = dm;
                     }
+                }
+                for fi in 0..n_fl {
+                    let (dof_i, cap_f, w_ff) = self.fl_rows[fi];
+                    let vf = self.qd_cur[dof_i];
+                    let w_safe = w_ff.max_val(T::EPS_DET);
+                    let lf_new = (self.fl_lam[fi] - vf / w_safe).clamp_val(-cap_f, cap_f);
+                    let dlf = lf_new - self.fl_lam[fi];
+                    if dlf != T::ZERO {
+                        max_d = max_d.max_val(dlf.abs());
+                        self.fl_lam[fi] = lf_new;
+                        let z_base = fi * nv;
+                        for k in 0..nv {
+                            self.qd_cur[k] += dlf * self.fl_z[z_base + k];
+                        }
+                    }
+                }
+                if max_d < noslip_tol {
+                    break;
                 }
             }
         }
@@ -3575,16 +5151,19 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
             let p_iters = self.config.pgs_iters.min(16);
             for _ in 0..p_iters {
                 for ci in 0..n_c {
-                    let pen = self.contacts[ci].pen;
+                    let con = self.contacts[ci];
+                    let pen = con.pen;
                     if pen <= T::ZERO {
                         continue;
                     }
                     let bias_p = (erp * pen / h).min_val(max_bvel);
                     let j_base = ci * cd * nv;
-                    let mut vn_p = T::ZERO;
-                    for k in 0..nv {
-                        vn_p += self.con_j[j_base + k] * self.qd_pseudo[k];
-                    }
+                    let vn_p = self.dot_contact_row(
+                        con.body_a,
+                        con.body_b,
+                        &self.con_j[j_base..j_base + nv],
+                        &self.qd_pseudo,
+                    );
                     let w_nn = self.con_w[ci][0] + eps_reg;
                     let lp_new = (self.con_lam_p[ci] + (bias_p - vn_p) / w_nn).max_val(T::ZERO);
                     let dlp = lp_new - self.con_lam_p[ci];
@@ -3631,6 +5210,23 @@ impl<T: FsScalar> FeatherstoneSolverG<T> {
                 self.q[qo + 4] = q_new[1];
                 self.q[qo + 5] = q_new[2];
                 self.q[qo + 6] = q_new[3];
+            } else if jt == JOINT_SPHERICAL {
+                let q_old = q4_unit([
+                    self.q[qo],
+                    self.q[qo + 1],
+                    self.q[qo + 2],
+                    self.q[qo + 3],
+                ]);
+                let w_b = [
+                    self.qd[vo] + self.qd_pseudo[vo],
+                    self.qd[vo + 1] + self.qd_pseudo[vo + 1],
+                    self.qd[vo + 2] + self.qd_pseudo[vo + 2],
+                ];
+                let q_new = q4_exp_step(q_old, q4_rotate(q_old, w_b), h);
+                self.q[qo] = q_new[0];
+                self.q[qo + 1] = q_new[1];
+                self.q[qo + 2] = q_new[2];
+                self.q[qo + 3] = q_new[3];
             } else if jt == JOINT_REVOLUTE || jt == JOINT_PRISMATIC {
                 self.q[qo] += h * (self.qd[vo] + self.qd_pseudo[vo]);
             }
@@ -4179,5 +5775,634 @@ mod tests {
                 "Rayon batch diverged from sequential at q[{k}]"
             );
         }
+    }
+
+    fn single_ball_pendulum_tree(cone_limit: Option<f64>) -> ArticulationTreeRs {
+        compile_articulation_topology(&GraphTopologyInput {
+            name: "ball_pendulum".into(),
+            gravity: [0.0, 0.0, -9.81],
+            bodies: vec![
+                TopoBodyInput {
+                    name: "base".into(),
+                    mass_kg: 1.0,
+                    inertia_diag: [1e-3; 3],
+                    inertia_mat3: None,
+                    rest_pose_7d: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    fixed: true,
+                    collision_radius_m: 0.0,
+                    com_local: [0.0; 3],
+                    rayleigh_alpha: 0.0,
+                },
+                TopoBodyInput {
+                    name: "link".into(),
+                    mass_kg: 1.0,
+                    inertia_diag: [0.01, 0.01, 0.01],
+                    inertia_mat3: None,
+                    rest_pose_7d: [0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                    fixed: false,
+                    collision_radius_m: 0.0,
+                    com_local: [0.25, 0.0, 0.0],
+                    rayleigh_alpha: 0.0,
+                },
+            ],
+            joints: vec![TopoJointInput {
+                name: "ball_joint".into(),
+                body_a: 0,
+                body_b: 1,
+                joint_type: "ball".into(),
+                anchor_a: [0.0; 3],
+                anchor_b: [0.0; 3],
+                axis_local: [0.0, 0.0, 1.0],
+                rel_pose_quat: [0.0, 0.0, 0.0, 1.0],
+                actuator_idx: -1,
+                kp: 0.0,
+                kd: 0.0,
+                tau_max: 0.0,
+                omega_max: 0.0,
+                limits: cone_limit.map(|c| [0.0, c]),
+            }],
+            actuators: Vec::new(),
+            beams: Vec::new(),
+            capsule_colliders: Vec::new(),
+            box_colliders: Vec::new(),
+            default_joint_pos: BTreeMap::new(),
+            joint_armature: BTreeMap::new(),
+            default_armature: 0.0,
+            joint_frictionloss: BTreeMap::new(),
+            default_frictionloss: 0.0,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_spherical_ball_joint_pendulum_quat_norm_and_cone_limit() {
+        let t_free = Arc::new(single_ball_pendulum_tree(None));
+        let t_lim = Arc::new(single_ball_pendulum_tree(Some(0.35)));
+        assert_eq!(t_free.n_q, 4);
+        assert_eq!(t_free.n_v, 3);
+        assert_eq!(t_free.joint_type[1], JOINT_SPHERICAL);
+
+        let cfg = FeatherstoneConfig {
+            dt: 0.004,
+            pgs_iters: 12,
+            erp: 0.35,
+            ..Default::default()
+        };
+        let mut s_free = FeatherstoneSolver::with_flat_ground(t_free, cfg.clone()).unwrap();
+        let mut s_lim = FeatherstoneSolver::with_flat_ground(t_lim, cfg).unwrap();
+
+        // Check LTDL exactness on spherical joint inertia matrix
+        let (_cb, m_flat, _l, _d) = s_free.eval_dynamics_snapshot().unwrap();
+        let rhs = [1.2, -0.7, 0.4];
+        let mut sol = [0.0; 3];
+        s_free.ltdl_solve_into(&rhs, &mut sol);
+        for r in 0..3 {
+            let mut mx = 0.0;
+            for c in 0..3 {
+                mx += m_flat[r * 3 + c] * sol[c];
+            }
+            assert!((mx - rhs[r]).abs() < 1e-12);
+        }
+
+        // Seed 3D angular velocity so motion exercises all 3 spherical DoFs
+        s_free.qd = vec![0.5, 0.0, 0.3];
+        s_lim.qd = vec![0.5, 0.0, 0.3];
+        for _ in 0..120 {
+            s_free.step_single(None).unwrap();
+            s_lim.step_single(None).unwrap();
+            let nf = (s_free.q[0].powi(2)
+                + s_free.q[1].powi(2)
+                + s_free.q[2].powi(2)
+                + s_free.q[3].powi(2))
+            .sqrt();
+            let nl = (s_lim.q[0].powi(2)
+                + s_lim.q[1].powi(2)
+                + s_lim.q[2].powi(2)
+                + s_lim.q[3].powi(2))
+            .sqrt();
+            assert!((nf - 1.0).abs() < 1e-12, "free quat norm drifted: {nf}");
+            assert!((nl - 1.0).abs() < 1e-12, "limited quat norm drifted: {nl}");
+        }
+
+        let angle_of = |q: &[f64]| -> f64 {
+            let vn = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+            2.0 * vn.atan2(q[3].abs())
+        };
+        let th_free = angle_of(&s_free.q);
+        let th_lim = angle_of(&s_lim.q);
+        assert!(th_free > 0.8, "free ball pendulum should swing freely, got {th_free:.4}");
+        assert!(
+            th_lim <= 0.41,
+            "cone limit 0.35 rad must hold ball pendulum, got {th_lim:.4}"
+        );
+        // Check link CoM world height (pivot origin x_graph[1] stays pinned at z = 1.0)
+        let q1 = fg_math::Quat::new(
+            s_free.q[0],
+            s_free.q[1],
+            s_free.q[2],
+            s_free.q[3],
+        );
+        let com_w = q1.rotate(fg_math::Vec3::new(0.25, 0.0, 0.0));
+        let com_z = s_free.x_graph[1][2] + com_w.z();
+        assert!(
+            com_z < 0.95,
+            "free ball pendulum CoM should drop under gravity, com_z={com_z:.4}"
+        );
+    }
+
+    #[test]
+    fn test_solref_solimp_soft_vs_stiff_floor() {
+        let tree = Arc::new(single_free_sphere_tree(0.06, 0.05, 1.0, 0.8, 0.0));
+        let cfg_stiff = FeatherstoneConfig {
+            dt: 0.002,
+            pgs_iters: 16,
+            solref: [0.005, 1.0],
+            solimp: [0.95, 0.99, 0.001, 0.5, 2.0],
+            ..Default::default()
+        };
+        let cfg_soft = FeatherstoneConfig {
+            dt: 0.002,
+            pgs_iters: 16,
+            solref: [0.08, 1.0],
+            solimp: [0.2, 0.4, 0.01, 0.5, 2.0],
+            ..Default::default()
+        };
+        let mut s_stiff = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg_stiff).unwrap();
+        let mut s_soft = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg_soft).unwrap();
+        let mut max_pen_stiff = 0.0_f64;
+        let mut max_pen_soft = 0.0_f64;
+        for _ in 0..150 {
+            let d1 = s_stiff.step_single(None).unwrap();
+            let d2 = s_soft.step_single(None).unwrap();
+            max_pen_stiff = max_pen_stiff.max(d1.max_penetration_m);
+            max_pen_soft = max_pen_soft.max(d2.max_penetration_m);
+        }
+        assert!(
+            max_pen_soft > max_pen_stiff * 3.0,
+            "soft solref/solimp must sink deeper than stiff floor (soft={max_pen_soft:.5}, stiff={max_pen_stiff:.5})"
+        );
+        assert!(s_stiff.q[2] > 0.04 && s_soft.q[2] > 0.0);
+    }
+
+    #[test]
+    fn test_noslip_reduces_tangential_drift() {
+        let slope = 0.25_f64;
+        let (sn, cs) = slope.sin_cos();
+        let normal = fg_math::Vec3::new(sn, 0.0, cs);
+        let plane: Arc<dyn SdfField> = Arc::new(fg_sdf::PlaneSdf::new(fg_math::Vec3::ZERO, normal, 0));
+        let half_h = 0.05;
+        let tree = Arc::new(build_box_stack_tree_rs(1, [0.10, 0.10, half_h], 1.0, 1.0, 0.0));
+        let q_init = [
+            half_h * sn,
+            0.0,
+            half_h * cs,
+            0.0,
+            (0.5 * slope).sin(),
+            0.0,
+            (0.5 * slope).cos(),
+        ];
+
+        let run = |noslip_iters: usize| -> f64 {
+            let cfg = FeatherstoneConfig {
+                dt: 0.004,
+                pgs_iters: 10,
+                cfm: 0.25,
+                noslip_iters,
+                ..Default::default()
+            };
+            let mut s = FeatherstoneSolver::new(Arc::clone(&tree), Arc::clone(&plane), cfg).unwrap();
+            s.set_state_f64(&q_init, &[0.0; 6]).unwrap();
+            s.step_n(120).unwrap();
+            let dx = s.q[0] - q_init[0];
+            let dz = s.q[2] - q_init[2];
+            // Measure pure downhill tangential displacement along [cos(slope), 0, -sin(slope)]
+            (dx * cs - dz * sn).abs()
+        };
+
+        let drift_plain = run(0);
+        let drift_noslip = run(12);
+        assert!(
+            drift_noslip < drift_plain * 0.25,
+            "noslip must suppress CFM tangential creep (plain={drift_plain:.5}m, noslip={drift_noslip:.5}m)"
+        );
+    }
+
+    #[test]
+    fn test_elliptic_cone_couples_tangent_and_spin() {
+        let tree = Arc::new(single_free_sphere_tree(0.05, 0.05, 1.0, 0.6, 0.0));
+        let cfg_dec = FeatherstoneConfig {
+            dt: 0.002,
+            pgs_iters: 16,
+            condim: 4,
+            torsional_mu: 0.15,
+            elliptic_cone: false,
+            ..Default::default()
+        };
+        let cfg_ell = FeatherstoneConfig {
+            dt: 0.002,
+            pgs_iters: 16,
+            condim: 4,
+            torsional_mu: 0.15,
+            elliptic_cone: true,
+            ..Default::default()
+        };
+        let mut s_dec = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg_dec).unwrap();
+        let mut s_ell = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg_ell).unwrap();
+        s_dec.qd[2] = 20.0;
+        s_dec.qd[3] = 5.0;
+        s_ell.qd[2] = 20.0;
+        s_ell.qd[3] = 5.0;
+        s_dec.step_single(None).unwrap();
+        s_ell.step_single(None).unwrap();
+
+        let ratio = |lam: [f64; 6]| -> f64 {
+            let lt = lam[1].hypot(lam[2]);
+            let ls = lam[3];
+            ((lt / 0.6).powi(2) + (ls / 0.15).powi(2)).sqrt() / lam[0].max(1e-12)
+        };
+        let r_dec = ratio(s_dec.con_lam[0]);
+        let r_ell = ratio(s_ell.con_lam[0]);
+        assert!(
+            r_ell <= 1.0 + 1e-10,
+            "elliptic_cone violated joint cone bound: ratio={r_ell:.6}"
+        );
+        assert!(
+            r_dec > 1.2,
+            "decoupled product cone should exceed unit ellipsoid on dual saturation: ratio={r_dec:.6}"
+        );
+    }
+
+    #[test]
+    fn test_contact_solvers_pgs_tgs_newton_and_excluded_pairs() {
+        let stack = Arc::new(build_box_stack_tree_rs(5, [0.15, 0.15, 0.10], 1.0, 0.8, 0.0));
+        for kind in [
+            ContactSolverKind::Pgs,
+            ContactSolverKind::Tgs,
+            ContactSolverKind::Newton,
+        ] {
+            let cfg = FeatherstoneConfig {
+                dt: 0.004,
+                pgs_iters: 12,
+                erp: 0.3,
+                max_contacts: 64,
+                split_impulse: true,
+                warm_start_factor: 0.8,
+                enable_body_body_contacts: true,
+                contact_solver: kind,
+                tgs_substeps: 4,
+                ..Default::default()
+            };
+            let mut s = FeatherstoneSolver::with_flat_ground(Arc::clone(&stack), cfg).unwrap();
+            s.step_n(100).unwrap();
+            assert!(s.q.iter().all(|v| v.is_finite()));
+            let z_top = s.q[4 * 7 + 2];
+            assert!(
+                (z_top - 0.90).abs() < 0.03,
+                "{kind:?} 5-box stack top z drifted: {z_top:.5} m"
+            );
+        }
+
+        // Verify excluded_pairs disables body-body contact between box 0 and box 1
+        let two = Arc::new(build_box_stack_tree_rs(2, [0.15, 0.15, 0.10], 1.0, 0.8, 0.0));
+        let cfg_col = FeatherstoneConfig {
+            dt: 0.004,
+            pgs_iters: 16,
+            split_impulse: true,
+            enable_body_body_contacts: true,
+            ..Default::default()
+        };
+        let mut cfg_exc = cfg_col.clone();
+        cfg_exc.excluded_pairs = vec![(0, 1)];
+        let mut s_col = FeatherstoneSolver::with_flat_ground(Arc::clone(&two), cfg_col).unwrap();
+        let mut s_exc = FeatherstoneSolver::with_flat_ground(Arc::clone(&two), cfg_exc).unwrap();
+        s_col.step_n(100).unwrap();
+        s_exc.step_n(100).unwrap();
+        assert!((s_col.q[7 + 2] - 0.30).abs() < 0.02);
+        assert!(
+            s_exc.q[7 + 2] < 0.15,
+            "excluded pair (0,1) should let upper box drop through to floor, got z={:.4}",
+            s_exc.q[7 + 2]
+        );
+    }
+
+    #[test]
+    fn test_anisotropic_mat_props_friction() {
+        // Use a flat-sliding box (no rolling transition) so fwd vs lat mu cleanly govern deceleration
+        let tree = Arc::new(build_box_stack_tree_rs(1, [0.10, 0.10, 0.05], 1.0, 1.0, 0.0));
+        let cfg = FeatherstoneConfig {
+            dt: 0.002,
+            pgs_iters: 16,
+            split_impulse: true,
+            mat_props: vec![[1.2, 0.1, 0.0, 0.0]],
+            ..Default::default()
+        };
+        let mut s_fwd = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg.clone()).unwrap();
+        let mut s_lat = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg).unwrap();
+        s_fwd.qd[3] = 2.0; // body +X (high friction 1.2)
+        s_lat.qd[4] = 2.0; // body +Y (low friction 0.1)
+        s_fwd.step_n(60).unwrap();
+        s_lat.step_n(60).unwrap();
+        assert!(
+            s_fwd.qd[3].abs() < s_lat.qd[4].abs() * 0.5,
+            "anisotropic mat_props must brake +X harder than +Y (vx={:.4}, vy={:.4})",
+            s_fwd.qd[3],
+            s_lat.qd[4]
+        );
+    }
+
+    #[test]
+    fn test_golden_section_capsule_box_edge_accuracy() {
+        let box_sdf: Arc<dyn SdfField> = Arc::new(fg_sdf::BoxSdf::new(
+            fg_math::Se3::new(fg_math::Vec3::new(0.0, 0.0, -0.05), fg_math::Quat::IDENTITY),
+            fg_math::Vec3::new(0.10, 0.50, 0.05),
+            0.0,
+            0,
+        ));
+        let r_cap = 0.020;
+        let tree = Arc::new(
+            compile_articulation_topology(&GraphTopologyInput {
+                name: "golden_cap".into(),
+                gravity: [0.0, 0.0, 0.0],
+                bodies: vec![TopoBodyInput {
+                    name: "cap".into(),
+                    mass_kg: 1.0,
+                    inertia_diag: [0.01; 3],
+                    inertia_mat3: None,
+                    rest_pose_7d: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                    fixed: false,
+                    collision_radius_m: r_cap,
+                    com_local: [0.0; 3],
+                    rayleigh_alpha: 0.0,
+                }],
+                joints: Vec::new(),
+                actuators: Vec::new(),
+                beams: Vec::new(),
+                capsule_colliders: vec![CapsuleColliderRs {
+                    body_id: 0,
+                    p_a: [0.04, 0.0, 0.025],
+                    p_b: [0.20, 0.0, -0.015],
+                    radius_m: r_cap,
+                    mu: 0.5,
+                    restitution: 0.0,
+                    is_foot: false,
+                    name: "cap_col".into(),
+                    site_idx: -1,
+                }],
+                box_colliders: Vec::new(),
+                default_joint_pos: BTreeMap::new(),
+                joint_armature: BTreeMap::new(),
+                default_armature: 0.0,
+                joint_frictionloss: BTreeMap::new(),
+                default_frictionloss: 0.0,
+            })
+            .unwrap(),
+        );
+        // Exact closest distance from segment to edge (x=0.10, z=0.0)
+        let t_star = 0.0004_f64 / 0.0272_f64;
+        let d_exact = ((0.16 * t_star).powi(2) + (0.010 - 0.04 * t_star).powi(2)).sqrt();
+        let pen_exact = r_cap - d_exact;
+
+        let cfg = FeatherstoneConfig {
+            dt: 1e-6,
+            speculative_margin: 0.002,
+            ..Default::default()
+        };
+        let mut solver = FeatherstoneSolver::new(tree, box_sdf, cfg).unwrap();
+        let diag = solver.step_single(None).unwrap();
+        let err_m = (diag.max_penetration_m - pen_exact).abs();
+        assert!(
+            err_m < 5e-5,
+            "Golden-Section box-edge penetration error {:.4} mm >= 0.05 mm (got={:.6}, exact={:.6})",
+            err_m * 1e3,
+            diag.max_penetration_m,
+            pen_exact
+        );
+    }
+
+    #[test]
+    fn test_ancestor_sparse_dot_parity_go2() {
+        let go2 = Arc::new(build_go2_tree_rs(25.0, 0.5, 1.0));
+        let mut solver =
+            FeatherstoneSolver::with_flat_ground(Arc::clone(&go2), FeatherstoneConfig::default())
+                .unwrap();
+        solver.step_n(5).unwrap();
+        let nv = go2.n_v;
+        let cd = solver.config.condim;
+        let probe: Vec<f64> = (0..nv).map(|k| ((k + 1) as f64 * 1.37).cos()).collect();
+        assert!(!solver.contacts.is_empty());
+        for (ci, con) in solver.contacts.iter().enumerate() {
+            let base = ci * cd * nv;
+            for r in 0..cd {
+                let row = &solver.con_j[base + r * nv..base + (r + 1) * nv];
+                let d_sparse = solver.dot_contact_row(con.body_a, con.body_b, row, &probe);
+                let mut d_dense = 0.0;
+                for k in 0..nv {
+                    d_dense += row[k] * probe[k];
+                }
+                assert!(
+                    (d_sparse - d_dense).abs() < 1e-14,
+                    "ancestor-sparse dot mismatch ci={ci} r={r}: {d_sparse} vs {d_dense}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_elliptic_cone_kkt_extreme_aniso_preserves_tangent_and_warm_start() {
+        // Direct KKT optimality check on project_ellipsoid_kkt (extreme ratio 1e4 + zero-mu axis)
+        let a = [4.0_f64, -2.0, 10.0, 8.0, 99.0];
+        let c = [1.0_f64, 0.5, 1e-3, 1e-4, 0.0];
+        let t = project_ellipsoid_kkt(a, c, 0.0);
+        assert_eq!(t[4], 0.0, "zero-mu axis must be pinned to 0");
+        let q_ell: f64 = (0..4).map(|i| (t[i] / c[i]).powi(2)).sum();
+        assert!((q_ell - 1.0).abs() < 1e-12, "projected point must lie on ellipsoid boundary: {q_ell}");
+        // Constant KKT Lagrange multiplier s = (a_i - t_i) / (t_i / c_i^2) across all active axes
+        let s_ref = (a[0] - t[0]) / (t[0] / (c[0] * c[0]));
+        assert!(s_ref > 0.0);
+        for i in 0..4 {
+            let s_i = (a[i] - t[i]) / (t[i] / (c[i] * c[i]));
+            assert!(
+                (s_i - s_ref).abs() <= 1e-10 * (1.0 + s_ref),
+                "KKT multiplier mismatch on axis {i}: {s_i} vs {s_ref}"
+            );
+        }
+        // Inside-ellipsoid point is returned unchanged on active axes, zeroed on inactive axes
+        let t_in = project_ellipsoid_kkt([0.2, 0.1, 0.0, 0.0, 5.0], c, 0.0);
+        assert_eq!(t_in, [0.2, 0.1, 0.0, 0.0, 0.0]);
+
+        // Full solver check: mu=1.0 >> mu_spin=1e-3, mu_roll=1e-4 with heavy slide + spin + roll
+        let tree = Arc::new(single_free_sphere_tree(0.05, 0.05, 1.0, 1.0, 0.0));
+        let cfg = FeatherstoneConfig {
+            dt: 0.002,
+            pgs_iters: 16,
+            condim: 6,
+            torsional_mu: 1e-3,
+            rolling_mu: 1e-4,
+            elliptic_cone: true,
+            warm_start_factor: 0.9,
+            noslip_iters: 4,
+            ..Default::default()
+        };
+        let mut s = FeatherstoneSolver::with_flat_ground(tree, cfg).unwrap();
+        // Slight downward velocity & penetration counters spatial Coriolis lift (w_y * v_x) so
+        // the contact stays firmly active while exercising heavy slide + spin + roll together.
+        s.q[2] = 0.049;
+        s.qd = vec![0.0, 50.0, 100.0, 5.0, 0.0, -1.0];
+        s.step_single(None).unwrap();
+        let lam = s.con_lam[0];
+        assert!(lam[0] > 0.0);
+        let lt = lam[1].hypot(lam[2]);
+        let ratio = ((lt / 1.0).powi(2)
+            + (lam[3] / 1e-3).powi(2)
+            + (lam[4].hypot(lam[5]) / 1e-4).powi(2))
+        .sqrt()
+            / lam[0];
+        assert!(ratio <= 1.0 + 1e-10, "elliptic cone violated: {ratio}");
+        assert!(
+            lt / (1.0 * lam[0]) > 0.99,
+            "extreme mu >> mu_spin throttled tangential impulse: ratio={:.6}",
+            lt / lam[0]
+        );
+        // Step again to exercise KKT warm-start projection
+        s.step_single(None).unwrap();
+        let lam2 = s.con_lam[0];
+        let lt2 = lam2[1].hypot(lam2[2]);
+        let ratio2 = ((lt2 / 1.0).powi(2)
+            + (lam2[3] / 1e-3).powi(2)
+            + (lam2[4].hypot(lam2[5]) / 1e-4).powi(2))
+        .sqrt()
+            / lam2[0].max(1e-12);
+        assert!(ratio2 <= 1.0 + 1e-10, "warm-started elliptic cone violated: {ratio2}");
+        assert!(lt2 / lam2[0].max(1e-12) > 0.99, "warm-start crushed tangent impulse");
+    }
+
+    #[test]
+    fn test_spherical_antipodal_w_neg_cone_limit_all_solvers() {
+        let tree = Arc::new(single_ball_pendulum_tree(Some(0.35)));
+        let half = 0.5 * 0.55_f64; // 0.55 rad > 0.35 rad cone limit
+        let q_pos = [0.0, half.sin(), 0.0, half.cos()];
+        let q_neg = [0.0, -half.sin(), 0.0, -half.cos()]; // antipodal double cover (w < 0)
+        assert!(q_neg[3] < 0.0);
+
+        for kind in [
+            ContactSolverKind::Pgs,
+            ContactSolverKind::Tgs,
+            ContactSolverKind::Newton,
+        ] {
+            let cfg = FeatherstoneConfig {
+                dt: 0.004,
+                pgs_iters: 16,
+                erp: 0.4,
+                contact_solver: kind,
+                tgs_substeps: 2,
+                noslip_iters: 4,
+                ..Default::default()
+            };
+            let mut s_pos = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg.clone()).unwrap();
+            let mut s_neg = FeatherstoneSolver::with_flat_ground(Arc::clone(&tree), cfg).unwrap();
+            s_pos.set_state_f64(&q_pos, &[0.0, 0.5, 0.0]).unwrap();
+            s_neg.set_state_f64(&q_neg, &[0.0, 0.5, 0.0]).unwrap();
+
+            let (cb_p, m_p, _, _) = s_pos.eval_dynamics_snapshot().unwrap();
+            let (cb_n, m_n, _, _) = s_neg.eval_dynamics_snapshot().unwrap();
+            for k in 0..3 {
+                assert!((cb_p[k] - cb_n[k]).abs() < 1e-12);
+            }
+            for k in 0..9 {
+                assert!((m_p[k] - m_n[k]).abs() < 1e-12);
+            }
+
+            s_pos.step_single(None).unwrap();
+            s_neg.step_single(None).unwrap();
+
+            let angle_of = |q: &[f64]| -> f64 {
+                let vn = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+                2.0 * vn.atan2(q[3].abs())
+            };
+            let th_p = angle_of(&s_pos.q);
+            let th_n = angle_of(&s_neg.q);
+            assert!(
+                (th_p - th_n).abs() < 1e-12,
+                "{kind:?} antipodal w<0 cone limit diverged: th_p={th_p:.6}, th_n={th_n:.6}"
+            );
+            assert!(
+                th_n < 0.55,
+                "{kind:?} antipodal w<0 cone limit failed to pull angle back: th_n={th_n:.6}"
+            );
+            for k in 0..3 {
+                assert!(
+                    (s_pos.qd[k] - s_neg.qd[k]).abs() < 1e-12,
+                    "{kind:?} antipodal w<0 velocity diverged at axis {k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_capsule_golden_refine_degenerate_and_out_of_range_u() {
+        let tree = Arc::new(single_free_sphere_tree(0.5, 0.05, 1.0, 0.8, 0.0));
+        let solver = FeatherstoneSolver::with_flat_ground(tree, FeatherstoneConfig::default()).unwrap();
+        let pa = [0.2, 0.1, 0.3];
+        let samples = [0.3, 0.3, 0.3, 0.3, 0.3];
+        // Zero-length capsule (pa == pb) returns input cleanly with finite values
+        let (phi_d, n_d, mat_d, pt_d) = solver.capsule_golden_refine(
+            pa,
+            pa,
+            0.5,
+            samples,
+            0.3,
+            [0.0, 0.0, 1.0],
+            0,
+            pa,
+        );
+        assert_eq!(phi_d, 0.3);
+        assert_eq!(n_d, [0.0, 0.0, 1.0]);
+        assert_eq!(mat_d, 0);
+        assert_eq!(pt_d, pa);
+
+        // Out-of-range and NaN u brackets must stay strictly within [pa, pb] and remain finite
+        let pb = [0.2, 0.1, 0.7];
+        for bad_u in [-0.8_f64, 1.9_f64, f64::NAN, f64::INFINITY] {
+            let (phi_r, _n_r, _m_r, pt_r) = solver.capsule_golden_refine(
+                pa,
+                pb,
+                bad_u,
+                [0.3, 0.4, 0.5, 0.6, 0.7],
+                0.3,
+                [0.0, 0.0, 1.0],
+                0,
+                pa,
+            );
+            assert!(phi_r.is_finite());
+            assert!(pt_r.iter().all(|v| v.is_finite()));
+            assert!(pt_r[2] >= pa[2] - 1e-12 && pt_r[2] <= pb[2] + 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_newton_normal_solve_unconverged_falls_back_cleanly() {
+        let tree = Arc::new(single_free_sphere_tree(0.05, 0.05, 1.0, 0.8, 0.0));
+        let mut solver =
+            FeatherstoneSolver::with_flat_ground(tree, FeatherstoneConfig::default()).unwrap();
+        solver.step_single(None).unwrap();
+        // Inject an artificial inconsistent 2x2 indefinite-like matrix to trigger cycling/failure guard
+        solver.contacts = vec![solver.contacts[0], solver.contacts[0]];
+        solver.con_lam = vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 2];
+        solver.con_bias = vec![1.0, 1.0];
+        solver.con_use_sr = vec![false, false];
+        solver.con_r_reg = vec![0.0, 0.0];
+        solver.con_j = vec![0.0; 2 * 3 * 6];
+        solver.con_z = vec![0.0; 2 * 3 * 6];
+        solver.newton_a = vec![1.0, -2.0, -2.0, 1.0];
+        solver.newton_l = vec![0.0; 4];
+        solver.newton_res = vec![0.0; 2];
+        solver.newton_lam_old = vec![0.0; 2];
+        solver.newton_dlam = vec![0.0; 2];
+        solver.newton_active = vec![false; 2];
+        solver.newton_idx_map = vec![0; 2];
+        solver.newton_b_red = vec![0.0; 2];
+        solver.newton_x_red = vec![0.0; 2];
+        let ok = solver.newton_normal_solve(2, 3, 6);
+        assert!(!ok, "indefinite/cycling normal matrix must return false for PGS fallback");
     }
 }

@@ -84,6 +84,8 @@ class RomCore:
             self.tendon_stiffness = float(getattr(hardware, 'tendon_stiffness_n_m', 2000.0))
             self.tendon_damping = float(getattr(hardware, 'tendon_damping_ns_m', 0.5))
             self.tendon_y_m = float(getattr(hardware, 'tendon_y_m', 0.0285))
+            self.tendon_rest_base = float(getattr(hardware, 'tendon_rest_base_m', 0.101))
+            self.wheel_radius = float(getattr(hardware, 'wheel_radius_m', 0.018))
             self.contact_model = str(getattr(hardware, 'contact_model', 'kelvin'))
             self.implicit_contact = bool(getattr(hardware, 'implicit_contact', False))
             self.ground_kn = float(getattr(hardware, 'ground_kn_n_m', 5000.0))
@@ -118,6 +120,7 @@ class RomCore:
             self.tendon_crank_mode = False
             self.horn_radius, self.guide_dist, self.tendon_slack = 0.0235, 0.035, 0.0
             self.tendon_stiffness, self.tendon_damping, self.tendon_y_m = 2000.0, 0.5, 0.0285
+            self.tendon_rest_base, self.wheel_radius = 0.101, 0.018
             self.contact_model, self.implicit_contact = 'kelvin', False
             self.ground_kn, self.ground_cn = 5000.0, 8.0
             self.ground_hc_k, self.ground_hc_alpha, self.ground_soil_exp = 1.6e5, 3.5, 1.5
@@ -291,6 +294,10 @@ class RomCore:
 
     def tensor(self, x, dtype=None) -> torch.Tensor:
         return torch.as_tensor(x, device=self.device, dtype=dtype or self.dtype)
+
+    def _get_gravity_z(self) -> float:
+        """Return vertical gravitational acceleration matching ROM CUDA kernels (-9.81 m/s^2)."""
+        return -9.81
 
     def capture(self, steps: int = 1) -> None:
         """No-op: persistent warp-SMEM CUDA kernel already executes all substeps in 1 launch."""

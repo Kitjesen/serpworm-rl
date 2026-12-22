@@ -107,6 +107,27 @@ pub enum ActionMode {
 pub enum TendonPairing {
     Paired5d,
     Independent10d,
+    Independent12d,
+}
+
+impl TendonPairing {
+    #[inline]
+    pub fn tendon_action_size(&self) -> usize {
+        match self {
+            TendonPairing::Paired5d => 5,
+            TendonPairing::Independent10d => 10,
+            TendonPairing::Independent12d => 12,
+        }
+    }
+
+    #[inline]
+    pub fn action_size(&self) -> usize {
+        match self {
+            TendonPairing::Paired5d => 9,
+            TendonPairing::Independent10d => 14,
+            TendonPairing::Independent12d => 17,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +195,7 @@ pub struct SwbMetadata {
     pub vx_scale_floor: f64,
     pub dq_ema_alpha: f64,
     pub frame_flip: [f64; 3],
-    pub angle_scale: [f64; 14],
+    pub angle_scale: Vec<f64>,
     pub hardware: HardwareConfig,
     pub safety: SafetyConfig,
     pub arch: JsonValue,
@@ -276,6 +297,17 @@ fn parse_mlp_metadata(root: &JsonValue) -> Result<SwbMetadata, String> {
     let action_clip = arch.get_f64_or("action_clip", 0.0);
     let policy_dt_s = root.get_f64_or("policy_dt_s", 0.02);
     let sensor_dt_s = root.get_f64_or("sensor_dt_s", 0.005);
+    if !(policy_dt_s.is_finite()
+        && policy_dt_s > 0.0
+        && sensor_dt_s.is_finite()
+        && sensor_dt_s > 0.0
+        && obs_clip.is_finite()
+        && obs_clip > 0.0)
+    {
+        return Err(format!(
+            "invalid MLP timing/clip parameter(s): policy_dt_s={policy_dt_s}, sensor_dt_s={sensor_dt_s}, obs_clip={obs_clip}"
+        ));
+    }
 
     let mut action_scale_arr = [0.25f64; MAX_MLP_ACT_DIM];
     fill_dof_array_opt(arch, "action_scale", act_dim, &mut action_scale_arr)?;
@@ -323,6 +355,8 @@ fn parse_mlp_metadata(root: &JsonValue) -> Result<SwbMetadata, String> {
             g_safety.estop_on_vel_limit =
                 saf.get_bool_or("estop_on_vel_limit", g_safety.estop_on_vel_limit);
             g_safety.clamp_q_target = saf.get_bool_or("clamp_q_target", g_safety.clamp_q_target);
+            g_safety.estop_damping_only =
+                saf.get_bool_or("estop_damping_only", g_safety.estop_damping_only);
         }
     }
 
@@ -404,7 +438,7 @@ fn parse_mlp_metadata(root: &JsonValue) -> Result<SwbMetadata, String> {
         vx_scale_floor: 0.0,
         dq_ema_alpha: 0.0,
         frame_flip: [1.0, 1.0, 1.0],
-        angle_scale: [1.0; 14],
+        angle_scale: vec![1.0; 14],
         hardware: default_hw,
         safety: SafetyConfig::default(),
         arch: arch.clone(),
@@ -496,6 +530,7 @@ impl SwbArchive {
             let tendon_pairing = match root.get_str("tendon_pairing")? {
                 "paired_5d" => TendonPairing::Paired5d,
                 "independent_10d" => TendonPairing::Independent10d,
+                "independent_12d" => TendonPairing::Independent12d,
                 other => return Err(format!("unsupported tendon_pairing '{other}'")),
             };
             let action_mode = match root.get_str("action_mode")? {
@@ -527,21 +562,33 @@ impl SwbArchive {
                 tendon_pairing,
             };
 
+            let frame_size = root.get_usize("frame_size")?;
+            let history_len = root.get_usize("history_len")?;
+            let action_size = root.get_usize("action_size")?;
+            let est_size = root.get_usize("est_size")?;
+            let risk_size = root.get_usize_or("risk_size", 0);
+
             let angle_scale = if let Ok(v) = root.get_f64_vec("angle_scale") {
-                if v.len() != 14 {
-                    return Err(format!("expected 14D angle_scale, got {}", v.len()));
+                if v.is_empty() || v.len() > crate::model::MAX_ACTION_DIM {
+                    return Err(format!(
+                        "invalid angle_scale length {} (expected 1..={})",
+                        v.len(),
+                        crate::model::MAX_ACTION_DIM
+                    ));
                 }
-                let mut arr = [0.0f64; 14];
-                arr.copy_from_slice(&v);
-                arr
+                v
+            } else if action_size == 17 {
+                let s_sc = 64.0_f64.to_radians();
+                let y_sc = hw.yaw_action_limit_rad().max(1e-3);
+                let mut v = vec![s_sc; 12];
+                v.extend(std::iter::repeat_n(y_sc, 5));
+                v
             } else {
                 let s_sc = hw.servo_max_rad().max(1e-3);
                 let y_sc = hw.yaw_action_limit_rad().max(1e-3);
-                let mut arr = [s_sc; 14];
-                for item in arr.iter_mut().skip(10) {
-                    *item = y_sc;
-                }
-                arr
+                let mut v = vec![s_sc; 10];
+                v.extend(std::iter::repeat_n(y_sc, 4));
+                v
             };
 
             let saf_json = root.get("safety")?;
@@ -567,33 +614,67 @@ impl SwbArchive {
                 risk_damping_min_scale: saf_json.get_f64_or("risk_damping_min_scale", 0.45),
             };
 
-            let frame_size = root.get_usize("frame_size")?;
             let include_path_obs = root.get_bool_or("include_path_obs", frame_size == 55 || frame_size == 69);
-            let cmd_dim = root.get_usize_or("cmd_dim", if include_path_obs { 7 } else { 3 });
+            let default_cmd_dim = if frame_size == 71 {
+                2
+            } else if include_path_obs {
+                7
+            } else {
+                3
+            };
+            let cmd_dim = root.get_usize_or("cmd_dim", default_cmd_dim);
+
+            let policy_dt_s = root.get_f64("policy_dt_s")?;
+            let sensor_dt_s = root.get_f64("sensor_dt_s")?;
+            let delta_step_scale = root.get_f64("delta_step_scale")?;
+            let obs_clip = root.get_f64_or("obs_clip", 10.0) as f32;
+            let vx_max_mm_s = root.get_f64("vx_max_mm_s")?;
+            let wz_max_rad_s = root.get_f64("wz_max_rad_s")?;
+            let vx_scale_floor = root.get_f64("vx_scale_floor")?;
+            let dq_ema_alpha = root.get_f64("dq_ema_alpha")?;
+            let vx_scale = vx_scale_floor.max(vx_max_mm_s * 1e-3);
+            let wz_scale = 0.10_f64.max(wz_max_rad_s);
+            if !(policy_dt_s.is_finite()
+                && policy_dt_s > 0.0
+                && sensor_dt_s.is_finite()
+                && sensor_dt_s > 0.0
+                && obs_clip.is_finite()
+                && obs_clip > 0.0
+                && vx_scale.is_finite()
+                && vx_scale > 0.0
+                && wz_scale.is_finite()
+                && wz_scale > 0.0
+                && delta_step_scale.is_finite()
+                && delta_step_scale > 0.0)
+            {
+                return Err(format!(
+                    "invalid SWB metadata timing/scale parameter(s): policy_dt_s={policy_dt_s}, sensor_dt_s={sensor_dt_s}, obs_clip={obs_clip}, vx_scale={vx_scale}, wz_scale={wz_scale}, delta_step_scale={delta_step_scale}"
+                ));
+            }
 
             SwbMetadata {
                 model_type,
                 source_schema: root.get_str("source_schema")?.to_string(),
                 frame_size,
-                history_len: root.get_usize("history_len")?,
-                action_size: root.get_usize("action_size")?,
-                est_size: root.get_usize("est_size")?,
-                risk_size: root.get_usize_or("risk_size", 0),
+                history_len,
+                action_size,
+                est_size,
+                risk_size,
                 include_q_err: root.get_bool("include_q_err")?,
                 include_path_obs,
                 cmd_dim,
                 tendon_pairing,
                 action_mode,
-                delta_step_scale: root.get_f64("delta_step_scale")?,
+                delta_step_scale,
                 mean_bound: root.get_f64("mean_bound")? as f32,
-                obs_clip: root.get_f64_or("obs_clip", 10.0) as f32,
+                obs_clip,
                 plan_horizon: root.get_usize_or("plan_horizon", 0),
-                policy_dt_s: root.get_f64("policy_dt_s")?,
-                sensor_dt_s: root.get_f64("sensor_dt_s")?,
-                vx_max_mm_s: root.get_f64("vx_max_mm_s")?,
-                wz_max_rad_s: root.get_f64("wz_max_rad_s")?,
-                vx_scale_floor: root.get_f64("vx_scale_floor")?,
-                dq_ema_alpha: root.get_f64("dq_ema_alpha")?,
+                policy_dt_s,
+                sensor_dt_s,
+                vx_max_mm_s,
+                wz_max_rad_s,
+                vx_scale_floor,
+                dq_ema_alpha,
                 frame_flip,
                 angle_scale,
                 hardware: hw,
@@ -651,7 +732,11 @@ impl SwbArchive {
         let slice = &self.weights_blob[entry.offset..entry.offset + entry.numel * 4];
         let mut out = Vec::with_capacity(entry.numel);
         for chunk in slice.chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !val.is_finite() {
+                return Err(format!("non-finite weight in tensor '{name}'"));
+            }
+            out.push(val);
         }
         Ok(out)
     }

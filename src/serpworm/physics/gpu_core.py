@@ -114,12 +114,26 @@ def beam_strain_jacobian(p,q,offset,L):
     Jr=A@Rt[...,None,:,:]@(W-B[...,None,:,:])
     return torch.cat((Jp,Jr),-2).reshape(*p.shape[:-2],12,12)
 
-def local_matrices_torch(lengths,p,device='cpu',dtype=torch.float64,thin_shell_compat=False):
+def local_matrices_torch(
+    lengths,
+    p,
+    device='cpu',
+    dtype=torch.float64,
+    thin_shell_compat=True,
+    timoshenko_shear=True,
+    total_length=None,
+):
     """Device-native vectorized local stiffness K and consistent mass M.
 
     When ``thin_shell_compat=True``, applies wide thin-ribbon Kirchhoff-Love plate
     flexural stiffening ``E / (1 - nu^2)`` to out-of-plane bending ``Iy`` and Vlasov
-    restrained-warping torsional correction for high width-to-thickness steel strips.
+    restrained-warping torsional correction parameterized by the actual strip arc length
+    ``total_length`` (falls back to ``strip_arc_length_m``, parabolic arc length from
+    ``strip_chord_m``/``stress_free_bow_m``, or legacy V1 chord ``0.145`` m).
+
+    When ``timoshenko_shear=True``, applies exact Przemieniecki shear-deformation factors
+    ``Phi_y = 12*E*Iz / (G*A*k_y*L^2)`` and ``Phi_z = 12*E_y*Iy / (G*A*k_z*L^2)`` with
+    rectangular shear factor ``k_y = k_z = 5/6``, matching ``fg-math::beam::local_beam_matrices_with_span``.
     """
     L=torch.as_tensor(lengths,device=device,dtype=dtype).reshape(-1)
     n=L.numel()
@@ -128,16 +142,43 @@ def local_matrices_torch(lengths,p,device='cpu',dtype=torch.float64,thin_shell_c
     Iy=w*t**3/12;Iz=t*w**3/12;J=w*t**3*(1/3-.21*t/w*(1-t**4/(12*w**4)))
     E=float(p['youngs_modulus_pa']);G=E/(2*(1+nu));rho=float(p['steel_density_kg_m3'])
     E_y=E/(1.0-nu*nu) if thin_shell_compat else E
-    J_eff=J*(1.0+(w*w)/(12.0*0.145*0.145*(1.0-nu))) if thin_shell_compat else J
+    if total_length is not None:
+        l_raw=torch.as_tensor(total_length,device=device,dtype=dtype).reshape(-1)
+        if l_raw.numel()==1:
+            l_raw=l_raw.expand_as(L)
+        l_span=torch.where(torch.isfinite(l_raw)&(l_raw>0.0),l_raw,torch.full_like(L,0.145))
+    elif p.get('strip_arc_length_m') is not None:
+        val=float(p['strip_arc_length_m'])
+        l_span=torch.full_like(L,val if (math.isfinite(val) and val>0.0) else 0.145)
+    elif ('strip_chord_m' in p) and ('stress_free_bow_m' in p):
+        from serpworm.config import parabolic_strip_arc_length_m
+        l_arc=float(parabolic_strip_arc_length_m(
+            float(p['strip_chord_m']),
+            float(p['stress_free_bow_m']),
+            int(p.get('elements_per_strip',16)),
+        ))
+        l_span=torch.full_like(L,l_arc if (math.isfinite(l_arc) and l_arc>0.0) else 0.145)
+    else:
+        l_span=torch.full_like(L,0.145)
+    J_eff=J*(1.0+(w*w)/(12.0*l_span*l_span*(1.0-nu))) if thin_shell_compat else torch.full_like(L,J)
+    if timoshenko_shear:
+        k_s=5.0/6.0
+        phi_y=(12.0*E*Iz)/(G*A*k_s*L*L).clamp_min(1e-30)
+        phi_z=(12.0*E_y*Iy)/(G*A*k_s*L*L).clamp_min(1e-30)
+    else:
+        phi_y=torch.zeros_like(L)
+        phi_z=torch.zeros_like(L)
+    inv_py=1.0/(1.0+phi_y)
+    inv_pz=1.0/(1.0+phi_z)
     K=torch.zeros((n,12,12),device=device,dtype=dtype)
     M=torch.zeros((n,12,12),device=device,dtype=dtype)
     idx=torch.arange(6,device=device)
-    kd=torch.stack((E*A/L,12*E*Iz/L**3,12*E_y*Iy/L**3,G*J_eff/L,4*E_y*Iy/L,4*E*Iz/L),-1)
+    kd=torch.stack((E*A/L,12*E*Iz*inv_py/L**3,12*E_y*Iy*inv_pz/L**3,G*J_eff/L,(4.0+phi_z)*E_y*Iy*inv_pz/L,(4.0+phi_y)*E*Iz*inv_py/L),-1)
     K[:,idx,idx]=kd;K[:,idx+6,idx+6]=kd
-    a42=-6*E_y*Iy/L**2;a51=6*E*Iz/L**2
+    a42=-6*E_y*Iy*inv_pz/L**2;a51=6*E*Iz*inv_py/L**2
     K[:,4,2]=a42;K[:,2,4]=a42;K[:,5,1]=a51;K[:,1,5]=a51
     K[:,10,8]=-a42;K[:,8,10]=-a42;K[:,11,7]=-a51;K[:,7,11]=-a51
-    kc=torch.stack((-kd[:,0],-kd[:,1],-kd[:,2],-kd[:,3],2*E_y*Iy/L,2*E*Iz/L),-1)
+    kc=torch.stack((-kd[:,0],-kd[:,1],-kd[:,2],-kd[:,3],(2.0-phi_z)*E_y*Iy*inv_pz/L,(2.0-phi_y)*E*Iz*inv_py/L),-1)
     K[:,idx+6,idx]=kc;K[:,idx,idx+6]=kc
     K[:,7,5]=-a51;K[:,5,7]=-a51;K[:,8,4]=-a42;K[:,4,8]=-a42
     K[:,10,2]=a42;K[:,2,10]=a42;K[:,11,1]=a51;K[:,1,11]=a51
@@ -156,9 +197,14 @@ def local_matrices_torch(lengths,p,device='cpu',dtype=torch.float64,thin_shell_c
     M*=(rho*A*L)[:,None,None]
     return K,M
 
-def local_matrices(lengths,p):
+def local_matrices(lengths,p,thin_shell_compat=True,timoshenko_shear=True,total_length=None):
     """NumPy wrapper around local_matrices_torch for offline compatibility."""
-    K,M=local_matrices_torch(lengths,p,device='cpu',dtype=torch.float64)
+    K,M=local_matrices_torch(
+        lengths,p,device='cpu',dtype=torch.float64,
+        thin_shell_compat=thin_shell_compat,
+        timoshenko_shear=timoshenko_shear,
+        total_length=total_length,
+    )
     return K.numpy(),M.numpy()
 
 def pack_beam_matrix(mat:torch.Tensor)->torch.Tensor:
@@ -208,6 +254,10 @@ class GPUCore:
             self.tendon_damping=float(getattr(hardware,'tendon_damping_ns_m',0.5))
             self.tendon_y_m=float(getattr(hardware,'tendon_y_m',0.0285))
             self.tendon_rest_base=float(getattr(hardware,'tendon_rest_base_m',0.101))
+            self.tendon_neutral_ref_rad=float(getattr(hardware,'tendon_neutral_ref_rad',0.0))
+            self.servo_min_rad=math.radians(float(getattr(hardware,'servo_min_deg',0.0)))
+            self.servo_max_rad=math.radians(float(getattr(hardware,'servo_max_deg',180.0)))
+            self.yaw_hard_limit_rad=math.radians(float(getattr(hardware,'yaw_hard_limit_deg',0.0)))
             self.wheel_radius=float(getattr(hardware,'wheel_radius_m',0.018))
             self.contact_model=str(getattr(hardware,'contact_model','kelvin'))
             self.implicit_contact=bool(getattr(hardware,'implicit_contact',False))
@@ -222,7 +272,7 @@ class GPUCore:
             self.wheel_mu_lat_ratio=float(getattr(hardware,'wheel_mu_lat_ratio',1.0))
             self.wheel_rolling=float(getattr(hardware,'wheel_rolling',0.06))
             self.wheel_clutch_drag_nm=float(getattr(hardware,'wheel_clutch_drag_nm',0.0))
-            self.wheel_mass_kg=float(getattr(hardware,'wheel_mass_kg',0.009))
+            self.wheel_mass_kg=float(getattr(hardware,'wheel_mass_kg',0.0179))
             self.wheel_patch_radius=float(getattr(hardware,'wheel_patch_radius_m',0.0))
             self.wheel_pivot_mu=float(getattr(hardware,'wheel_pivot_mu',0.65))
             self.ratchet_backlash=float(getattr(hardware,'ratchet_backlash_rad',0.0))
@@ -233,7 +283,8 @@ class GPUCore:
             self.yaw_static_friction=float(getattr(hardware,'yaw_static_friction_nm',0.0))
             self.servo_deadband=float(getattr(hardware,'servo_deadband_rad',0.0))
             self._plate_masses_cfg=getattr(hardware,'plate_masses_kg',None)
-            self.strip_thin_shell_compat=bool(getattr(hardware,'strip_thin_shell_compat',False))
+            self.strip_thin_shell_compat=bool(getattr(hardware,'strip_thin_shell_compat',True))
+            self.timoshenko_shear=bool(getattr(hardware,'timoshenko_shear',True))
             self.strip_prestress_frac=float(getattr(hardware,'strip_prestress_frac',0.0))
             self.strip_node_contact=bool(getattr(hardware,'strip_node_contact',False))
         else:
@@ -243,18 +294,21 @@ class GPUCore:
             self.tendon_crank_mode=False
             self.horn_radius=.0235;self.guide_dist=.035;self.tendon_slack=0.
             self.tendon_stiffness=2000.;self.tendon_damping=.5;self.tendon_y_m=.0285
-            self.tendon_rest_base=0.101;self.wheel_radius=0.018
+            self.tendon_rest_base=0.101;self.tendon_neutral_ref_rad=0.0
+            self.servo_min_rad=0.0;self.servo_max_rad=math.pi;self.yaw_hard_limit_rad=0.0
+            self.wheel_radius=0.018
             self.contact_model='kelvin';self.implicit_contact=False
             self.ground_kn=5000.;self.ground_cn=8.
             self.ground_hc_k=1.6e5;self.ground_hc_alpha=3.5;self.ground_soil_exp=1.5
             self.ground_soil_unload_ratio=1.;self.ground_rut_relax_m=.025;self.ground_rut_lat_k=400.
-            self.wheel_mu_lat_ratio=1.;self.wheel_rolling=.06;self.wheel_clutch_drag_nm=0.0;self.wheel_mass_kg=.009
+            self.wheel_mu_lat_ratio=1.;self.wheel_rolling=.06;self.wheel_clutch_drag_nm=0.0;self.wheel_mass_kg=.0179
             self.wheel_patch_radius=0.;self.wheel_pivot_mu=.65;self.ratchet_backlash=0.
             self.wheel_static_mu_ratio=1.0
             self.rayleigh_alpha=0.05;self.rayleigh_beta=0.002
             self.tendon_capstan_mu_theta=0.0;self.yaw_static_friction=0.0;self.servo_deadband=0.0
             self._plate_masses_cfg=None
-            self.strip_thin_shell_compat=False
+            self.strip_thin_shell_compat=True
+            self.timoshenko_shear=True
             self.strip_prestress_frac=0.0
             self.strip_node_contact=False
         if self.contact_model not in _CONTACT_MODEL_IDS:
@@ -368,7 +422,13 @@ class GPUCore:
         self.last_yaw_torque_cap=torch.full((batch,max(0,count-1)),ytlim,device=self.device,dtype=dtype)
         self.last_strip_wall_force=torch.zeros((batch,self.S),device=self.device,dtype=dtype)
         self.last_strip_min_z=torch.full((batch,self.S),0.10,device=self.device,dtype=dtype)
-        k,m=local_matrices_torch(raw['lengths'],self.parameters,device=self.device,dtype=dtype,thin_shell_compat=self.strip_thin_shell_compat)
+        strip_arc_lengths=self.lengths.sum(dim=-1,keepdim=True).expand_as(self.lengths).reshape(-1)
+        k,m=local_matrices_torch(
+            raw['lengths'],self.parameters,device=self.device,dtype=dtype,
+            thin_shell_compat=self.strip_thin_shell_compat,
+            timoshenko_shear=self.timoshenko_shear,
+            total_length=strip_arc_lengths,
+        )
         self.K=k.reshape(self.S,self.E,12,12);self.M=m.reshape(self.S,self.E,12,12)
         self.rest_local=self.frames()[0]
         if self.strip_prestress_frac>0.0:
@@ -389,6 +449,23 @@ class GPUCore:
         self.connector_arm=self.tensor([-.058,0.,-.0010452742534])
         self.plate_inertia_diag=self.tensor([.0016,.0009,.0009])*.28
         self.plate_inertia=torch.diag(self.plate_inertia_diag)
+        # Optional per-plate & V2 overrides (aligned with fused_cuda V3 73/36 ABI):
+        # - plate_inertia_per_plate: (P, 3) I_O diag about plate origin, scaled only by mass_scale
+        # - plate_com_offsets: (P, 3) body-frame CoM offsets (r_x, r_y, r_z) for exact 6x6 spatial inertia
+        # - plate_has_wheel: (P,) bool mask (False = parked / no wheel, e.g. V2 odd plates 1,3,5,7,9)
+        # - plate_wheel_radii: (P,) per-plate wheel/caster rolling radius (e.g. CY-15A 0.0079375 m on p=11)
+        # - caster_plate_mask: (P,) bool exempting omni ball casters from one-way needle clutch & T_0 drag
+        self.plate_inertia_per_plate=None
+        self.plate_com_offsets=None
+        self.plate_has_wheel=None
+        self.plate_wheel_radii=None
+        self.caster_plate_mask=torch.zeros((self.P,),device=self.device,dtype=torch.bool)
+        self.caster_radius=-1.0
+        self.caster_rolling=0.005
+        self.caster_mu=0.015
+        self._strip_arc_lengths_c=self.lengths.sum(dim=-1).contiguous()
+        self._has_wheel_i32_c=None
+        self._capture_has_caster=False
         self.failed=torch.zeros((),device=self.device,dtype=torch.bool)
         self.graph=None
         self.graph_steps=0
@@ -500,18 +577,54 @@ class GPUCore:
         if return_frame:return u,T,r,offset
         return u,T
 
-    def beam(self,return_frame=False):
+    def _beam_k_geo(self,u,allow_comp=True):
+        """Consistent Przemieniecki geometric stiffness K_geo(N_ax, L) matching fused_physics_nvrtc.cu."""
+        du=u-self.rest_local
+        L=self.lengths[None,:,:]
+        L_tot_raw=self._strip_arc_lengths_c
+        L_tot=torch.where(L_tot_raw>1e-9,L_tot_raw,self.lengths.sum(dim=-1).clamp_min(1e-9))[None,:,None]
+        kp0=self.K[...,0,0][None]
+        kp2=self.K[...,2,2][None]
+        n_ax_raw=kp0*(du[...,6]-du[...,0])
+        n_elem_ref=(kp2*L).clamp_min(0.0)
+        l_ratio=L/L_tot.clamp_min(1e-9)
+        if allow_comp:
+            n_comp_lim=0.8*(4.0*9.869604401089358/12.0)*n_elem_ref*(l_ratio*l_ratio)
+        else:
+            n_comp_lim=torch.zeros_like(n_elem_ref)
+        n_tens_lim=20.0*n_elem_ref
+        n_ax=torch.maximum(torch.minimum(n_ax_raw,n_tens_lim),-n_comp_lim)
+        valid_L=(L>1e-9)&(self.E>0)
+        L_safe=L.clamp_min(1e-9)
+        g_tr=torch.where(valid_L,(6.0/(5.0*L_safe))*n_ax,torch.zeros_like(n_ax))
+        g_rot=torch.where(valid_L,(2.0*L/15.0)*n_ax,torch.zeros_like(n_ax))
+        g_rot_c=torch.where(valid_L,-(L/30.0)*n_ax,torch.zeros_like(n_ax))
+        g_coup=torch.where(valid_L,0.1*n_ax,torch.zeros_like(n_ax))
+        Kg=torch.zeros((self.batch,self.S,self.E,12,12),device=self.device,dtype=self.dtype)
+        Kg[...,1,1]=g_tr;Kg[...,7,7]=g_tr;Kg[...,1,7]=-g_tr;Kg[...,7,1]=-g_tr
+        Kg[...,2,2]=g_tr;Kg[...,8,8]=g_tr;Kg[...,2,8]=-g_tr;Kg[...,8,2]=-g_tr
+        Kg[...,4,4]=g_rot;Kg[...,10,10]=g_rot;Kg[...,4,10]=g_rot_c;Kg[...,10,4]=g_rot_c
+        Kg[...,5,5]=g_rot;Kg[...,11,11]=g_rot;Kg[...,5,11]=g_rot_c;Kg[...,11,5]=g_rot_c
+        Kg[...,1,5]=g_coup;Kg[...,5,1]=g_coup;Kg[...,1,11]=g_coup;Kg[...,11,1]=g_coup
+        Kg[...,7,5]=-g_coup;Kg[...,5,7]=-g_coup;Kg[...,7,11]=-g_coup;Kg[...,11,7]=-g_coup
+        Kg[...,2,4]=-g_coup;Kg[...,4,2]=-g_coup;Kg[...,2,10]=-g_coup;Kg[...,10,2]=-g_coup
+        Kg[...,8,4]=g_coup;Kg[...,4,8]=g_coup;Kg[...,8,10]=g_coup;Kg[...,10,8]=g_coup
+        return Kg
+
+    def beam(self,return_frame=False,allow_kgeo_comp=True):
         if self.strain_jacobian:
             u,T,J=self.frames(with_jacobian=True)
             elastic=-(J.transpose(-1,-2)@(self.K@(u-self.rest_local)[...,None]))[...,0]
-            K=J.transpose(-1,-2)@self.K@J;M=T.transpose(-1,-2)@self.M@T
+            K_eff=self.K+self._beam_k_geo(u,allow_comp=allow_kgeo_comp)
+            K=J.transpose(-1,-2)@K_eff@J;M=T.transpose(-1,-2)@self.M@T
             return self.scatter_vector(elastic),K,M
         if return_frame:
             u,T,r,offset=self.frames(return_frame=True)
         else:
             u,T=self.frames()
         elastic=-(T.transpose(-1,-2)@(self.K@(u-self.rest_local)[...,None]))[...,0]
-        K=T.transpose(-1,-2)@self.K@T;M=T.transpose(-1,-2)@self.M@T
+        K_eff=self.K+self._beam_k_geo(u,allow_comp=allow_kgeo_comp)
+        K=T.transpose(-1,-2)@K_eff@T;M=T.transpose(-1,-2)@self.M@T
         f=torch.zeros_like(self.v)
         f.index_add_(1,self.edges.reshape(-1),elastic.reshape(self.batch,-1,6))
         if return_frame:return f,K,M,r,offset
@@ -547,30 +660,57 @@ class GPUCore:
         out.index_add_(1,self.edges.reshape(-1),world_f.reshape(self.batch,-1,6))
         return out
 
+    def _takeup_raw(self,sv):
+        radius=self.horn_radius;guide=self.guide_dist
+        chord=torch.sqrt((guide**2+radius**2-2*guide*radius*torch.cos(sv)).clamp_min(0.0)).clamp_min(1e-12)
+        if self.tendon_crank_mode:
+            return chord-(guide-radius)
+        rg=max(-1.0,min(1.0,radius/max(guide,1e-9)))
+        alpha=math.acos(rg)
+        tang_base=math.sqrt(max(guide**2-radius**2,0.0))
+        return torch.where(sv<=alpha,chord,tang_base+radius*(sv-alpha))-(guide-radius)
+
+    def _takeup_rel(self,sv):
+        out=self._takeup_raw(sv)
+        sv_ref=max(float(self.tendon_neutral_ref_rad),0.0)
+        if sv_ref>0.0:
+            out=out-self._takeup_raw(torch.full_like(sv,sv_ref))
+        return out
+
     def external(self):
         h=self.dt;x=self.x[:,:self.P];v=self.v[:,:self.P];q=x[...,3:];R=matrix(q);f=torch.zeros_like(self.v)
         radius=self.horn_radius;guide=self.guide_dist
-        chord=torch.sqrt(guide**2+radius**2-2*guide*radius*torch.cos(self.servo)).clamp_min(1e-9)
+        chord=torch.sqrt((guide**2+radius**2-2*guide*radius*torch.cos(self.servo)).clamp_min(0.0)).clamp_min(1e-9)
         if self.tendon_crank_mode:
             lever=(radius*guide*torch.sin(self.servo).abs()/chord).clamp_max(radius)
         else:
-            alpha=math.acos(radius/guide)
-            lever=torch.where(self.servo<=alpha,radius*guide*torch.sin(self.servo)/chord,radius)
+            rg=max(-1.0,min(1.0,radius/max(guide,1e-9)))
+            alpha=math.acos(rg)
+            lever=torch.where(self.servo<=alpha,(radius*guide*torch.sin(self.servo).abs()/chord).clamp_max(radius),radius)
         cap_mt=self.env_dynamics[:,3:4].clamp(0.0,0.6)
         sv_db=self.env_dynamics[:,6:7].clamp_min(0.0)
         load=self.tension.reshape(self.batch,2*self.count,2).sum(-1)*lever*torch.exp(cap_mt)
         s_max=self.servo_speed_limit[:,None]*h
-        raw_err=self.target-self.servo
-        eff_err=torch.sign(raw_err)*(raw_err.abs()-sv_db).clamp_min(0.0)
-        inc=eff_err.clamp(-s_max,s_max);inc=inc*torch.where(inc>0,(1-load/self.servo_torque_limit[:,None]).clamp(0,1),1.)
-        sv_vel=inc/h
-        self.servo.add_(inc)
-        chord=torch.sqrt(guide**2+radius**2-2*guide*radius*torch.cos(self.servo))
-        if self.tendon_crank_mode:
-            takeup=chord-(guide-radius)
-        else:
-            alpha=math.acos(radius/guide)
-            takeup=torch.where(self.servo<=alpha,chord,math.sqrt(guide**2-radius**2)+radius*(self.servo-alpha))-(guide-radius)
+        sv_lo=self.servo_min_rad if self.servo_max_rad>self.servo_min_rad else 0.0
+        sv_hi=self.servo_max_rad if self.servo_max_rad>self.servo_min_rad else math.pi
+        in_bounds=(self.servo>=sv_lo)&(self.servo<=sv_hi)
+        tgt_eff=torch.where(in_bounds,self.target,self.target.clamp(sv_lo,sv_hi))
+        raw_err=tgt_eff-self.servo
+        eff_err=torch.where(in_bounds,torch.sign(raw_err)*(raw_err.abs()-sv_db).clamp_min(0.0),raw_err)
+        inc=eff_err.clamp(-s_max,s_max)
+        s_tlim=self.servo_torque_limit[:,None]
+        has_tlim=s_tlim>1e-12
+        pull_scale=(1.0-load/s_tlim.clamp_min(1e-12)).clamp(0.0,1.0)
+        inc=torch.where(has_tlim,torch.where(inc>0.0,inc*pull_scale,inc),torch.zeros_like(inc))
+        sv_prev=self.servo
+        sv_next=sv_prev+inc
+        sv_in=sv_next.clamp(sv_lo,sv_hi)
+        sv_low=torch.maximum(sv_next,sv_prev).clamp_max(sv_hi)
+        sv_high=torch.minimum(sv_next,sv_prev).clamp_min(sv_lo)
+        sv_next=torch.where(in_bounds,sv_in,torch.where(sv_prev<sv_lo,sv_low,sv_high)).clamp(0.0,math.pi)
+        sv_vel=(sv_next-sv_prev)/h
+        self.servo.copy_(sv_next)
+        takeup=self._takeup_rel(self.servo)
         ar=rotate(q[:,0::2,None,:].expand(-1,-1,4,-1),self.anchors.expand(self.batch,self.count,-1,-1))
         br=rotate(q[:,1::2,None,:].expand(-1,-1,4,-1),self.guides.expand(self.batch,self.count,-1,-1))
         delta=x[:,1::2,None,:3]+br-x[:,0::2,None,:3]-ar;length=norm(delta);direction=delta/length.clamp_min(1e-15)
@@ -587,9 +727,22 @@ class GPUCore:
         force=self.tension[...,None]*direction
         f[:,:self.P:2,:3]+=force.sum(-2);f[:,1:self.P:2,:3]-=force.sum(-2)
         f[:,:self.P:2,3:]+=cross(ar,force).sum(-2);f[:,1:self.P:2,3:]-=cross(br,force).sum(-2)
-        sep=x[:,1::2,:3]-x[:,0::2,:3];axis=-R[:,0::2,:,0];gap=(sep*axis).sum(-1)
-        push=50000*(self.stop_gap-gap).clamp_min(0)[...,None]*axis
-        f[:,1:self.P:2,:3]+=push;f[:,:self.P:2,:3]-=push;f[:,:self.P:2,3:]-=cross(sep,push)
+        # 4-point damped rim-stop contact (r_stop=0.055 m, 4*12500=50000 N/m flat, matching fused_physics_nvrtc.cu)
+        sep=x[:,1::2,:3]-x[:,0::2,:3];axis=-R[:,0::2,:,0]
+        R_b=R[:,1::2];va_p=v[:,0::2];vb_p=v[:,1::2]
+        r_stop=0.055;k_rim=12500.0;c_rim=20.0
+        rim_y=self.tensor([r_stop,-r_stop,0.0,0.0])
+        rim_z=self.tensor([0.0,0.0,r_stop,-r_stop])
+        rb=R_b[:,:,None,:,1]*rim_y[None,None,:,None]+R_b[:,:,None,:,2]*rim_z[None,None,:,None]
+        dk=sep[:,:,None,:]+rb
+        gap_k=(dk*axis[:,:,None,:]).sum(-1)
+        rv=(vb_p[:,:,None,:3]+cross(vb_p[:,:,None,3:].expand_as(rb),rb)
+            -va_p[:,:,None,:3]-cross(va_p[:,:,None,3:].expand_as(dk),dk))
+        rel_vn=(rv*axis[:,:,None,:]).sum(-1)
+        mag_k=torch.where(gap_k<self.stop_gap,(k_rim*(self.stop_gap-gap_k)-c_rim*rel_vn).clamp_min(0.0),0.0)
+        push_k=mag_k[...,None]*axis[:,:,None,:]
+        f[:,1:self.P:2,:3]+=push_k.sum(-2);f[:,1:self.P:2,3:]+=cross(rb,push_k).sum(-2)
+        f[:,:self.P:2,:3]-=push_k.sum(-2);f[:,:self.P:2,3:]-=cross(dk,push_k).sum(-2)
         if self.count>1:
             a=slice(1,self.P-1,2);b=slice(2,self.P,2)
             arm=rotate(q[:,a],self.connector_arm.expand(self.batch,self.count-1,-1))
@@ -607,25 +760,52 @@ class GPUCore:
             yaw_torque=torch.maximum(torch.minimum(yaw_torque,cap),-cap)
             self.last_yaw_torque_cap=cap[...,0]
             self.last_yaw_torque=yaw_torque[...,0]
-            torque=yaw_torque*axis+20*cross(R[:,b,:,2],axis)-.1*(omega-axis*rate)
+            # Exact 3D yaw bump-stop gradient a = Ra * (-u_z*u_x/d, -u_z*u_y/d, 1) (matches #270)
+            yaw_hard_lim=self.yaw_hard_limit_rad if self.yaw_hard_limit_rad>0.0 else 0.6108652381980153
+            abs_yaw=yaw.abs()
+            sgn_y=torch.where(yaw>=0.0,1.0,-1.0)
+            pen_y=(abs_yaw-yaw_hard_lim).clamp_min(0.0)
+            u_x=relative[...,0,0];u_y=relative[...,1,0];u_z=relative[...,2,0]
+            d_xy=u_x*u_x+u_y*u_y
+            safe_d=d_xy.clamp_min(1e-6)
+            a_loc=torch.stack((-u_z*u_x/safe_d,-u_z*u_y/safe_d,torch.ones_like(u_z)),dim=-1)
+            a_grad_raw=(R[:,a]@a_loc[...,None])[...,0]
+            a_grad=torch.where((d_xy>1e-6)[...,None],a_grad_raw,axis)
+            rate_bump=(omega*a_grad).sum(-1)
+            mag_y=torch.where(abs_yaw>yaw_hard_lim,(60.0*pen_y+0.20*(sgn_y*rate_bump)).clamp_min(0.0),0.0)
+            tau_bump=(-sgn_y*mag_y)[...,None]*a_grad
+            torque=yaw_torque*axis+tau_bump+20*cross(R[:,b,:,2],axis)-.1*(omega-axis*rate)
             f[:,b,3:]+=torque;f[:,a,3:]-=torque
         self.internal_force=f.sum(1)[:,:3]
         self.internal_torque=(cross(self.x[...,:3],f[...,:3])+f[...,3:]).sum(1)
         if self.budget_enabled:self.last_internal_load=f.clone()
-        axle=R[...,1];up0=torch.zeros_like(axle);up0[...,2]=1
-        rim=-self.wheel_radius*unit(up0-axle*axle[...,2:])
+        axle=R[...,1]
+        if self.plate_wheel_radii is not None:
+            wrad_p=self.plate_wheel_radii[None,:,None]
+            wrad_w=wrad_p.expand(self.batch,self.P,2)
+        else:
+            wrad_p=self.wheel_radius
+            wrad_w=self.wheel_radius
+        has_caster=self._capture_has_caster if self._capturing_graph else _tensor_any(self.caster_plate_mask)
+        cm=self.caster_plate_mask[None,:,None]
         offset=rotate(q[...,None,:].expand(-1,-1,2,-1),self.mounts.expand(self.batch,-1,-1,-1))
-        arm=offset+rim[...,None,:]
+        hub_pos=x[...,None,:3]+offset
+        _,up_hub=self.ground_height_and_normal(hub_pos[...,:2],use_plate_geom=True)
+        axle_w=axle[:,:,None,:].expand_as(up_hub)
+        rim_proj=unit(up_hub-axle_w*(up_hub*axle_w).sum(-1,keepdim=True))
+        rim_dir=torch.where(cm[...,None],up_hub,rim_proj) if has_caster else rim_proj
+        rim=-(wrad_w[...,None] if isinstance(wrad_w,torch.Tensor) else wrad_w)*rim_dir
+        arm=offset+rim
         velocity=v[...,None,:3]+cross(v[...,None,3:].expand_as(offset),arm)
         contact_pos=x[...,None,:3]+arm
         z_g,up_g=self.ground_height_and_normal(contact_pos[...,:2],use_plate_geom=True)
         penetration=(z_g-contact_pos[...,2])*up_g[...,2]
-        axle_w=axle[:,:,None,:].expand_as(up_g)
         forward=unit(cross(up_g,axle_w));lateral=cross(up_g,forward)
         vn=(velocity*up_g).sum(-1)
         basis=torch.stack((forward,lateral),-2)
         tangent_v=torch.einsum('bpskc,bpsc->bpsk',basis,velocity);original_mem=torch.einsum('bpskc,bpsc->bpsk',basis,self.memory)
-        inertia=.5*self.wheel_mass_kg*(self.wheel_radius**2)
+        inertia=.5*self.wheel_mass_kg*(wrad_w**2)
+        hw_mask=self.plate_has_wheel[None,:,None] if self.plate_has_wheel is not None else None
         pt_mask=self.use_plate_terrain[:,None,None]
         w_roll=torch.where(pt_mask,self.plate_terrain[:,:,0:1],self.env_terrain[:,0:1,None])
         hc_k=torch.where(pt_mask,self.plate_terrain[:,:,1:2],self.env_terrain[:,1:2,None])
@@ -635,6 +815,8 @@ class GPUCore:
         mu_eff=torch.where(pt_mask,self.plate_terrain[:,:,5:6],self.wheel_mu)
         if self.contact_model_id==0 and not self.implicit_contact:
             active=(penetration>0)&self.ground_contact
+            if hw_mask is not None:
+                active=active&hw_mask
             normal=torch.where(active,(self.ground_kn*penetration-self.ground_cn*vn).clamp_min(0),0.)
             if self.legacy_rolling:
                 mem=original_mem;gain=2000*h+8;wrad=self.wheel_radius
@@ -649,18 +831,50 @@ class GPUCore:
                 slip=tangent_v.clone();slip[...,0]-=wrad*omega
                 mem=torch.where(sliding[...,None],-(tang+8*slip)/2000,mem+h*slip)
             else:
-                tang,omega,mem,reaction,slip=implicit_wheel_contact(tangent_v,self.spin,original_mem,normal,h,radius=self.wheel_radius,mu=mu_eff,rolling=w_roll,wheel_mass=self.wheel_mass_kg)
+                tang,omega,mem,reaction,slip=implicit_wheel_contact(tangent_v,self.spin,original_mem,normal,h,radius=wrad_w,mu=mu_eff,rolling=w_roll,wheel_mass=self.wheel_mass_kg)
+                if has_caster:
+                    # Omni caster explicit Kelvin: bidirectional free spin, rolling (0.005) < mu (0.015), sign-aware deadzone (no self-spin)
+                    wr_c=wrad_w if isinstance(wrad_w,torch.Tensor) else torch.full_like(normal,wrad_w)
+                    I_c=inertia if isinstance(inertia,torch.Tensor) else torch.full_like(normal,inertia)
+                    stiff_c=2000.0;damp_c=8.0;visc_c=2e-6;gain_c=stiff_c*h+damp_c
+                    inv_dt_Ic=I_c/h;den_coup_c=inv_dt_Ic+(wr_c*wr_c)*gain_c+visc_c;den_sat_c=inv_dt_Ic+visc_c
+                    base_c=-stiff_c*original_mem-gain_c*tangent_v
+                    lim_c=self.caster_rolling*normal*wr_c
+                    nd_c=inv_dt_Ic*self.spin-wr_c*base_c[...,0]
+                    om_c=torch.sign(nd_c)*(nd_c.abs()-lim_c).clamp_min(0.0)/den_coup_c
+                    f0_c=base_c[...,0]+gain_c*wr_c*om_c;f1_c=base_c[...,1]
+                    mag_c=torch.hypot(f0_c,f1_c);cap_c=self.caster_mu*normal
+                    sl_c=mag_c>cap_c
+                    sc_c=torch.minimum(torch.ones_like(mag_c),cap_c/mag_c.clamp_min(1e-15))
+                    f0_c=f0_c*sc_c;f1_c=f1_c*sc_c
+                    nds_c=inv_dt_Ic*self.spin-wr_c*f0_c
+                    om_c=torch.sign(nds_c)*(nds_c.abs()-lim_c).clamp_min(0.0)/den_sat_c
+                    rx_c=inv_dt_Ic*(om_c-self.spin)+wr_c*f0_c
+                    sp0_c=tangent_v[...,0]-wr_c*om_c;sp1_c=tangent_v[...,1]
+                    m0_c=torch.where(sl_c,-(f0_c+damp_c*sp0_c)/stiff_c,original_mem[...,0]+h*sp0_c)
+                    m1_c=torch.where(sl_c,-(f1_c+damp_c*sp1_c)/stiff_c,original_mem[...,1]+h*sp1_c)
+                    tang=torch.where(cm[...,None],torch.stack((f0_c,f1_c),dim=-1),tang)
+                    omega=torch.where(cm,om_c,omega)
+                    mem=torch.where(cm[...,None],torch.stack((m0_c,m1_c),dim=-1),mem)
+                    reaction=torch.where(cm,rx_c,reaction)
+                    slip=torch.where(cm[...,None],torch.stack((sp0_c,sp1_c),dim=-1),slip)
             self.last_slip=slip
             self.memory.copy_(torch.where(active[...,None],torch.einsum('bpsk,bpskc->bpsc',mem,basis),0.))
-            self.spin.copy_(torch.where(active,omega,self.spin*max(0,1-h*2e-6/inertia)));self.angle.add_(h*self.spin);self.support.copy_(normal)
+            air_decay_k=(1.0-h*2e-6/inertia).clamp_min(0.0) if isinstance(inertia,torch.Tensor) else max(0.0,1.0-h*2e-6/inertia)
+            spin_next=torch.where(active,omega,self.spin*air_decay_k)
+            if hw_mask is not None:
+                spin_next=torch.where(hw_mask,spin_next,0.0)
+            self.spin.copy_(spin_next);self.angle.add_(h*self.spin);self.support.copy_(normal)
             force=torch.einsum('bpsk,bpskc->bpsc',tang,basis)+normal[...,None]*up_g;force=torch.where(active[...,None],force,0.)
-            rt=cross(rim[...,None,:].expand_as(force),force)
+            rt=cross(rim,force)
             torque=cross(offset,force)+rt-axle[...,None,:]*(rt*axle[...,None,:]).sum(-1,keepdim=True)+torch.where(active,reaction,0.)[...,None]*axle[...,None,:]
             f[:,:self.P,:3]+=force.sum(-2);f[:,:self.P,3:]+=torque.sum(-2)
         else:
             if self.contact_model_id==0:
                 raw_n=self.ground_kn*penetration-self.ground_cn*vn
                 active=(penetration>0.0)&(raw_n>0.0)&self.ground_contact
+                if hw_mask is not None:
+                    active=active&hw_mask
                 zeros=torch.zeros_like(penetration)
                 normal=torch.where(active,raw_n,zeros)
                 kn_tan=torch.where(active,torch.full_like(penetration,self.ground_kn),zeros)
@@ -677,57 +891,224 @@ class GPUCore:
                 else:
                     zeros=torch.zeros_like(penetration)
                     normal=new_rut=kn_tan=cn_tan=zeros
+                if hw_mask is not None:
+                    normal=torch.where(hw_mask,normal,0.0)
+                    new_rut=torch.where(hw_mask,new_rut,0.0)
                 active=normal>0.0
             self.soil_sinkage.copy_(new_rut)
-            wz_plate=v[...,None,5].expand_as(normal)
+            wz_n=(v[...,None,3:]*up_g).sum(-1)
             mu_fwd=mu_eff
             mu_lat=mu_eff*mu_lat_r
             env_backlash=self.env_dynamics[:,0:1,None]
             env_static_mu_r=self.env_dynamics[:,1:2,None]
             env_patch_r=self.env_dynamics[:,2:3,None]
             env_clutch_drag=self.env_dynamics[:,7:8,None].clamp_min(0.0)
-            tang,omega,mem,new_play,reaction,slip,tau_z,ct_fwd_tan,ct_lat_tan,c_piv_tan=arpc_tangential_contact(
-                tangent_v,self.spin,original_mem,self.ratchet_play,normal,new_rut,wz_plate,h,
+            eff_clutch_drag=torch.where(cm,torch.zeros_like(env_clutch_drag),env_clutch_drag) if has_caster else env_clutch_drag
+            tang,omega,mem,new_play,reaction,slip,tau_piv,ct_fwd_tan,ct_lat_tan,c_piv_tan=arpc_tangential_contact(
+                tangent_v,self.spin,original_mem,self.ratchet_play,normal,new_rut,wz_n,h,
                 radius=self.wheel_radius,mu_fwd=mu_fwd,mu_lat=mu_lat,rolling=w_roll,
                 backlash_rad=env_backlash,patch_radius=env_patch_r,
                 pivot_mu=self.wheel_pivot_mu,rut_lat_k=rut_lat_k,
                 static_mu_ratio=env_static_mu_r,
                 wheel_mass=self.wheel_mass_kg,
-                clutch_drag_nm=env_clutch_drag,
+                clutch_drag_nm=eff_clutch_drag,
             )
+            # Converged fixed-point Stribeck refinement + exact anisotropic ellipse sliding tangent (matches #270)
+            stiff_w=2000.0;damp_w=8.0;visc_w=2e-6;gain_w=stiff_w*h+damp_w
+            wr_all=wrad_w if isinstance(wrad_w,torch.Tensor) else torch.full_like(normal,wrad_w)
+            I_all=inertia if isinstance(inertia,torch.Tensor) else torch.full_like(normal,inertia)
+            inv_dt_I_all=I_all/h;den_coup_all=inv_dt_I_all+(wr_all*wr_all)*gain_w+visc_w;den_sat_all=inv_dt_I_all+visc_w
+            base_w=-stiff_w*original_mem-gain_w*tangent_v
+            lim_w=w_roll*normal*wr_all+eff_clutch_drag
+            has_bl_w=env_backlash>0.0
+            omega_min_w=torch.where(has_bl_w,-self.ratchet_play/h,torch.zeros_like(self.spin))
+            nd_w=inv_dt_I_all*self.spin-wr_all*base_w[...,0]
+            om_w0=torch.maximum(torch.sign(nd_w)*(nd_w.abs()-lim_w).clamp_min(0.0)/den_coup_all,omega_min_w)
+            f0_raw_w=base_w[...,0]+gain_w*wr_all*om_w0;f1_raw_w=base_w[...,1]
+            # 8-pass fixed-point Stribeck iteration + final conservative cone check (matches fused_physics_nvrtc.cu:1918-1963)
+            smr_exc=(env_static_mu_r-1.0).clamp_min(0.0)
+            om_fp=omega
+            sb_fp=1.0+smr_exc*torch.exp(-((torch.hypot(tangent_v[...,0]-wr_all*om_w0,tangent_v[...,1])/0.03).square()))
+            cf_w=mu_fwd*sb_fp*normal;cl_w=mu_lat*sb_fp*normal
+            hn_w=(cf_w>1e-15)&(cl_w>1e-15)
+            u0_w=torch.where(hn_w,f0_raw_w/cf_w.clamp_min(1e-15),torch.zeros_like(normal))
+            u1_w=torch.where(hn_w,f1_raw_w/cl_w.clamp_min(1e-15),torch.zeros_like(normal))
+            ell_w=torch.hypot(u0_w,u1_w)
+            sc_w=torch.where(hn_w,torch.minimum(torch.ones_like(ell_w),1.0/ell_w.clamp_min(1e-15)),torch.zeros_like(normal))
+            if (not self._capturing_graph and _tensor_any(smr_exc>0.0)) or self._capturing_graph:
+                fp_active=(smr_exc>0.0)&hn_w&(~cm if has_caster else torch.ones_like(hn_w))
+                for _ in range(8):
+                    vs_p=torch.hypot(tangent_v[...,0]-wr_all*om_fp,tangent_v[...,1])
+                    sb_new=1.0+smr_exc*torch.exp(-((vs_p/0.03).square()))
+                    conv=(sb_new-sb_fp).abs()<=1e-9
+                    sb_cand=torch.where(conv,sb_new,0.5*(sb_fp+sb_new))
+                    sb_fp=torch.where(fp_active,sb_cand,sb_fp)
+                    cf_c=mu_fwd*sb_fp*normal;cl_c=mu_lat*sb_fp*normal
+                    hn_c=(cf_c>1e-15)&(cl_c>1e-15)
+                    u0_c=torch.where(hn_c,f0_raw_w/cf_c.clamp_min(1e-15),torch.zeros_like(normal))
+                    u1_c=torch.where(hn_c,f1_raw_w/cl_c.clamp_min(1e-15),torch.zeros_like(normal))
+                    ell_c=torch.hypot(u0_c,u1_c)
+                    sc_c=torch.where(hn_c,torch.minimum(torch.ones_like(ell_c),1.0/ell_c.clamp_min(1e-15)),torch.zeros_like(normal))
+                    f0_c=f0_raw_w*sc_c
+                    nds_c=inv_dt_I_all*self.spin-wr_all*f0_c
+                    om_c=torch.maximum(torch.sign(nds_c)*(nds_c.abs()-lim_w).clamp_min(0.0)/den_sat_all,omega_min_w)
+                    cf_w=torch.where(fp_active,cf_c,cf_w);cl_w=torch.where(fp_active,cl_c,cl_w)
+                    hn_w=torch.where(fp_active,hn_c,hn_w)
+                    u0_w=torch.where(fp_active,u0_c,u0_w);u1_w=torch.where(fp_active,u1_c,u1_w)
+                    ell_w=torch.where(fp_active,ell_c,ell_w);sc_w=torch.where(fp_active,sc_c,sc_w)
+                    om_fp=torch.where(fp_active,om_c,om_fp)
+                    fp_active=fp_active&(~conv)
+                # Final conservative cone check at exact converged om_fp
+                vs_fin=torch.hypot(tangent_v[...,0]-wr_all*om_fp,tangent_v[...,1])
+                sb_fin=1.0+smr_exc*torch.exp(-((vs_fin/0.03).square()))
+                need_clamp=(smr_exc>0.0)&(sb_fin<sb_fp)&(~cm if has_caster else torch.ones_like(hn_w))
+                sb_fp=torch.where(need_clamp,sb_fin,sb_fp)
+                cf_f=mu_fwd*sb_fp*normal;cl_f=mu_lat*sb_fp*normal
+                hn_f=(cf_f>1e-15)&(cl_f>1e-15)
+                u0_f=torch.where(hn_f,f0_raw_w/cf_f.clamp_min(1e-15),torch.zeros_like(normal))
+                u1_f=torch.where(hn_f,f1_raw_w/cl_f.clamp_min(1e-15),torch.zeros_like(normal))
+                ell_f=torch.hypot(u0_f,u1_f)
+                sc_f=torch.where(hn_f,torch.minimum(torch.ones_like(ell_f),1.0/ell_f.clamp_min(1e-15)),torch.zeros_like(normal))
+                f0_f=f0_raw_w*sc_f
+                nds_f=inv_dt_I_all*self.spin-wr_all*f0_f
+                om_f=torch.maximum(torch.sign(nds_f)*(nds_f.abs()-lim_w).clamp_min(0.0)/den_sat_all,omega_min_w)
+                cf_w=torch.where(need_clamp,cf_f,cf_w);cl_w=torch.where(need_clamp,cl_f,cl_w)
+                hn_w=torch.where(need_clamp,hn_f,hn_w)
+                u0_w=torch.where(need_clamp,u0_f,u0_w);u1_w=torch.where(need_clamp,u1_f,u1_w)
+                ell_w=torch.where(need_clamp,ell_f,ell_w);sc_w=torch.where(need_clamp,sc_f,sc_w)
+                om_fp=torch.where(need_clamp,om_f,om_fp)
+                sl_fp=(~hn_w)|(ell_w>1.0)
+                f0_fp=f0_raw_w*sc_w;f1_fp=f1_raw_w*sc_w
+                rx_fp=inv_dt_I_all*(om_fp-self.spin)+wr_all*f0_fp
+                sp0_fp=tangent_v[...,0]-wr_all*om_fp;sp1_fp=tangent_v[...,1]
+                m0_fp=torch.where(sl_fp,-(f0_fp+damp_w*sp0_fp)/stiff_w,original_mem[...,0]+h*sp0_fp)
+                m1_fp=torch.where(sl_fp,-(f1_fp+damp_w*sp1_fp)/stiff_w,original_mem[...,1]+h*sp1_fp)
+                np_fp=torch.where(has_bl_w,torch.minimum((self.ratchet_play+om_fp*h).clamp_min(0.0),env_backlash),torch.zeros_like(self.ratchet_play))
+                th_lat_fp=torch.tanh(tangent_v[...,1]/0.02)
+                frl_fp=-(rut_lat_k*torch.where(hn_w,new_rut,torch.zeros_like(new_rut)))*th_lat_fp
+                crl_fp=(rut_lat_k*torch.where(hn_w,new_rut,torch.zeros_like(new_rut))/0.02)*(1.0-th_lat_fp*th_lat_fp).clamp_min(0.0)
+                upd_fp=smr_exc>0.0
+                tang=torch.where(upd_fp[...,None],torch.stack((f0_fp,f1_fp+frl_fp),dim=-1),tang)
+                omega=torch.where(upd_fp,om_fp,omega)
+                mem=torch.where(upd_fp[...,None],torch.stack((m0_fp,m1_fp),dim=-1),mem)
+                new_play=torch.where(upd_fp,np_fp,new_play)
+                reaction=torch.where(upd_fp,rx_fp,reaction)
+                slip=torch.where(upd_fp[...,None],torch.stack((sp0_fp,sp1_fp),dim=-1),slip)
+                nds_w=inv_dt_I_all*self.spin-wr_all*f0_fp
+                fr_w=(nds_w.abs()>lim_w)&(om_fp>omega_min_w)
+                gf_w=torch.where(fr_w,gain_w*(den_sat_all/den_coup_all),torch.full_like(normal,gain_w))
+                ct_fwd_tan=torch.where(upd_fp,gf_w*sc_w,ct_fwd_tan)
+                ct_lat_tan=torch.where(upd_fp,gain_w*sc_w+crl_fp,ct_lat_tan)
+            # Projected anisotropic ellipse sliding tangent (SPD off-diagonal coupling ct_off_tan)
+            nds_t=inv_dt_I_all*self.spin-wr_all*tang[...,0]
+            fr_t=(nds_t.abs()>lim_w)&(omega>omega_min_w)
+            gf_t=torch.where(fr_t,gain_w*(den_sat_all/den_coup_all),torch.full_like(normal,gain_w))
+            sl_ell=hn_w&(ell_w>1.0)
+            inv_ell=1.0/ell_w.clamp_min(1e-15)
+            s0_n=u0_w*inv_ell;s1_n=u1_w*inv_ell
+            c00_t=gf_t*inv_ell*(1.0-s0_n*s0_n).clamp_min(0.0)
+            c11_t=gain_w*inv_ell*(1.0-s1_n*s1_n).clamp_min(0.0)
+            ar_t=cf_w/cl_w.clamp_min(1e-15)
+            raw_off_t=-0.5*(s0_n*s1_n)*(gain_w*inv_ell*ar_t+gf_t*inv_ell/ar_t.clamp_min(1e-15))
+            lim_off_t=0.9*torch.sqrt((c00_t*c11_t).clamp_min(0.0))
+            crl_t=(rut_lat_k*torch.where(hn_w,new_rut,torch.zeros_like(new_rut))/0.02)*(1.0-torch.tanh(tangent_v[...,1]/0.02).square()).clamp_min(0.0)
+            ct_fwd_tan=torch.where(sl_ell,c00_t,ct_fwd_tan)
+            ct_lat_tan=torch.where(sl_ell,c11_t+crl_t,ct_lat_tan)
+            ct_off_tan=torch.where(sl_ell&torch.isfinite(raw_off_t),torch.maximum(torch.minimum(raw_off_t,lim_off_t),-lim_off_t),torch.zeros_like(normal))
+            if has_caster:
+                # Front CY-15A omni ball casters: bidirectional free rolling with rolling=0.005 < mu=0.015,
+                # static_mu_r=1.0, zero one-way needle clutch, zero T_0 drag, zero rut bulldozing, zero pivoting torque.
+                wr_c=wr_all
+                I_c=I_all
+                stiff_c=2000.0;damp_c=8.0;visc_c=2e-6;gain_c=stiff_c*h+damp_c
+                inv_dt_Ic=I_c/h;den_coup_c=inv_dt_Ic+(wr_c*wr_c)*gain_c+visc_c;den_sat_c=inv_dt_Ic+visc_c
+                base_c=-stiff_c*original_mem-gain_c*tangent_v
+                lim_c=self.caster_rolling*normal*wr_c
+                nd_c=inv_dt_Ic*self.spin-wr_c*base_c[...,0]
+                om_c=torch.sign(nd_c)*(nd_c.abs()-lim_c).clamp_min(0.0)/den_coup_c
+                f0_c=base_c[...,0]+gain_c*wr_c*om_c;f1_c=base_c[...,1]
+                cf_c=self.caster_mu*normal;cl_c=self.caster_mu*normal
+                hn_c=cf_c>1e-15
+                u0_c=torch.where(hn_c,f0_c/cf_c.clamp_min(1e-15),torch.zeros_like(normal))
+                u1_c=torch.where(hn_c,f1_c/cl_c.clamp_min(1e-15),torch.zeros_like(normal))
+                ell_c=torch.hypot(u0_c,u1_c)
+                sl_c=(~hn_c)|(ell_c>1.0)
+                sc_c=torch.where(hn_c,torch.minimum(torch.ones_like(ell_c),1.0/ell_c.clamp_min(1e-15)),torch.zeros_like(normal))
+                f0_c=f0_c*sc_c;f1_c=f1_c*sc_c
+                nds_c=inv_dt_Ic*self.spin-wr_c*f0_c
+                om_c=torch.sign(nds_c)*(nds_c.abs()-lim_c).clamp_min(0.0)/den_sat_c
+                rx_c=inv_dt_Ic*(om_c-self.spin)+wr_c*f0_c
+                sp0_c=tangent_v[...,0]-wr_c*om_c;sp1_c=tangent_v[...,1]
+                slip_c=torch.stack((sp0_c,sp1_c),dim=-1)
+                m0_c=torch.where(sl_c,-(f0_c+damp_c*sp0_c)/stiff_c,original_mem[...,0]+h*sp0_c)
+                m1_c=torch.where(sl_c,-(f1_c+damp_c*sp1_c)/stiff_c,original_mem[...,1]+h*sp1_c)
+                mem_c=torch.stack((m0_c,m1_c),dim=-1)
+                fr_c=nds_c.abs()>lim_c
+                gf_c=torch.where(fr_c,gain_c*(den_sat_c/den_coup_c),torch.full_like(normal,gain_c))
+                sl_ell_c=hn_c&(ell_c>1.0)
+                inv_ell_c=1.0/ell_c.clamp_min(1e-15)
+                s0_nc=u0_c*inv_ell_c;s1_nc=u1_c*inv_ell_c
+                c00_c=gf_c*inv_ell_c*(1.0-s0_nc*s0_nc).clamp_min(0.0)
+                c11_c=gain_c*inv_ell_c*(1.0-s1_nc*s1_nc).clamp_min(0.0)
+                raw_off_c=-0.5*(s0_nc*s1_nc)*(gain_c*inv_ell_c+gf_c*inv_ell_c)
+                lim_off_c=0.9*torch.sqrt((c00_c*c11_c).clamp_min(0.0))
+                ct_f_c=torch.where(sl_ell_c,c00_c,gf_c*sc_c)
+                ct_l_c=torch.where(sl_ell_c,c11_c,gain_c*sc_c)
+                ct_o_c=torch.where(sl_ell_c&torch.isfinite(raw_off_c),torch.maximum(torch.minimum(raw_off_c,lim_off_c),-lim_off_c),torch.zeros_like(normal))
+                tang=torch.where(cm[...,None],torch.stack((f0_c,f1_c),dim=-1),tang)
+                omega=torch.where(cm,om_c,omega)
+                mem=torch.where(cm[...,None],mem_c,mem)
+                new_play=torch.where(cm,torch.zeros_like(new_play),new_play)
+                reaction=torch.where(cm,rx_c,reaction)
+                slip=torch.where(cm[...,None],slip_c,slip)
+                tau_piv=torch.where(cm,torch.zeros_like(tau_piv),tau_piv)
+                ct_fwd_tan=torch.where(cm,ct_f_c,ct_fwd_tan)
+                ct_lat_tan=torch.where(cm,ct_l_c,ct_lat_tan)
+                ct_off_tan=torch.where(cm,ct_o_c,ct_off_tan)
+                c_piv_tan=torch.where(cm,torch.zeros_like(c_piv_tan),c_piv_tan)
             self.last_slip=slip
             self.memory.copy_(torch.where(active[...,None],torch.einsum('bpsk,bpskc->bpsc',mem,basis),0.0))
             inv_dt_I=inertia/h
             denom_sat_air=inv_dt_I+2e-6
-            spin_air_legacy=self.spin*max(0.0,1.0-h*2e-6/inertia)
+            air_decay_a=(1.0-h*2e-6/inertia).clamp_min(0.0) if isinstance(inertia,torch.Tensor) else max(0.0,1.0-h*2e-6/inertia)
+            spin_air_legacy=self.spin*air_decay_a
             has_bl_air=env_backlash>0.0
             omega_min_air=torch.where(has_bl_air,-self.ratchet_play/h,torch.zeros_like(self.spin))
             n_air=inv_dt_I*self.spin
             spin_air_t0=torch.maximum(
-                torch.sign(n_air)*(n_air.abs()-env_clutch_drag).clamp_min(0.0)/denom_sat_air,
+                torch.sign(n_air)*(n_air.abs()-eff_clutch_drag).clamp_min(0.0)/denom_sat_air,
                 omega_min_air,
             )
-            has_t0_air=env_clutch_drag>0.0
+            has_t0_air=eff_clutch_drag>0.0
             spin_air=torch.where(has_t0_air,spin_air_t0,spin_air_legacy)
+            if has_caster:
+                spin_air=torch.where(cm,n_air/denom_sat_air,spin_air)
             play_air_t0=torch.where(
                 has_bl_air,
                 torch.minimum((self.ratchet_play+spin_air*h).clamp_min(0.0),env_backlash),
                 torch.zeros_like(self.ratchet_play),
             )
             play_air=torch.where(has_t0_air,play_air_t0,self.ratchet_play)
-            self.spin.copy_(torch.where(active,omega,spin_air))
+            if has_caster:
+                play_air=torch.where(cm,torch.zeros_like(play_air),play_air)
+            spin_next=torch.where(active,omega,spin_air)
+            play_next=torch.where(active,new_play,play_air)
+            if hw_mask is not None:
+                spin_next=torch.where(hw_mask,spin_next,0.0)
+                play_next=torch.where(hw_mask,play_next,0.0)
+            self.spin.copy_(spin_next)
             self.angle.add_(h*self.spin)
-            self.ratchet_play.copy_(torch.where(active,new_play,play_air))
+            self.ratchet_play.copy_(play_next)
             self.support.copy_(normal)
             force=torch.einsum('bpsk,bpskc->bpsc',tang,basis)+normal[...,None]*up_g;force=torch.where(active[...,None],force,0.0)
-            rt=cross(rim[...,None,:].expand_as(force),force)
-            torque=cross(offset,force)+rt-axle[...,None,:]*(rt*axle[...,None,:]).sum(-1,keepdim=True)+torch.where(active,reaction,0.0)[...,None]*axle[...,None,:]
-            torque[...,2]+=torch.where(active,tau_z,0.0)
+            rt=cross(rim,force)
+            torque=cross(offset,force)+rt-axle[...,None,:]*(rt*axle[...,None,:]).sum(-1,keepdim=True)+torch.where(active,reaction,0.0)[...,None]*axle[...,None,:]+torch.where(active,tau_piv,0.0)[...,None]*up_g
             f[:,:self.P,:3]+=force.sum(-2);f[:,:self.P,3:]+=torque.sum(-2)
             if self.implicit_contact:
                 zeros=torch.zeros_like(normal)
                 c0=torch.where(active,ct_fwd_tan,zeros)
                 c1=torch.where(active,ct_lat_tan,zeros)
+                c01=torch.where(active,ct_off_tan,zeros)
                 c2=torch.where(active,cn_tan,zeros)
                 cp=torch.where(active,c_piv_tan,zeros)
                 k2=torch.where(active,kn_tan,zeros)
@@ -737,20 +1118,20 @@ class GPUCore:
                 j0=torch.cat((u0,cross(arm,u0)),dim=-1)
                 j1=torch.cat((u1,cross(arm,u1)),dim=-1)
                 j2=torch.cat((u2,cross(arm,u2)),dim=-1)
-                f_comp=(
-                    (c0*tangent_v[...,0])[...,None]*j0
-                    +(c1*tangent_v[...,1])[...,None]*j1
-                    +(c2*vn)[...,None]*j2
-                ).sum(-2)
-                f_comp[...,5]+=(cp*wz_plate).sum(-1)
+                s0=c0*tangent_v[...,0]+c01*tangent_v[...,1]
+                s1=c01*tangent_v[...,0]+c1*tangent_v[...,1]
+                s2=c2*vn
+                f_comp=(s0[...,None]*j0+s1[...,None]*j1+s2[...,None]*j2).sum(-2)
+                f_comp[...,3:6]+=((cp*wz_n)[...,None]*up_g).sum(-2)
                 f[:,:self.P]+=f_comp
-                w0=h*c0;w1=h*c1;w2=h*c2+(h*h)*k2;wp=h*cp
+                w0=h*c0;w1=h*c1;w01=h*c01;w2=h*c2+(h*h)*k2;wp=h*cp
                 K_c6=(
                     w0[...,None,None]*(j0[...,:,None]*j0[...,None,:])
                     +w1[...,None,None]*(j1[...,:,None]*j1[...,None,:])
+                    +w01[...,None,None]*(j0[...,:,None]*j1[...,None,:]+j1[...,:,None]*j0[...,None,:])
                     +w2[...,None,None]*(j2[...,:,None]*j2[...,None,:])
                 ).sum(-3)
-                K_c6[...,5,5]+=wp.sum(-1)
+                K_c6[...,3:6,3:6]+=(wp[...,None,None]*(up_g[...,:,None]*up_g[...,None,:])).sum(-3)
                 self._plate_K_contact_mat.copy_(K_c6)
                 self._plate_K_contact.copy_(K_c6[...,self._tri6_r,self._tri6_c])
             else:
@@ -827,19 +1208,14 @@ class GPUCore:
         kinetic=.5*(self.v*p).sum((1,2))
         beam=.5*(du*(self.K@du[...,None])[...,0]).sum((1,2,3))
         R=matrix(self.x[:,:self.P,3:]);axle=R[...,1]
-        wheel_inertia=.5*self.wheel_mass_kg*(self.wheel_radius**2)
-        spin_momentum=-(wheel_inertia*self.spin[...,None]*axle[...,None,:]).sum((1,2))
-        spin_energy=.5*wheel_inertia*(self.spin**2).sum((1,2))
+        wrad_bp=self.plate_wheel_radii[None,:,None] if self.plate_wheel_radii is not None else self.wheel_radius
+        wheel_inertia=.5*self.wheel_mass_kg*(wrad_bp**2)
+        spin_momentum=-((wheel_inertia*self.spin)[...,None]*axle[:,:,None,:]).sum((1,2))
+        spin_energy=.5*(wheel_inertia*(self.spin**2)).sum((1,2))
         ar=rotate(self.x[:,:self.P:2,None,3:].expand(-1,-1,4,-1),self.anchors.expand(self.batch,self.count,-1,-1))
         br=rotate(self.x[:,1:self.P:2,None,3:].expand(-1,-1,4,-1),self.guides.expand(self.batch,self.count,-1,-1))
         delta=self.x[:,1:self.P:2,None,:3]+br-self.x[:,:self.P:2,None,:3]-ar
-        radius,guide=self.horn_radius,self.guide_dist
-        chord=torch.sqrt(guide**2+radius**2-2*guide*radius*torch.cos(self.servo))
-        if self.tendon_crank_mode:
-            takeup=chord-(guide-radius)
-        else:
-            alpha=math.acos(radius/guide)
-            takeup=torch.where(self.servo<=alpha,chord,math.sqrt(guide**2-radius**2)+radius*(self.servo-alpha))-(guide-radius)
+        takeup=self._takeup_rel(self.servo)
         extension=norm(delta)[...,0]-(self.tendon_rest_base+self.env_dynamics[:,4:5,None])+takeup.reshape(self.batch,self.count,2).repeat_interleave(2,-1)
         tendon=.5*self.tendon_stiffness*extension.clamp_min(0).square().sum((1,2))
         gap=((self.x[:,1:self.P:2,:3]-self.x[:,:self.P:2,:3])*(-R[:,:self.P:2,:,0])).sum(-1)
@@ -852,7 +1228,7 @@ class GPUCore:
             connector=5000*err.square().sum((1,2))+20*(1-(R[:,a,:,2]*R[:,b,:,2]).sum(-1)).sum(1)
         offset=rotate(self.x[:,:self.P,None,3:].expand(-1,-1,2,-1),self.mounts.expand(self.batch,-1,-1,-1))
         up=torch.zeros_like(axle);up[...,2]=1
-        rim=-self.wheel_radius*unit(up-axle*axle[...,2:])
+        rim=-wrad_bp*unit(up-axle*axle[...,2:])
         penetration=-(self.x[:,:self.P,None,2]+offset[...,2]+rim[...,None,2])
         if self.contact_model_id==0:
             normal_storage=0.5*self.ground_kn*penetration.clamp_min(0).square().sum((1,2))*self.ground_contact
@@ -868,7 +1244,7 @@ class GPUCore:
         return dict(momentum=resultant,spin_momentum=spin_momentum,
             energy=energies,total_energy=sum(energies.values()),takeup=takeup)
 
-    def finish_budget(self,before,old_x,old_v,vnew,ext,elastic,K,M,pm):
+    def finish_budget(self,before,old_x,old_v,vnew,ext,elastic,K,M,pm,bias_lin=None,bias_ang=None):
         h=self.dt;after=self.budget_state()
         p0=self.mass_action(old_v,M,pm);p1=self.mass_action(vnew,M,pm)
         ve=vnew[:,self.edges].reshape(self.batch,self.S,self.E,12)
@@ -882,9 +1258,14 @@ class GPUCore:
             compat=.05*self.scatter_vector((M@vv[...,None])[...,0])
         gyro_load=torch.zeros_like(ext)
         if not self.world_fixed_inertia:
-            w0=old_v[:,:self.P,3:6]
-            Iw0=(pm[...,3:,3:]@w0[...,None])[...,0]
-            gyro_load[:,:self.P,3:]=-cross(w0,Iw0)
+            if bias_lin is not None:
+                gyro_load[:,:self.P,:3]=-bias_lin
+            if bias_ang is not None:
+                gyro_load[:,:self.P,3:]=-bias_ang
+            else:
+                w0=old_v[:,:self.P,3:6]
+                Iw0=(pm[...,3:,3:]@w0[...,None])[...,0]
+                gyro_load[:,:self.P,3:]=-cross(w0,Iw0)
         loads=dict(beam=elastic,internal=self.last_internal_load,
             ground=self.last_ground_load,gravity=gravity,rayleigh=rayleigh,
             implicit_stiffness=implicit,compatibility=compat,gyro=gyro_load)
@@ -926,21 +1307,53 @@ class GPUCore:
         m_bp=self.plate_masses*self.mass_scale[:,None]
         m=torch.zeros((self.batch,self.P,6,6),device=self.device,dtype=self.dtype)
         m[...,:3,:3]=m_bp[...,None,None]*torch.eye(3,device=self.device,dtype=self.dtype)
-        s=(m_bp/0.28)[...,None]
-        if self.world_fixed_inertia:
-            m[...,3:,3:]=s[...,None]*self.plate_inertia
+        R=None
+        if self.plate_inertia_per_plate is not None:
+            I_diag=self.mass_scale[:,None,None]*self.plate_inertia_per_plate[None,:,:]
+            if self.world_fixed_inertia:
+                m[...,3:,3:]=torch.diag_embed(I_diag)
+            else:
+                R=matrix(self.x[:,:self.P,3:])
+                m[...,3:,3:]=(R*I_diag[...,None,:])@R.transpose(-1,-2)
         else:
-            R=matrix(self.x[:,:self.P,3:])
-            I_diag=s*self.plate_inertia_diag[None,None,:]
-            m[...,3:,3:]=(R*I_diag[...,None,:])@R.transpose(-1,-2)
+            s=(m_bp/0.28)[...,None]
+            if self.world_fixed_inertia:
+                m[...,3:,3:]=s[...,None]*self.plate_inertia
+            else:
+                R=matrix(self.x[:,:self.P,3:])
+                I_diag=s*self.plate_inertia_diag[None,None,:]
+                m[...,3:,3:]=(R*I_diag[...,None,:])@R.transpose(-1,-2)
+        if self.plate_com_offsets is not None:
+            # Exact 6x6 spatial inertia at plate origin O: [[mI, -m[r_w]x], [+m[r_w]x, I_O_w]].
+            # When plate_inertia_per_plate is provided it already stores I_O (with PAT); otherwise add m[r_w]x[r_w]x^T.
+            if R is None:
+                R=matrix(self.x[:,:self.P,3:])
+            r_w=(R@self.plate_com_offsets[None,:,:,None])[...,0]
+            mr=m_bp[...,None,None]*skew(r_w)
+            m[...,:3,3:]=-mr
+            m[...,3:,:3]=mr
+            if self.plate_inertia_per_plate is None:
+                sr=skew(r_w)
+                m[...,3:,3:]+=m_bp[...,None,None]*(sr@sr.transpose(-1,-2))
         return m
 
-    def _plate_gyro_torque(self,pm):
+    def _plate_coriolis_bias(self,pm):
         if self.world_fixed_inertia:
-            return None
+            return None,None
         w=self.v[:,:self.P,3:6]
         Iw_w=(pm[...,3:,3:]@w[...,None])[...,0]
-        return cross(w,Iw_w)
+        # Note: w x (I_O w) == w x (I_C w) + m * r_w x (w x (w x r_w)) identically.
+        bias_ang=cross(w,Iw_w)
+        bias_lin=None
+        if self.plate_com_offsets is not None:
+            R=matrix(self.x[:,:self.P,3:])
+            r_w=(R@self.plate_com_offsets[None,:,:,None])[...,0]
+            m_bp=self.plate_masses*self.mass_scale[:,None]
+            bias_lin=m_bp[...,None]*cross(w,cross(w,r_w))
+        return bias_lin,bias_ang
+
+    def _plate_gyro_torque(self,pm):
+        return self._plate_coriolis_bias(pm)[1]
 
     def _strip_interior_contact(self,h:float):
         """Exact implicit ground & 8-type pipe-wall contact on all S*(E-1) steel-strip interior nodes."""
@@ -978,7 +1391,7 @@ class GPUCore:
             self.last_strip_wall_force.zero_()
         return f_tot.reshape(B,self.S,self.E-1,3),k_tot.reshape(B,self.S,self.E-1,3,3)
 
-    def solve(self,A,rhs,plate,cache_factors=False,strip_K=None):
+    def solve(self,A,rhs,plate,cache_factors=False,strip_K=None,latch_failed=True,return_status=False):
         """Batched block Thomas elimination, then a 6*(2*count) plate Schur solve."""
         diag=A[:,:,:-1,6:,6:]+A[:,:,1:,:6,:6];lower=A[:,:,1:-1,6:,:6];upper=A[:,:,1:-1,:6,6:]
         if strip_K is not None:
@@ -1022,9 +1435,13 @@ class GPUCore:
             chunks=[torch.linalg.solve_ex(globalA[i:i+8],globalr[i:i+8,:,None],check_errors=False) for i in range(0,self.batch,8)]
             vp=torch.cat([s.result for s in chunks],0);info=torch.cat([s.info for s in chunks],0)
         vp=vp[...,0]
-        self.failed.logical_or_(torch.stack(status).any()|(info!=0).any())
+        step_failed=torch.stack(status).any()|(info!=0).any()
+        if latch_failed:
+            self.failed.logical_or_(step_failed)
         vi=z[...,0]-(z[...,1:]@vp[:,self.plate_dofs][...,None,:,None])[...,0]
         out=torch.empty_like(rhs);out[:,:self.P]=vp.reshape(self.batch,self.P,6);out[:,self.interior_ids]=vi.reshape(self.batch,-1,6)
+        if return_status:
+            return out,step_failed
         return out
 
     def _solve_cached(self,rhs):
@@ -1051,10 +1468,12 @@ class GPUCore:
     def physics(self,reuse_tangent=False):
         if self.budget_enabled:
             before=self.budget_state();old_x=self.x[...,:3].clone();old_v=self.v.clone()
-        h=self.dt;ext=self.external();pm=self.plate_mass();gyro=self._plate_gyro_torque(pm)
+        h=self.dt;ext=self.external();pm=self.plate_mass();bias_lin,gyro=self._plate_coriolis_bias(pm)
         if reuse_tangent and self._tangent_cache is not None:
             rhs=self.beam_rhs_only(h,self._frozen_r,self._frozen_offset)+h*ext
             rhs[:,:self.P]+=(pm@(self.v[:,:self.P]+h*self.gravity[:,:self.P])[...,None])[...,0]
+            if bias_lin is not None:
+                rhs[:,:self.P,:3]-=h*bias_lin
             if gyro is not None:
                 rhs[:,:self.P,3:]-=h*gyro
             vnew=self._solve_cached(rhs)
@@ -1069,6 +1488,8 @@ class GPUCore:
                 diff=(self.v-self.gravity)[:,self.edges].reshape(self.batch,self.S,self.E,12)
                 rhs+=h*.05*self.scatter_vector((M@diff[...,None])[...,0])
             rhs[:,:self.P]+=(pm@(self.v[:,:self.P]+h*self.gravity[:,:self.P])[...,None])[...,0]
+            if bias_lin is not None:
+                rhs[:,:self.P,:3]-=h*bias_lin
             if gyro is not None:
                 rhs[:,:self.P,3:]-=h*gyro
             strip_f,strip_K=self._strip_interior_contact(h)
@@ -1076,12 +1497,23 @@ class GPUCore:
                 rhs[:,self.interior_ids,:3]+=h*strip_f.reshape(self.batch,-1,3)
             A=(1+h*self.rayleigh_alpha)*M+(h*self.rayleigh_beta_env[:,None,None,None,None]+h*h)*K
             plate_lhs=(1+h*self.rayleigh_alpha)*pm+(self._plate_K_contact_mat if self.implicit_contact else 0.)
-            vnew=self.solve(A,rhs,plate_lhs,cache_factors=(self.tangent_interval>1),strip_K=strip_K)
+            if self._capturing_graph:
+                vnew=self.solve(A,rhs,plate_lhs,cache_factors=(self.tangent_interval>1),strip_K=strip_K)
+            else:
+                vnew,step_failed=self.solve(A,rhs,plate_lhs,cache_factors=(self.tangent_interval>1),strip_K=strip_K,latch_failed=False,return_status=True)
+                if bool(step_failed.item()):
+                    # Mirror fused_physics_nvrtc.cu attempt 1: drop compressive K_geo softening, retain tension stiffening.
+                    if self.tangent_interval>1:
+                        elastic,K,M,self._frozen_r,self._frozen_offset=self.beam(return_frame=True,allow_kgeo_comp=False)
+                    else:
+                        elastic,K,M=self.beam(allow_kgeo_comp=False)
+                    A=(1+h*self.rayleigh_alpha)*M+(h*self.rayleigh_beta_env[:,None,None,None,None]+h*h)*K
+                    vnew=self.solve(A,rhs,plate_lhs,cache_factors=(self.tangent_interval>1),strip_K=strip_K,latch_failed=True)
         self.v.copy_(vnew);self.x[...,:3].add_(h*vnew[...,:3])
         omega=.5*h*vnew[...,3:];theta=norm(omega)
         exp=torch.cat((omega*torch.sinc(theta/math.pi),torch.cos(theta)),-1)
         self.x[...,3:].copy_(unit(mul(exp,self.x[...,3:])))
-        if self.budget_enabled:self.finish_budget(before,old_x,old_v,vnew,ext,elastic,K,M,pm)
+        if self.budget_enabled:self.finish_budget(before,old_x,old_v,vnew,ext,elastic,K,M,pm,bias_lin=bias_lin,bias_ang=gyro)
 
     def _get_gravity_z(self)->float:
         if (not self._capturing_graph) and (id(self.gravity)!=self._gravity_id or self.gravity._version!=self._gravity_ver):
@@ -1091,6 +1523,13 @@ class GPUCore:
         return self._gravity_z
 
     def _call_fused(self,steps:int):
+        per_pi=self.plate_inertia_per_plate is not None
+        pi_arg=self.plate_inertia_per_plate.contiguous() if per_pi else self.plate_inertia_diag
+        hw_arg=self._has_wheel_i32_c
+        if not self._capturing_graph:
+            hw_arg=None if self.plate_has_wheel is None else self.plate_has_wheel.to(torch.int32).contiguous()
+            self._has_wheel_i32_c=hw_arg
+        com_arg=None if self.plate_com_offsets is None else self.plate_com_offsets.contiguous()
         self._fused_ext.advance_steps(
             int(steps),int(self.count),float(self.dt),bool(self.ground_contact),float(self.stop_gap),
             bool(self.tendon_crank_mode),float(self.horn_radius),float(self.guide_dist),
@@ -1104,7 +1543,7 @@ class GPUCore:
             self._nodes_i32,self._lengths_c,self._transforms_c,self._rest_local_c,
             self._K_pack,self._M_pack,self._A_pack,
             self._mounts_c,self._anchors_c,self._guides_c,
-            self.connector_arm,self.plate_inertia_diag,
+            self.connector_arm,pi_arg,
             self._plate_ext,self._strip_buf,
             int(self.contact_model_id),bool(self.implicit_contact),
             float(self.ground_kn),float(self.ground_cn),
@@ -1127,6 +1566,15 @@ class GPUCore:
             self.obs_field,
             float(self.tendon_rest_base),
             float(self.wheel_radius),
+            servo_min_rad=float(self.servo_min_rad),
+            servo_max_rad=float(self.servo_max_rad),
+            yaw_hard_limit_rad=float(self.yaw_hard_limit_rad),
+            per_plate_inertia=bool(per_pi),
+            caster_radius=float(self.caster_radius),
+            has_wheel=hw_arg,
+            servo_neutral_rad=float(self.tendon_neutral_ref_rad),
+            strip_arc_lengths=self._strip_arc_lengths_c,
+            plate_com_offsets=com_arg,
         )
 
     def capture(self,steps=1):
@@ -1147,6 +1595,8 @@ class GPUCore:
         grav_z=self._get_gravity_z()
         self._capture_has_gpipe=bool(((self.pipe_cfg[:,0]>0.5)&(self.pipe_cfg[:,10]>0.0)).any())
         self._capture_has_legacy_wall=bool((self.pipe_cfg[:,0]<=0.5).any())
+        self._capture_has_caster=bool(self.caster_plate_mask.any())
+        self._has_wheel_i32_c=None if self.plate_has_wheel is None else self.plate_has_wheel.to(torch.int32).contiguous()
         self._capturing_graph=True
         try:
             with capture_warmup_scope(True):

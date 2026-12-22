@@ -12,7 +12,7 @@ Coordinate convention (matching ``GPUCore`` / ``RomCore`` / ``AutonomousPhaseEnv
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import numpy as np
 import torch
@@ -34,6 +34,7 @@ __all__ = [
     'PathTracker',
     'BatchPathTracker',
     'robot_pose_2d',
+    'make_v2_tracker_config',
     'path_from_waypoints',
     'path_from_pipe_cfg',
     'make_scurve_path',
@@ -320,7 +321,8 @@ def make_scurve_path(
     """Open-floor sinusoidal S-curve slalom trajectory starting along -X."""
     u = np.linspace(0.0, 1.0, 240)
     x = start_x - u * length_m
-    y = amplitude_m * np.sin(2.0 * math.pi * cycles * u) * np.minimum(1.0, u / 0.15)
+    ease = 0.5 * (1.0 - np.cos(math.pi * np.minimum(1.0, u / 0.20)))
+    y = amplitude_m * np.sin(2.0 * math.pi * cycles * u) * ease
     return path_from_waypoints(np.column_stack((x, y)), name=name, ds=ds)
 
 
@@ -400,33 +402,68 @@ def make_circle_path(
     return path_from_waypoints(np.column_stack((x, y)), name=name, ds=ds, closed=True)
 
 
+def _resolve_num_plates(arr_plates: int, num_plates: int | None) -> int:
+    if num_plates is not None:
+        return int(num_plates)
+    return int(arr_plates) if arr_plates in (6, 8, 10, 12, 14, 16) else 10
+
+
 def robot_pose_2d(
     x_plates: np.ndarray | torch.Tensor,
     head_weight: float = 0.65,
+    num_plates: int | None = None,
+    front_heading_weight: float = 0.55,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract front-weighted 2D position ``(x, y)`` and heading ``psi (rad)`` from plate poses ``[..., 10, >=3]``.
+    """Extract front-weighted 2D position ``(x, y)`` and heading ``psi (rad)`` from plate poses ``[..., Np, >=3]``.
 
-    Using a front-weighted pose (default 65% head segment + 35% body center) responds promptly
-    when the head enters a sharp 90-deg corner without over-reacting to single-plate gait yaw ripple.
+    Using a front-weighted pose responds promptly when the head enters a sharp corner
+    without over-reacting to single-plate gait yaw ripple.
     """
     arr = x_plates.detach().cpu().numpy() if isinstance(x_plates, torch.Tensor) else np.asarray(x_plates, dtype=np.float64)
     squeeze = arr.ndim == 2
     if squeeze:
         arr = arr[None, ...]
-    p_xy = arr[:, :10, :2].astype(np.float64)
-    p_head = p_xy[:, 9]
-    p_mid = p_xy[:, 4:6].mean(axis=1)
+    n_p = _resolve_num_plates(arr.shape[1], num_plates)
+    p_xy = arr[:, :n_p, :2].astype(np.float64)
+    p_head = p_xy[:, n_p - 1]
+    p_mid = p_xy.mean(axis=1)
     pos = head_weight * p_head + (1.0 - head_weight) * p_mid
 
-    fwd_front = p_xy[:, 9] - p_xy[:, 6]
-    fwd_body = p_xy[:, 9] - p_xy[:, 0]
+    front_tail = max(0, n_p - 4)
+    fwd_front = p_xy[:, n_p - 1] - p_xy[:, front_tail]
+    fwd_body = p_xy[:, n_p - 1] - p_xy[:, 0]
     fwd_front /= np.linalg.norm(fwd_front, axis=-1, keepdims=True).clip(min=1e-9)
     fwd_body /= np.linalg.norm(fwd_body, axis=-1, keepdims=True).clip(min=1e-9)
-    fwd = 0.55 * fwd_front + 0.45 * fwd_body
+    fw = max(0.0, min(1.0, float(front_heading_weight)))
+    fwd = fw * fwd_front + (1.0 - fw) * fwd_body
     psi = np.arctan2(fwd[:, 1], fwd[:, 0])
     if squeeze:
         return pos[0], float(psi[0])
     return pos, psi
+
+
+def make_v2_tracker_config(
+    vx_nom_m_s: float = 0.16,
+    vx_min_m_s: float = 0.10,
+    wz_max_rad_s: float = 0.30,
+    lookahead_m: float = 0.28,
+) -> PathTrackerConfig:
+    """Return a tuned Pure-Pursuit + Stanley PathTrackerConfig for 6-segment PA12 v2."""
+    return PathTrackerConfig(
+        vx_nom_m_s=float(vx_nom_m_s),
+        vx_min_m_s=float(vx_min_m_s),
+        wz_max_rad_s=float(wz_max_rad_s),
+        lookahead_m=float(lookahead_m),
+        k_psi=0.80,
+        k_cte=0.95,
+        k_ff=0.95,
+        k_curv_slow=0.12,
+        goal_tol_m=0.10,
+        head_weight=0.0,
+        front_heading_weight=0.0,
+        heading_filter_tau_s=0.25,
+        cmd_filter_tau_s=0.0,
+    )
 
 
 @dataclass
@@ -446,6 +483,9 @@ class PathTrackerConfig:
     goal_tol_m: float = 0.08         # Arrival distance threshold for open paths (m)
     stop_at_goal: bool = True        # Assert stop_flag=1.0 upon reaching open-path goal
     head_weight: float = 0.35        # Body-centered weighting in ``robot_pose_2d`` (filters head gait sway)
+    front_heading_weight: float = 0.55  # Front sub-chain weight vs spine heading (0.0 = pure spine)
+    heading_filter_tau_s: float = 0.0   # Optional low-pass filter tau (s) on heading vector (0 = off)
+    cmd_filter_tau_s: float = 0.0       # Optional low-pass filter tau (s) on [vx_cmd, wz_cmd] (0 = off)
 
 
 class PathTracker:
@@ -458,12 +498,16 @@ class PathTracker:
         self._initialized = False
         self._laps = 0
         self.arrived = False
+        self._filt_fwd: np.ndarray | None = None
+        self._filt_cmd: np.ndarray | None = None
 
     def reset(self) -> None:
         self._idx = 0
         self._initialized = False
         self._laps = 0
         self.arrived = False
+        self._filt_fwd = None
+        self._filt_cmd = None
 
     def _find_nearest_index(self, xy: np.ndarray) -> int:
         wp = self.path.waypoints
@@ -485,6 +529,8 @@ class PathTracker:
             new_idx = int(cand[best_pos])
             if self._idx > int(0.75 * m) and new_idx < int(0.25 * m):
                 self._laps += 1
+            elif self._idx < int(0.25 * m) and new_idx > int(0.75 * m):
+                self._laps = max(0, self._laps - 1)
             self._idx = new_idx
             return new_idx
 
@@ -494,12 +540,41 @@ class PathTracker:
         self._idx = lo + int(np.argmin(d2))
         return self._idx
 
-    def step(self, pos_xy: np.ndarray, heading_rad: float) -> tuple[np.ndarray, dict[str, float]]:
+    def step(self, pos_xy: np.ndarray, heading_rad: float, dt_s: float = 0.06) -> tuple[np.ndarray, dict[str, float]]:
         """Compute ``cmd = [vx_cmd, wz_cmd, stop_flag]`` and tracking diagnostics for one pose."""
         xy = np.asarray(pos_xy, dtype=np.float64).reshape(2)
-        psi = float(heading_rad)
         p = self.path
         c = self.cfg
+        psi_raw = float(heading_rad)
+        dt_val = float(dt_s)
+        if not (np.all(np.isfinite(xy)) and math.isfinite(psi_raw) and math.isfinite(dt_val)):
+            cmd = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+            diag = {
+                'cte_m': 0.0,
+                'heading_err_rad': 0.0,
+                'lookahead_heading_err_rad': 0.0,
+                'arc_s_m': float(p.arc_s[self._idx]) if len(p.arc_s) > 0 else 0.0,
+                'progress_pct': 0.0,
+                'arrived': 1.0 if self.arrived else 0.0,
+                'lookahead_x': float(p.waypoints[self._idx, 0]) if len(p.waypoints) > 0 else 0.0,
+                'lookahead_y': float(p.waypoints[self._idx, 1]) if len(p.waypoints) > 0 else 0.0,
+            }
+            return cmd, diag
+        if c.heading_filter_tau_s > 1e-6:
+            v_raw = np.array([math.cos(psi_raw), math.sin(psi_raw)], dtype=np.float64)
+            if self._filt_fwd is None:
+                self._filt_fwd = v_raw.copy()
+            else:
+                a_h = 1.0 - math.exp(-max(dt_val, 1e-4) / float(c.heading_filter_tau_s))
+                self._filt_fwd = (1.0 - a_h) * self._filt_fwd + a_h * v_raw
+                fn = float(np.linalg.norm(self._filt_fwd))
+                if fn < 1e-6:
+                    self._filt_fwd = v_raw.copy()
+                else:
+                    self._filt_fwd /= fn
+            psi = math.atan2(float(self._filt_fwd[1]), float(self._filt_fwd[0]))
+        else:
+            psi = psi_raw
         m = p.waypoints.shape[0]
 
         idx = self._find_nearest_index(xy)
@@ -519,7 +594,15 @@ class PathTracker:
 
         s_rem = max(0.0, p.total_length_m - s_now)
         dist_goal = float(np.linalg.norm(xy - p.waypoints[-1]))
-        if (not p.closed) and c.stop_at_goal and (s_rem <= c.goal_tol_m or dist_goal <= c.goal_tol_m):
+        near_end_idx = max(0, m - max(8, int(round(0.20 / max(p.ds, 1e-4)))))
+        if (
+            (not p.closed)
+            and c.stop_at_goal
+            and (dist_goal <= c.goal_tol_m)
+            and (s_rem <= max(c.goal_tol_m, 0.08))
+            and (abs(cte) <= max(c.goal_tol_m, 0.15))
+            and (idx >= near_end_idx)
+        ):
             self.arrived = True
 
         if self.arrived:
@@ -587,6 +670,15 @@ class PathTracker:
         # Stanley-dominant blend (zero circular chord-cutting bias) + local/preview curvature feedforward
         wz_raw = c.k_psi * (0.35 * e_psi_pp + 0.65 * (e_psi_tan + stanley_term)) + c.k_ff * vx_cmd * kappa_ff
         wz_cmd = float(max(-c.wz_max_rad_s, min(c.wz_max_rad_s, wz_raw)))
+        if c.cmd_filter_tau_s > 1e-6:
+            c_raw = np.array([vx_cmd, wz_cmd], dtype=np.float64)
+            if self._filt_cmd is None:
+                self._filt_cmd = c_raw
+            else:
+                a_c = 1.0 - math.exp(-max(dt_val, 1e-4) / float(c.cmd_filter_tau_s))
+                self._filt_cmd = (1.0 - a_c) * self._filt_cmd + a_c * c_raw
+            vx_cmd = float(max(c.vx_min_m_s, min(c.vx_nom_m_s, float(self._filt_cmd[0]))))
+            wz_cmd = float(max(-c.wz_max_rad_s, min(c.wz_max_rad_s, float(self._filt_cmd[1]))))
 
         prog = (100.0 * (self._laps * p.total_length_m + s_now) / max(p.total_length_m, 1e-6))
         cmd = np.array([vx_cmd, wz_cmd, 0.0], dtype=np.float32)
@@ -602,9 +694,19 @@ class PathTracker:
         }
         return cmd, diag
 
-    def step_from_plates(self, x_plates: np.ndarray | torch.Tensor) -> tuple[np.ndarray, dict[str, float]]:
-        pos, psi = robot_pose_2d(x_plates, head_weight=self.cfg.head_weight)
-        return self.step(pos, float(psi))
+    def step_from_plates(
+        self,
+        x_plates: np.ndarray | torch.Tensor,
+        num_plates: int | None = None,
+        dt_s: float = 0.06,
+    ) -> tuple[np.ndarray, dict[str, float]]:
+        pos, psi = robot_pose_2d(
+            x_plates,
+            head_weight=self.cfg.head_weight,
+            num_plates=num_plates,
+            front_heading_weight=self.cfg.front_heading_weight,
+        )
+        return self.step(pos, float(psi), dt_s=dt_s)
 
 
 class BatchPathTracker:
@@ -613,29 +715,46 @@ class BatchPathTracker:
     def __init__(self, paths: Sequence[PresetPath], configs: Sequence[PathTrackerConfig] | PathTrackerConfig | None = None):
         n = len(paths)
         if isinstance(configs, PathTrackerConfig) or configs is None:
-            cfgs = [configs or PathTrackerConfig() for _ in range(n)]
+            cfgs = [replace(configs) if configs is not None else PathTrackerConfig() for _ in range(n)]
         else:
-            cfgs = list(configs)
-            if len(cfgs) != n:
-                raise ValueError(f'configs length ({len(cfgs)}) must match paths length ({n})')
+            if len(configs) != n:
+                raise ValueError(f'configs length ({len(configs)}) must match paths length ({n})')
+            cfgs = [replace(c) for c in configs]
         self.trackers = [PathTracker(p, c) for p, c in zip(paths, cfgs)]
 
-    def reset(self) -> None:
-        for tr in self.trackers:
-            tr.reset()
+    def reset(self, mask: np.ndarray | torch.Tensor | Sequence[bool] | None = None) -> None:
+        if mask is None:
+            for tr in self.trackers:
+                tr.reset()
+            return
+        m_arr = (
+            mask.detach().cpu().numpy().astype(np.bool_)
+            if isinstance(mask, torch.Tensor)
+            else np.asarray(mask, dtype=np.bool_)
+        ).reshape(-1)
+        for tr, do_reset in zip(self.trackers, m_arr):
+            if bool(do_reset):
+                tr.reset()
 
     def step_from_plates(
         self,
-        x_plates: torch.Tensor,
+        x_plates: np.ndarray | torch.Tensor,
         *,
         device: str | torch.device | None = None,
         dtype: torch.dtype | None = None,
+        num_plates: int | None = None,
+        dt_s: float = 0.06,
     ) -> tuple[torch.Tensor, dict[str, np.ndarray]]:
         arr = x_plates.detach().cpu().numpy() if isinstance(x_plates, torch.Tensor) else np.asarray(x_plates, dtype=np.float64)
-        p_xy = arr[:, :10, :2].astype(np.float64)
-        p_head = p_xy[:, 9]
-        p_mid = p_xy[:, 4:6].mean(axis=1)
-        _, psi = robot_pose_2d(arr, head_weight=self.trackers[0].cfg.head_weight)
+        n_p = _resolve_num_plates(arr.shape[1], num_plates)
+        p_xy = arr[:, :n_p, :2].astype(np.float64)
+        p_head = p_xy[:, n_p - 1]
+        p_mid = p_xy.mean(axis=1)
+        front_tail = max(0, n_p - 4)
+        fwd_front = p_xy[:, n_p - 1] - p_xy[:, front_tail]
+        fwd_body = p_xy[:, n_p - 1] - p_xy[:, 0]
+        fwd_front /= np.linalg.norm(fwd_front, axis=-1, keepdims=True).clip(min=1e-9)
+        fwd_body /= np.linalg.norm(fwd_body, axis=-1, keepdims=True).clip(min=1e-9)
         n = len(self.trackers)
         cmds = np.empty((n, 3), dtype=np.float32)
         ctes = np.empty(n, dtype=np.float64)
@@ -645,16 +764,19 @@ class BatchPathTracker:
         arrived = np.empty(n, dtype=np.bool_)
         for i, tr in enumerate(self.trackers):
             hw_i = tr.cfg.head_weight
+            fw_i = max(0.0, min(1.0, float(tr.cfg.front_heading_weight)))
             pos_i = hw_i * p_head[i] + (1.0 - hw_i) * p_mid[i]
-            c_i, d_i = tr.step(pos_i, float(psi[i]))
+            fwd_i = fw_i * fwd_front[i] + (1.0 - fw_i) * fwd_body[i]
+            psi_i = math.atan2(float(fwd_i[1]), float(fwd_i[0]))
+            c_i, d_i = tr.step(pos_i, psi_i, dt_s=dt_s)
             cmds[i] = c_i
             ctes[i] = d_i['cte_m']
             herrs[i] = d_i['heading_err_rad']
             lherrs[i] = d_i['lookahead_heading_err_rad']
             progs[i] = d_i['progress_pct']
             arrived[i] = d_i['arrived'] > 0.5
-        dev = x_plates.device if device is None else device
-        dt = x_plates.dtype if dtype is None else dtype
+        dev = (x_plates.device if isinstance(x_plates, torch.Tensor) else 'cpu') if device is None else device
+        dt = (x_plates.dtype if isinstance(x_plates, torch.Tensor) else torch.float32) if dtype is None else dtype
         cmd_t = torch.from_numpy(cmds).to(device=dev, dtype=dt)
         return cmd_t, {
             'cte_m': ctes,

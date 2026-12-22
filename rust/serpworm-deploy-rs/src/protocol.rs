@@ -10,17 +10,21 @@ pub const PACKET_SYNC_1: u8 = 0x55;
 pub const PACKET_VERSION: u8 = 0x01;
 pub const PACKET_HEADER_LEN: usize = 8; // sync(2) + ver(1) + type(1) + seq(2) + len(2)
 pub const PACKET_CRC_LEN: usize = 2;
-pub const MAX_PACKET_BYTES: usize = 128;
+pub const MAX_PACKET_BYTES: usize = 256;
 
 pub const MSG_ACTUATOR_TARGET: u8 = 0x01;
 pub const MSG_SENSOR_FRAME: u8 = 0x02;
 pub const MSG_ESTOP: u8 = 0x03;
 pub const MSG_HEARTBEAT: u8 = 0x04;
+pub const MSG_V2_SENSOR: u8 = 11;
+pub const MSG_V2_COMMAND: u8 = 12;
 
 pub const ACTUATOR_PAYLOAD_LEN: usize = 10 * 4 + 4 * 4 + 4; // 60 bytes
 pub const SENSOR_PAYLOAD_LEN: usize = 10 * 4 + 4 * 4 + 3 * 4 + 3 * 4 + 8 + 1; // 89 bytes
 pub const ESTOP_PAYLOAD_LEN: usize = 4 + 2; // 6 bytes
 pub const HEARTBEAT_PAYLOAD_LEN: usize = 8 + 4 + 4; // 16 bytes
+pub const V2_SENSOR_PAYLOAD_LEN: usize = 12 * 4 + 5 * 4 + 3 * 4 + 3 * 4 + 8 + 1; // 101 bytes
+pub const V2_COMMAND_PAYLOAD_LEN: usize = 12 * 4 + 5 * 4 + 4 + 1 + 1; // 74 bytes
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProtocolError {
@@ -61,6 +65,21 @@ pub enum PacketPayload {
         timestamp_us: u64,
         status_flags: u32,
         cycle_count: u32,
+    },
+    V2Sensor {
+        servo_rad: [f32; 12],
+        yaw_rad: [f32; 5],
+        gyro_rad_s: [f32; 3],
+        proj_g: [f32; 3],
+        timestamp_s: f64,
+        bus_ok: bool,
+    },
+    V2Command {
+        servo_rad: [f32; 12],
+        yaw_rad: [f32; 5],
+        safety_faults: u32,
+        safety_mode: u8,
+        estop_active: bool,
     },
 }
 
@@ -139,6 +158,70 @@ impl SerpWormPacket {
         }
     }
 
+    pub fn v2_sensor(
+        seq: u16,
+        servo_rad: &[f64; 12],
+        yaw_rad: &[f64; 5],
+        gyro_rad_s: &[f64; 3],
+        proj_g: &[f64; 3],
+        timestamp_s: f64,
+        bus_ok: bool,
+    ) -> Self {
+        let mut s = [0.0f32; 12];
+        let mut y = [0.0f32; 5];
+        let mut g = [0.0f32; 3];
+        let mut pg = [0.0f32; 3];
+        for i in 0..12 {
+            s[i] = servo_rad[i] as f32;
+        }
+        for i in 0..5 {
+            y[i] = yaw_rad[i] as f32;
+        }
+        for i in 0..3 {
+            g[i] = gyro_rad_s[i] as f32;
+            pg[i] = proj_g[i] as f32;
+        }
+        Self {
+            seq,
+            payload: PacketPayload::V2Sensor {
+                servo_rad: s,
+                yaw_rad: y,
+                gyro_rad_s: g,
+                proj_g: pg,
+                timestamp_s,
+                bus_ok,
+            },
+        }
+    }
+
+    pub fn v2_command(
+        seq: u16,
+        servo_rad: &[f64; 12],
+        yaw_rad: &[f64; 5],
+        safety_faults: u32,
+        safety_mode: u8,
+        estop_active: bool,
+    ) -> Self {
+        let mut s = [0.0f32; 12];
+        let mut y = [0.0f32; 5];
+        for i in 0..12 {
+            s[i] = servo_rad[i] as f32;
+        }
+        for i in 0..5 {
+            y[i] = yaw_rad[i] as f32;
+        }
+        Self {
+            seq,
+            payload: PacketPayload::V2Command {
+                servo_rad: s,
+                yaw_rad: y,
+                safety_faults,
+                safety_mode,
+                estop_active,
+            },
+        }
+    }
+
     /// Zero-allocation wire encode into caller-provided buffer with CRC16-CCITT trailer.
     pub fn encode_into(&self, buf: &mut [u8]) -> Result<usize, ProtocolError> {
         let (msg_type, payload_len) = match &self.payload {
@@ -146,6 +229,8 @@ impl SerpWormPacket {
             PacketPayload::SensorFrame { .. } => (MSG_SENSOR_FRAME, SENSOR_PAYLOAD_LEN),
             PacketPayload::EmergencyStop { .. } => (MSG_ESTOP, ESTOP_PAYLOAD_LEN),
             PacketPayload::Heartbeat { .. } => (MSG_HEARTBEAT, HEARTBEAT_PAYLOAD_LEN),
+            PacketPayload::V2Sensor { .. } => (MSG_V2_SENSOR, V2_SENSOR_PAYLOAD_LEN),
+            PacketPayload::V2Command { .. } => (MSG_V2_COMMAND, V2_COMMAND_PAYLOAD_LEN),
         };
         let total_len = PACKET_HEADER_LEN + payload_len + PACKET_CRC_LEN;
         if buf.len() < total_len {
@@ -229,6 +314,57 @@ impl SerpWormPacket {
                 buf[pos..pos + 4].copy_from_slice(&cycle_count.to_le_bytes());
                 pos += 4;
             }
+            PacketPayload::V2Sensor {
+                servo_rad,
+                yaw_rad,
+                gyro_rad_s,
+                proj_g,
+                timestamp_s,
+                bus_ok,
+            } => {
+                for &v in servo_rad {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                for &v in yaw_rad {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                for &v in gyro_rad_s {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                for &v in proj_g {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                buf[pos..pos + 8].copy_from_slice(&timestamp_s.to_le_bytes());
+                pos += 8;
+                buf[pos] = if *bus_ok { 1 } else { 0 };
+                pos += 1;
+            }
+            PacketPayload::V2Command {
+                servo_rad,
+                yaw_rad,
+                safety_faults,
+                safety_mode,
+                estop_active,
+            } => {
+                for &v in servo_rad {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                for &v in yaw_rad {
+                    buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+                buf[pos..pos + 4].copy_from_slice(&safety_faults.to_le_bytes());
+                pos += 4;
+                buf[pos] = *safety_mode;
+                pos += 1;
+                buf[pos] = if *estop_active { 1 } else { 0 };
+                pos += 1;
+            }
         }
         debug_assert_eq!(pos, PACKET_HEADER_LEN + payload_len);
         let crc = crc16_ccitt(&buf[..pos]);
@@ -253,6 +389,22 @@ impl SerpWormPacket {
         let msg_type = buf[3];
         let seq = u16::from_le_bytes([buf[4], buf[5]]);
         let payload_len = u16::from_le_bytes([buf[6], buf[7]]) as usize;
+        let expected_len = match msg_type {
+            MSG_ACTUATOR_TARGET => ACTUATOR_PAYLOAD_LEN,
+            MSG_SENSOR_FRAME => SENSOR_PAYLOAD_LEN,
+            MSG_ESTOP => ESTOP_PAYLOAD_LEN,
+            MSG_HEARTBEAT => HEARTBEAT_PAYLOAD_LEN,
+            MSG_V2_SENSOR => V2_SENSOR_PAYLOAD_LEN,
+            MSG_V2_COMMAND => V2_COMMAND_PAYLOAD_LEN,
+            other => return Err(ProtocolError::UnknownMsgType(other)),
+        };
+        if payload_len != expected_len {
+            return Err(ProtocolError::InvalidPayloadLen {
+                msg_type,
+                expected: expected_len,
+                actual: payload_len,
+            });
+        }
         let total_len = PACKET_HEADER_LEN + payload_len + PACKET_CRC_LEN;
         if buf.len() < total_len {
             return Err(ProtocolError::BufferTooSmall {
@@ -368,6 +520,70 @@ impl SerpWormPacket {
                     timestamp_us,
                     status_flags,
                     cycle_count,
+                }
+            }
+            MSG_V2_SENSOR => {
+                if payload_len != V2_SENSOR_PAYLOAD_LEN {
+                    return Err(ProtocolError::InvalidPayloadLen {
+                        msg_type,
+                        expected: V2_SENSOR_PAYLOAD_LEN,
+                        actual: payload_len,
+                    });
+                }
+                let mut servo_rad = [0.0f32; 12];
+                let mut yaw_rad = [0.0f32; 5];
+                let mut gyro_rad_s = [0.0f32; 3];
+                let mut proj_g = [0.0f32; 3];
+                for item in &mut servo_rad {
+                    *item = read_f32(p, &mut pos);
+                }
+                for item in &mut yaw_rad {
+                    *item = read_f32(p, &mut pos);
+                }
+                for item in &mut gyro_rad_s {
+                    *item = read_f32(p, &mut pos);
+                }
+                for item in &mut proj_g {
+                    *item = read_f32(p, &mut pos);
+                }
+                let timestamp_s = f64::from_le_bytes(p[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                let bus_ok = p[pos] != 0;
+                PacketPayload::V2Sensor {
+                    servo_rad,
+                    yaw_rad,
+                    gyro_rad_s,
+                    proj_g,
+                    timestamp_s,
+                    bus_ok,
+                }
+            }
+            MSG_V2_COMMAND => {
+                if payload_len != V2_COMMAND_PAYLOAD_LEN {
+                    return Err(ProtocolError::InvalidPayloadLen {
+                        msg_type,
+                        expected: V2_COMMAND_PAYLOAD_LEN,
+                        actual: payload_len,
+                    });
+                }
+                let mut servo_rad = [0.0f32; 12];
+                let mut yaw_rad = [0.0f32; 5];
+                for item in &mut servo_rad {
+                    *item = read_f32(p, &mut pos);
+                }
+                for item in &mut yaw_rad {
+                    *item = read_f32(p, &mut pos);
+                }
+                let safety_faults = u32::from_le_bytes(p[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                let safety_mode = p[pos];
+                let estop_active = p[pos + 1] != 0;
+                PacketPayload::V2Command {
+                    servo_rad,
+                    yaw_rad,
+                    safety_faults,
+                    safety_mode,
+                    estop_active,
                 }
             }
             other => return Err(ProtocolError::UnknownMsgType(other)),

@@ -453,6 +453,9 @@ dependencies = [
 name = "fg-cli"
 version = "0.1.0"
 dependencies = [
+ "fg-contact",
+ "fg-math",
+ "fg-robots",
  "fg-solver",
  "rayon",
  "serde",
@@ -469,6 +472,7 @@ dependencies = [
  "fg-math",
  "fg-sdf",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -541,6 +545,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "serpworm-deploy-rs",
 ]
 
 [[package]]

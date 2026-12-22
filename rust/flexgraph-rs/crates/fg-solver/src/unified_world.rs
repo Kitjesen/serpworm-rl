@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use fg_math::SolRefImp;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -531,6 +532,10 @@ impl DynamicRigidBodyRs {
     }
 }
 
+fn default_solimp() -> [f64; 5] {
+    [0.9, 0.95, 0.001, 0.5, 2.0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedWorldConfigRs {
     pub dt: f64,
@@ -544,6 +549,22 @@ pub struct UnifiedWorldConfigRs {
     pub ground_z: f64,
     pub ground_mu: f64,
     pub speculative_margin: f64,
+    /// MuJoCo soft-constraint `solref = [timeconst, dampratio]` or direct `[-stiffness, -damping]`.
+    /// `[0.0, 0.0]` (default) preserves legacy ERP/CFM behavior.
+    #[serde(default)]
+    pub solref: [f64; 2],
+    /// MuJoCo piecewise-polynomial impedance `solimp = [dmin, dmax, width, midpoint, power]`.
+    #[serde(default = "default_solimp")]
+    pub solimp: [f64; 5],
+    /// Post-PGS zero-regularization tangential refinement iterations (0 disables).
+    #[serde(default)]
+    pub noslip_iters: usize,
+    /// Coupled 4D/6D elliptic friction cone projection when `condim >= 4`.
+    #[serde(default)]
+    pub elliptic_cone: bool,
+    /// Body-pair contact exclusion list `(body_idx_a, body_idx_b)` for `UnifiedCpuWorldRs::bodies`.
+    #[serde(default)]
+    pub excluded_body_pairs: Vec<(usize, usize)>,
 }
 
 impl Default for UnifiedWorldConfigRs {
@@ -560,6 +581,11 @@ impl Default for UnifiedWorldConfigRs {
             ground_z: 0.0,
             ground_mu: 0.9,
             speculative_margin: 0.002,
+            solref: [0.0, 0.0],
+            solimp: default_solimp(),
+            noslip_iters: 0,
+            elliptic_cone: false,
+            excluded_body_pairs: Vec::new(),
         }
     }
 }
@@ -596,6 +622,8 @@ struct UnifiedContact {
     imp: [f64; 6],
     /// Split-impulse pseudo-normal impulse
     pseudo_jn: f64,
+    /// Pre-solve normal relative velocity (captured before warm-start/PGS for `solref`).
+    vn_pre: f64,
 }
 
 #[inline(always)]
@@ -640,6 +668,7 @@ fn collide_prim_ground(
                     restitution: rest,
                     imp: [0.0; 6],
                     pseudo_jn: 0.0,
+                    vn_pre: 0.0,
                 });
             }
         }
@@ -665,6 +694,7 @@ fn collide_prim_ground(
                         restitution: rest,
                         imp: [0.0; 6],
                         pseudo_jn: 0.0,
+                        vn_pre: 0.0,
                     });
                 }
             }
@@ -691,11 +721,145 @@ fn collide_prim_ground(
                         restitution: rest,
                         imp: [0.0; 6],
                         pseudo_jn: 0.0,
+                        vn_pre: 0.0,
                     });
                 }
             }
         }
     }
+}
+
+/// Exact continuous signed distance from world point `pt` to oriented box `(pos_b, quat_b, hb)`.
+#[inline]
+fn signed_dist_pt_box(pt: [f64; 3], pos_b: [f64; 3], quat_b: [f64; 4], hb: [f64; 3]) -> f64 {
+    let rel = q4_rotate_inv(quat_b, v3_sub(pt, pos_b));
+    let qx = rel[0].abs() - hb[0];
+    let qy = rel[1].abs() - hb[1];
+    let qz = rel[2].abs() - hb[2];
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    let oz = qz.max(0.0);
+    (ox * ox + oy * oy + oz * oz).sqrt() + qx.max(qy).max(qz).min(0.0)
+}
+
+/// 4-step Golden-Section refinement (+ 1 safeguarded parabolic polish step) along capsule segment
+/// `[pa, pb]` to locate the deepest point against any continuous SDF `eval_phi` (Wave 15A).
+pub fn refine_capsule_sdf_golden<F: FnMut([f64; 3]) -> f64>(
+    pa: [f64; 3],
+    pb: [f64; 3],
+    mut eval_phi: F,
+) -> (f64, [f64; 3], f64) {
+    const GR: f64 = 0.6180339887498949;
+    if !pa.iter().all(|v| v.is_finite()) || !pb.iter().all(|v| v.is_finite()) {
+        return (0.0, pa, f64::INFINITY);
+    }
+    let seg = v3_sub(pb, pa);
+    let seg_len2 = v3_dot(seg, seg);
+    if !seg_len2.is_finite() || seg_len2 < 1e-24 {
+        return (0.0, pa, eval_phi(pa));
+    }
+    let lerp_pt = |u: f64| {
+        let uc = u.clamp(0.0, 1.0);
+        v3_add(v3_scale(pa, 1.0 - uc), v3_scale(pb, uc))
+    };
+
+    let mut samples = [f64::INFINITY; 5];
+    let mut best_idx = 0usize;
+    let mut best_phi = f64::INFINITY;
+    for (i, s) in samples.iter_mut().enumerate() {
+        let u = (i as f64) * 0.25;
+        let phi = eval_phi(lerp_pt(u));
+        *s = phi;
+        if phi.is_finite() && phi < best_phi {
+            best_phi = phi;
+            best_idx = i;
+        }
+    }
+    let mut best_u = (best_idx as f64) * 0.25;
+
+    let (mut u_lo, mut f_lo, mut u_hi, mut f_hi) = if best_idx == 0 {
+        (0.0, samples[0], 0.25, samples[1])
+    } else if best_idx == 4 {
+        (0.75, samples[3], 1.0, samples[4])
+    } else {
+        (
+            ((best_idx - 1) as f64) * 0.25,
+            samples[best_idx - 1],
+            ((best_idx + 1) as f64) * 0.25,
+            samples[best_idx + 1],
+        )
+    };
+
+    let mut u1 = (u_hi - GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+    let mut u2 = (u_lo + GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+    let mut f1 = eval_phi(lerp_pt(u1));
+    let mut f2 = eval_phi(lerp_pt(u2));
+    if f1.is_finite() && f1 < best_phi {
+        best_phi = f1;
+        best_u = u1;
+    }
+    if f2.is_finite() && f2 < best_phi {
+        best_phi = f2;
+        best_u = u2;
+    }
+
+    for _ in 0..4 {
+        let go_left = if f1.is_finite() && f2.is_finite() {
+            f1 < f2
+        } else {
+            f1.is_finite()
+        };
+        if go_left {
+            u_hi = u2;
+            f_hi = f2;
+            u2 = u1;
+            f2 = f1;
+            u1 = (u_hi - GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+            f1 = eval_phi(lerp_pt(u1));
+            if f1.is_finite() && f1 < best_phi {
+                best_phi = f1;
+                best_u = u1;
+            }
+        } else {
+            u_lo = u1;
+            f_lo = f1;
+            u1 = u2;
+            f1 = f2;
+            u2 = (u_lo + GR * (u_hi - u_lo)).clamp(0.0, 1.0);
+            f2 = eval_phi(lerp_pt(u2));
+            if f2.is_finite() && f2 < best_phi {
+                best_phi = f2;
+                best_u = u2;
+            }
+        }
+    }
+
+    // Single safeguarded parabolic polish step inside the final golden bracket
+    let (ul, fl, um, fm, ur, fr) = if f1.is_finite() && (!f2.is_finite() || f1 <= f2) {
+        (u_lo, f_lo, u1, f1, u2, f2)
+    } else {
+        (u1, f1, u2, f2, u_hi, f_hi)
+    };
+    if fl.is_finite() && fm.is_finite() && fr.is_finite() && ul < um && um < ur {
+        let a = um - ul;
+        let c = um - ur;
+        let da = fm - fl;
+        let db = fm - fr;
+        let num = a * a * db - c * c * da;
+        let den = 2.0 * (a * db - c * da);
+        if den.is_finite() && den.abs() > 1e-18 {
+            let up = um - num / den;
+            if up.is_finite() && up > ul && up < ur {
+                let fp = eval_phi(lerp_pt(up));
+                if fp.is_finite() && fp < best_phi {
+                    best_phi = fp;
+                    best_u = up;
+                }
+            }
+        }
+    }
+
+    (best_u, lerp_pt(best_u), best_phi)
 }
 
 /// Narrowphase contact between primitive A and primitive B; returns `(point, normal_b_to_a, penetration)`.
@@ -831,11 +995,22 @@ fn collide_prim_prim(
             },
             PrimitiveShapeRs::Box { half_extents: hb },
         ) => {
-            // Test 3 sample points along capsule segment against box -> deepest penetration
+            // 4-step Golden-Section (+ parabolic polish) refinement along capsule segment [pa, pb]
             let ax = q4_rotate(quat_a, [0.0, 0.0, *hha]);
-            let pts = [v3_sub(pos_a, ax), pos_a, v3_add(pos_a, ax)];
-            let mut best: Option<([f64; 3], [f64; 3], f64)> = None;
-            for sp in pts {
+            let pa = v3_sub(pos_a, ax);
+            let pb = v3_add(pos_a, ax);
+            let (_best_u, best_pt, _best_phi) =
+                refine_capsule_sdf_golden(pa, pb, |p| signed_dist_pt_box(p, pos_b, quat_b, *hb));
+            let mut best = collide_prim_prim(
+                &PrimitiveShapeRs::Sphere { radius: *ra },
+                best_pt,
+                quat_a,
+                &PrimitiveShapeRs::Box { half_extents: *hb },
+                pos_b,
+                quat_b,
+                margin,
+            );
+            for sp in [pa, pb] {
                 if let Some(hit) = collide_prim_prim(
                     &PrimitiveShapeRs::Sphere { radius: *ra },
                     sp,
@@ -970,6 +1145,10 @@ impl UnifiedCpuWorldRs {
         fc.erp = self.cfg.erp;
         fc.warm_start_factor = self.cfg.warm_start_factor;
         fc.split_impulse = self.cfg.split_impulse;
+        fc.solref = self.cfg.solref;
+        fc.solimp = self.cfg.solimp;
+        fc.noslip_iters = self.cfg.noslip_iters;
+        fc.elliptic_cone = self.cfg.elliptic_cone;
         self.robot = Some(FeatherstoneSolver::with_flat_ground(Arc::new(tree), fc)?);
         Ok(self)
     }
@@ -1061,6 +1240,15 @@ impl UnifiedCpuWorldRs {
                 if self.bodies[i].fixed && self.bodies[j].fixed {
                     continue;
                 }
+                if !self.cfg.excluded_body_pairs.is_empty()
+                    && self
+                        .cfg
+                        .excluded_body_pairs
+                        .iter()
+                        .any(|&(a, b)| (a == i && b == j) || (a == j && b == i))
+                {
+                    continue;
+                }
                 let r_sum = self.bodies[i].shape.bounding_radius()
                     + self.bodies[j].shape.bounding_radius()
                     + margin;
@@ -1099,6 +1287,7 @@ impl UnifiedCpuWorldRs {
                                 restitution: rest,
                                 imp: [0.0; 6],
                                 pseudo_jn: 0.0,
+                                vn_pre: 0.0,
                             });
                         }
                     });
@@ -1187,6 +1376,7 @@ impl UnifiedCpuWorldRs {
                                 restitution: rest,
                                 imp: [0.0; 6],
                                 pseudo_jn: 0.0,
+                                vn_pre: 0.0,
                             });
                         }
                     });
@@ -1224,6 +1414,25 @@ impl UnifiedCpuWorldRs {
             Vec::new()
         };
 
+        // Capture pre-solve normal velocity before warm-start/PGS for MuJoCo solref/solimp
+        for c in &mut self.contacts {
+            let va = match c.body_a {
+                Some(ia) => self.bodies[ia].point_vel(c.point),
+                None => [0.0; 3],
+            };
+            let vb = match (c.body_b, c.robot_body_b) {
+                (Some(ib), _) => self.bodies[ib].point_vel(c.point),
+                (None, Some(rb)) if rb < robot_v_snap.len() => {
+                    let vlin = [robot_v_snap[rb][0], robot_v_snap[rb][1], robot_v_snap[rb][2]];
+                    let wang = [robot_v_snap[rb][3], robot_v_snap[rb][4], robot_v_snap[rb][5]];
+                    let r_arm = v3_sub(c.point, robot_x_snap[rb]);
+                    v3_add(vlin, v3_cross(wang, r_arm))
+                }
+                _ => [0.0; 3],
+            };
+            c.vn_pre = v3_dot(v3_sub(va, vb), c.normal);
+        }
+
         // 4. Persistent Contact Warm-Starting
         let ws = self.cfg.warm_start_factor.clamp(0.0, 1.0);
         if ws > 0.0 {
@@ -1253,7 +1462,7 @@ impl UnifiedCpuWorldRs {
             }
         }
 
-        // 5. Coupled Velocity PGS Solver (condim = 3, 4, or 6)
+        // 5. Coupled Velocity PGS Solver (condim = 3, 4, or 6; optional solref/solimp & elliptic cone)
         let condim = self.cfg.condim;
         let erp = if self.cfg.split_impulse {
             0.0
@@ -1261,6 +1470,9 @@ impl UnifiedCpuWorldRs {
             self.cfg.erp
         };
         let cfm = self.cfg.cfm;
+        let solref_active = self.cfg.solref[0] != 0.0 || self.cfg.solref[1] != 0.0;
+        let sri = SolRefImp::from_mujoco(self.cfg.solref, self.cfg.solimp);
+        let elliptic_cone = self.cfg.elliptic_cone;
 
         for _ in 0..self.cfg.pgs_iters {
             for c in &mut self.contacts {
@@ -1284,18 +1496,35 @@ impl UnifiedCpuWorldRs {
                 let v_rel = v3_sub(va, vb);
                 let w_rel = v3_sub(wa, wb);
 
-                // (a) Normal row
-                let k_n = eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, c.normal) + cfm;
+                // (a) Normal row (legacy ERP/CFM or MuJoCo solref/solimp)
+                let k_n_base = eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, c.normal);
                 let vn = v3_dot(v_rel, c.normal);
-                let baumgarte = if c.penetration > 0.0 {
-                    erp * c.penetration * inv_dt
+                let bounce = if c.restitution > 0.0 && c.vn_pre < -0.5 {
+                    -c.restitution * c.vn_pre
                 } else {
-                    c.penetration * inv_dt // speculative gap velocity barrier
+                    0.0
                 };
-                let bounce = if vn < -0.5 { -c.restitution * vn } else { 0.0 };
-                let rhs_n = baumgarte + bounce - vn;
-                let djn = rhs_n / k_n;
                 let old_jn = c.imp[0];
+                let (rhs_n, k_n) = if solref_active && c.penetration >= 0.0 {
+                    let [k_imp, b_imp, d_val, _] = sri.kbip(c.penetration, 2.0 * dt);
+                    let r_reg = ((1.0 - d_val) / d_val) * k_n_base.max(1e-9) + cfm;
+                    let target_n = if self.cfg.split_impulse {
+                        bounce
+                    } else {
+                        let v_sd = (c.vn_pre + dt * k_imp * c.penetration)
+                            / (1.0 + dt * b_imp + dt * dt * k_imp);
+                        v_sd.max(bounce)
+                    };
+                    (target_n - vn - r_reg * old_jn, k_n_base + r_reg)
+                } else {
+                    let baumgarte = if c.penetration > 0.0 {
+                        erp * c.penetration * inv_dt
+                    } else {
+                        c.penetration * inv_dt // speculative gap velocity barrier
+                    };
+                    (baumgarte + bounce - vn, k_n_base + cfm)
+                };
+                let djn = rhs_n / k_n;
                 let new_jn = (old_jn + djn).max(0.0);
                 let delta_n = new_jn - old_jn;
                 c.imp[0] = new_jn;
@@ -1310,82 +1539,356 @@ impl UnifiedCpuWorldRs {
                     );
                 }
 
-                // (b) 2D Coulomb Friction Cone (t1, t2)
-                if new_jn > 0.0 && c.mu > 0.0 {
-                    let (va2, _) = match c.body_a {
+                // Clear stale tangential/spin/rolling impulses if the contact separated
+                if new_jn <= 0.0 {
+                    if c.imp[1] != 0.0
+                        || c.imp[2] != 0.0
+                        || c.imp[3] != 0.0
+                        || c.imp[4] != 0.0
+                        || c.imp[5] != 0.0
+                    {
+                        let f_t = v3_add(v3_scale(t1, -c.imp[1]), v3_scale(t2, -c.imp[2]));
+                        let tau_a = v3_add(
+                            v3_scale(c.normal, -c.imp[3]),
+                            v3_add(v3_scale(t1, -c.imp[4]), v3_scale(t2, -c.imp[5])),
+                        );
+                        c.imp[1] = 0.0;
+                        c.imp[2] = 0.0;
+                        c.imp[3] = 0.0;
+                        c.imp[4] = 0.0;
+                        c.imp[5] = 0.0;
+                        apply_impulse_pair(
+                            &mut self.bodies,
+                            c.body_a,
+                            c.body_b,
+                            c.point,
+                            f_t,
+                            tau_a,
+                        );
+                    }
+                    continue;
+                }
+
+                if elliptic_cone && condim >= 4 {
+                    let (va2, wa2) = match c.body_a {
                         Some(ia) => (self.bodies[ia].point_vel(c.point), self.bodies[ia].ang_vel),
                         None => ([0.0; 3], [0.0; 3]),
                     };
                     let v_rel2 = v3_sub(va2, vb);
-                    let kt1 = eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t1) + cfm;
-                    let kt2 = eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t2) + cfm;
-                    let cand1 = c.imp[1] - v3_dot(v_rel2, t1) / kt1;
-                    let cand2 = c.imp[2] - v3_dot(v_rel2, t2) / kt2;
-                    let max_t = c.mu * new_jn;
-                    let mag = (cand1 * cand1 + cand2 * cand2).sqrt();
-                    let (new_t1, new_t2) = if mag > max_t && mag > 1e-15 {
-                        let s = max_t / mag;
-                        (cand1 * s, cand2 * s)
+                    let w_rel2 = v3_sub(wa2, wb);
+                    let mut nt1 = 0.0;
+                    let mut nt2 = 0.0;
+                    if c.mu > 1e-15 {
+                        let kt1 =
+                            eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t1) + cfm;
+                        let kt2 =
+                            eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t2) + cfm;
+                        let kt12 =
+                            eff_mass_lin_offdiag(&self.bodies, c.body_a, c.body_b, c.point, t1, t2);
+                        let (a1, a2) = solve_2x2_unconstrained(
+                            kt1,
+                            kt12,
+                            kt2,
+                            v3_dot(v_rel2, t1),
+                            v3_dot(v_rel2, t2),
+                            c.imp[1],
+                            c.imp[2],
+                        );
+                        nt1 = a1;
+                        nt2 = a2;
+                    }
+                    let mut njs = 0.0;
+                    if c.torsional_mu > 1e-15 {
+                        let k_spin = eff_mass_ang(&self.bodies, c.body_a, c.body_b, c.normal) + cfm;
+                        njs = c.imp[3] - v3_dot(w_rel2, c.normal) / k_spin;
+                    }
+                    let mut nr1 = 0.0;
+                    let mut nr2 = 0.0;
+                    if condim >= 6 && c.rolling_mu > 1e-15 {
+                        let kr1 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t1) + cfm;
+                        let kr2 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t2) + cfm;
+                        nr1 = c.imp[4] - v3_dot(w_rel2, t1) / kr1;
+                        nr2 = c.imp[5] - v3_dot(w_rel2, t2) / kr2;
+                    }
+                    let c_mu = if c.mu > 1e-15 { c.mu * new_jn } else { 0.0 };
+                    let c_t = if c.torsional_mu > 1e-15 {
+                        c.torsional_mu * new_jn
                     } else {
-                        (cand1, cand2)
+                        0.0
                     };
-                    let dt1 = new_t1 - c.imp[1];
-                    let dt2 = new_t2 - c.imp[2];
-                    c.imp[1] = new_t1;
-                    c.imp[2] = new_t2;
+                    let c_r = if condim >= 6 && c.rolling_mu > 1e-15 {
+                        c.rolling_mu * new_jn
+                    } else {
+                        0.0
+                    };
+                    let proj = project_ellipsoid_kkt_f64(
+                        [nt1, nt2, njs, nr1, nr2],
+                        [c_mu, c_mu, c_t, c_r, c_r],
+                        0.0,
+                    );
+                    nt1 = proj[0];
+                    nt2 = proj[1];
+                    njs = proj[2];
+                    nr1 = proj[3];
+                    nr2 = proj[4];
+                    let dt1 = nt1 - c.imp[1];
+                    let dt2 = nt2 - c.imp[2];
+                    let djs = njs - c.imp[3];
+                    let dr1 = nr1 - c.imp[4];
+                    let dr2 = nr2 - c.imp[5];
+                    c.imp[1] = nt1;
+                    c.imp[2] = nt2;
+                    c.imp[3] = njs;
+                    c.imp[4] = nr1;
+                    c.imp[5] = nr2;
                     let f_t = v3_add(v3_scale(t1, dt1), v3_scale(t2, dt2));
-                    apply_impulse_pair(&mut self.bodies, c.body_a, c.body_b, c.point, f_t, [0.0; 3]);
-                }
+                    let tau_a = v3_add(
+                        v3_scale(c.normal, djs),
+                        v3_add(v3_scale(t1, dr1), v3_scale(t2, dr2)),
+                    );
+                    apply_impulse_pair(&mut self.bodies, c.body_a, c.body_b, c.point, f_t, tau_a);
+                } else {
+                    // (b) 2D Coulomb Friction Cone (t1, t2)
+                    if new_jn > 0.0 && c.mu > 0.0 {
+                        let (va2, _) = match c.body_a {
+                            Some(ia) => (self.bodies[ia].point_vel(c.point), self.bodies[ia].ang_vel),
+                            None => ([0.0; 3], [0.0; 3]),
+                        };
+                        let v_rel2 = v3_sub(va2, vb);
+                        let kt1 =
+                            eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t1) + cfm;
+                        let kt2 =
+                            eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t2) + cfm;
+                        let cand1 = c.imp[1] - v3_dot(v_rel2, t1) / kt1;
+                        let cand2 = c.imp[2] - v3_dot(v_rel2, t2) / kt2;
+                        let max_t = c.mu * new_jn;
+                        let mag = (cand1 * cand1 + cand2 * cand2).sqrt();
+                        let (new_t1, new_t2) = if mag > max_t && mag > 1e-15 {
+                            let s = max_t / mag;
+                            (cand1 * s, cand2 * s)
+                        } else {
+                            (cand1, cand2)
+                        };
+                        let dt1 = new_t1 - c.imp[1];
+                        let dt2 = new_t2 - c.imp[2];
+                        c.imp[1] = new_t1;
+                        c.imp[2] = new_t2;
+                        let f_t = v3_add(v3_scale(t1, dt1), v3_scale(t2, dt2));
+                        apply_impulse_pair(
+                            &mut self.bodies,
+                            c.body_a,
+                            c.body_b,
+                            c.point,
+                            f_t,
+                            [0.0; 3],
+                        );
+                    }
 
-                // (c) Torsional Spin Friction (condim >= 4)
-                if condim >= 4 && new_jn > 0.0 && c.torsional_mu > 0.0 {
-                    let k_spin = eff_mass_ang(&self.bodies, c.body_a, c.body_b, c.normal) + cfm;
-                    let wn = v3_dot(w_rel, c.normal);
-                    let lim = c.torsional_mu * new_jn;
-                    let new_js = (c.imp[3] - wn / k_spin).clamp(-lim, lim);
-                    let djs = new_js - c.imp[3];
-                    c.imp[3] = new_js;
-                    if djs != 0.0 {
+                    // (c) Torsional Spin Friction (condim >= 4)
+                    if condim >= 4 && new_jn > 0.0 && c.torsional_mu > 0.0 {
+                        let k_spin = eff_mass_ang(&self.bodies, c.body_a, c.body_b, c.normal) + cfm;
+                        let wn = v3_dot(w_rel, c.normal);
+                        let lim = c.torsional_mu * new_jn;
+                        let new_js = (c.imp[3] - wn / k_spin).clamp(-lim, lim);
+                        let djs = new_js - c.imp[3];
+                        c.imp[3] = new_js;
+                        if djs != 0.0 {
+                            apply_impulse_pair(
+                                &mut self.bodies,
+                                c.body_a,
+                                c.body_b,
+                                c.point,
+                                [0.0; 3],
+                                v3_scale(c.normal, djs),
+                            );
+                        }
+                    }
+
+                    // (d) 2D Rolling Resistance (condim >= 6)
+                    if condim >= 6 && new_jn > 0.0 && c.rolling_mu > 0.0 {
+                        let wa_cur = c.body_a.map_or([0.0; 3], |ia| self.bodies[ia].ang_vel);
+                        let w_rel_cur = v3_sub(wa_cur, wb);
+                        let kr1 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t1) + cfm;
+                        let kr2 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t2) + cfm;
+                        let c1 = c.imp[4] - v3_dot(w_rel_cur, t1) / kr1;
+                        let c2 = c.imp[5] - v3_dot(w_rel_cur, t2) / kr2;
+                        let lim = c.rolling_mu * new_jn;
+                        let mag = (c1 * c1 + c2 * c2).sqrt();
+                        let (nr1, nr2) = if mag > lim && mag > 1e-15 {
+                            let s = lim / mag;
+                            (c1 * s, c2 * s)
+                        } else {
+                            (c1, c2)
+                        };
+                        let dr1 = nr1 - c.imp[4];
+                        let dr2 = nr2 - c.imp[5];
+                        c.imp[4] = nr1;
+                        c.imp[5] = nr2;
+                        let tau_r = v3_add(v3_scale(t1, dr1), v3_scale(t2, dr2));
                         apply_impulse_pair(
                             &mut self.bodies,
                             c.body_a,
                             c.body_b,
                             c.point,
                             [0.0; 3],
-                            v3_scale(c.normal, djs),
+                            tau_r,
                         );
                     }
                 }
+            }
+        }
 
-                // (d) 2D Rolling Resistance (condim >= 6)
-                if condim >= 6 && new_jn > 0.0 && c.rolling_mu > 0.0 {
-                    let wa_cur = c.body_a.map_or([0.0; 3], |ia| self.bodies[ia].ang_vel);
-                    let w_rel_cur = v3_sub(wa_cur, wb);
-                    let kr1 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t1) + cfm;
-                    let kr2 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t2) + cfm;
-                    let c1 = c.imp[4] - v3_dot(w_rel_cur, t1) / kr1;
-                    let c2 = c.imp[5] - v3_dot(w_rel_cur, t2) / kr2;
-                    let lim = c.rolling_mu * new_jn;
-                    let mag = (c1 * c1 + c2 * c2).sqrt();
-                    let (nr1, nr2) = if mag > lim && mag > 1e-15 {
-                        let s = lim / mag;
-                        (c1 * s, c2 * s)
+        // 5b. Post-PGS zero-regularization tangential no-slip refinement loop
+        if self.cfg.noslip_iters > 0 && !self.contacts.is_empty() {
+            let n_c = self.contacts.len();
+            for it in 0..self.cfg.noslip_iters {
+                let mut max_d = 0.0_f64;
+                for c_idx in 0..n_c {
+                    let ord = if (it & 1) != 0 {
+                        n_c - 1 - c_idx
                     } else {
-                        (c1, c2)
+                        c_idx
                     };
+                    let c = &mut self.contacts[ord];
+                    let jn = c.imp[0];
+                    if jn <= 1e-15 {
+                        continue;
+                    }
+                    let (t1, t2) = tangent_basis(c.normal);
+                    let (va, wa) = match c.body_a {
+                        Some(ia) => (self.bodies[ia].point_vel(c.point), self.bodies[ia].ang_vel),
+                        None => ([0.0; 3], [0.0; 3]),
+                    };
+                    let (vb, wb) = match (c.body_b, c.robot_body_b) {
+                        (Some(ib), _) => {
+                            (self.bodies[ib].point_vel(c.point), self.bodies[ib].ang_vel)
+                        }
+                        (None, Some(rb)) if rb < robot_v_snap.len() => {
+                            let vlin =
+                                [robot_v_snap[rb][0], robot_v_snap[rb][1], robot_v_snap[rb][2]];
+                            let wang =
+                                [robot_v_snap[rb][3], robot_v_snap[rb][4], robot_v_snap[rb][5]];
+                            let r_arm = v3_sub(c.point, robot_x_snap[rb]);
+                            (v3_add(vlin, v3_cross(wang, r_arm)), wang)
+                        }
+                        _ => ([0.0; 3], [0.0; 3]),
+                    };
+                    let v_rel = v3_sub(va, vb);
+                    let w_rel = v3_sub(wa, wb);
+
+                    let mut nt1 = 0.0;
+                    let mut nt2 = 0.0;
+                    let mut njs = 0.0;
+                    let mut nr1 = 0.0;
+                    let mut nr2 = 0.0;
+
+                    if c.mu > 1e-15 {
+                        let kt1 = eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t1);
+                        let kt2 = eff_mass_lin(&self.bodies, c.body_a, c.body_b, c.point, t2);
+                        let kt12 =
+                            eff_mass_lin_offdiag(&self.bodies, c.body_a, c.body_b, c.point, t1, t2);
+                        let (a1, a2) = solve_2x2_unconstrained(
+                            kt1,
+                            kt12,
+                            kt2,
+                            v3_dot(v_rel, t1),
+                            v3_dot(v_rel, t2),
+                            c.imp[1],
+                            c.imp[2],
+                        );
+                        nt1 = a1;
+                        nt2 = a2;
+                    }
+                    if condim >= 4 && c.torsional_mu > 1e-15 {
+                        let k_spin = eff_mass_ang(&self.bodies, c.body_a, c.body_b, c.normal);
+                        njs = c.imp[3] - v3_dot(w_rel, c.normal) / k_spin;
+                    }
+                    if condim >= 6 && c.rolling_mu > 1e-15 {
+                        let kr1 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t1);
+                        let kr2 = eff_mass_ang(&self.bodies, c.body_a, c.body_b, t2);
+                        nr1 = c.imp[4] - v3_dot(w_rel, t1) / kr1;
+                        nr2 = c.imp[5] - v3_dot(w_rel, t2) / kr2;
+                    }
+
+                    if elliptic_cone && condim >= 4 {
+                        let c_mu = if c.mu > 1e-15 { c.mu * jn } else { 0.0 };
+                        let c_t = if c.torsional_mu > 1e-15 {
+                            c.torsional_mu * jn
+                        } else {
+                            0.0
+                        };
+                        let c_r = if condim >= 6 && c.rolling_mu > 1e-15 {
+                            c.rolling_mu * jn
+                        } else {
+                            0.0
+                        };
+                        let proj = project_ellipsoid_kkt_f64(
+                            [nt1, nt2, njs, nr1, nr2],
+                            [c_mu, c_mu, c_t, c_r, c_r],
+                            0.0,
+                        );
+                        nt1 = proj[0];
+                        nt2 = proj[1];
+                        njs = proj[2];
+                        nr1 = proj[3];
+                        nr2 = proj[4];
+                    } else {
+                        let max_t = c.mu * jn;
+                        let mag = nt1.hypot(nt2);
+                        if mag > max_t && mag > 1e-15 {
+                            let s = max_t / mag;
+                            nt1 *= s;
+                            nt2 *= s;
+                        }
+                        if condim >= 4 {
+                            let lim_s = c.torsional_mu * jn;
+                            njs = njs.clamp(-lim_s, lim_s);
+                        }
+                        if condim >= 6 {
+                            let lim_r = c.rolling_mu * jn;
+                            let mr = nr1.hypot(nr2);
+                            if mr > lim_r && mr > 1e-15 {
+                                let s = lim_r / mr;
+                                nr1 *= s;
+                                nr2 *= s;
+                            }
+                        }
+                    }
+
+                    let dt1 = nt1 - c.imp[1];
+                    let dt2 = nt2 - c.imp[2];
+                    let djs = njs - c.imp[3];
                     let dr1 = nr1 - c.imp[4];
                     let dr2 = nr2 - c.imp[5];
-                    c.imp[4] = nr1;
-                    c.imp[5] = nr2;
-                    let tau_r = v3_add(v3_scale(t1, dr1), v3_scale(t2, dr2));
-                    apply_impulse_pair(
-                        &mut self.bodies,
-                        c.body_a,
-                        c.body_b,
-                        c.point,
-                        [0.0; 3],
-                        tau_r,
-                    );
+                    max_d = max_d
+                        .max(dt1.abs())
+                        .max(dt2.abs())
+                        .max(djs.abs())
+                        .max(dr1.abs())
+                        .max(dr2.abs());
+                    if dt1 != 0.0 || dt2 != 0.0 || djs != 0.0 || dr1 != 0.0 || dr2 != 0.0 {
+                        c.imp[1] = nt1;
+                        c.imp[2] = nt2;
+                        c.imp[3] = njs;
+                        c.imp[4] = nr1;
+                        c.imp[5] = nr2;
+                        let f_t = v3_add(v3_scale(t1, dt1), v3_scale(t2, dt2));
+                        let tau_a = v3_add(
+                            v3_scale(c.normal, djs),
+                            v3_add(v3_scale(t1, dr1), v3_scale(t2, dr2)),
+                        );
+                        apply_impulse_pair(
+                            &mut self.bodies,
+                            c.body_a,
+                            c.body_b,
+                            c.point,
+                            f_t,
+                            tau_a,
+                        );
+                    }
+                }
+                if max_d < 1e-6 {
+                    break;
                 }
             }
         }
@@ -1526,6 +2029,203 @@ fn eff_mass_lin(
         }
     }
     k.max(1e-12)
+}
+
+#[inline(always)]
+fn eff_mass_lin_offdiag(
+    bodies: &[DynamicRigidBodyRs],
+    body_a: Option<usize>,
+    body_b: Option<usize>,
+    pt: [f64; 3],
+    d1: [f64; 3],
+    d2: [f64; 3],
+) -> f64 {
+    let mut k = 0.0;
+    if let Some(ia) = body_a {
+        let ba = &bodies[ia];
+        if !ba.fixed {
+            let r = v3_sub(pt, ba.pos);
+            let rn1 = v3_cross(r, d1);
+            let rn2 = v3_cross(r, d2);
+            k += ba.inv_mass * v3_dot(d1, d2) + v3_dot(rn1, ba.inv_inertia_mul_world(rn2));
+        }
+    }
+    if let Some(ib) = body_b {
+        let bb = &bodies[ib];
+        if !bb.fixed {
+            let r = v3_sub(pt, bb.pos);
+            let rn1 = v3_cross(r, d1);
+            let rn2 = v3_cross(r, d2);
+            k += bb.inv_mass * v3_dot(d1, d2) + v3_dot(rn1, bb.inv_inertia_mul_world(rn2));
+        }
+    }
+    k
+}
+
+#[inline(always)]
+fn solve_2x2_unconstrained(
+    w11: f64,
+    w12: f64,
+    w22: f64,
+    v1: f64,
+    v2: f64,
+    l1_old: f64,
+    l2_old: f64,
+) -> (f64, f64) {
+    let det = w11 * w22 - w12 * w12;
+    let tr = w11 + w22;
+    let thr = (1e-12 * tr * tr).max(1e-24);
+    let (dl1, dl2) = if det > thr {
+        ((-w22 * v1 + w12 * v2) / det, (w12 * v1 - w11 * v2) / det)
+    } else {
+        let half_tr = 0.5 * tr;
+        let half_df = 0.5 * (w11 - w22);
+        let w_max = (half_tr + half_df.hypot(w12)).max(1e-24);
+        (-v1 / w_max, -v2 / w_max)
+    };
+    (l1_old + dl1, l2_old + dl2)
+}
+
+/// Exact Euclidean closest-point projection of `a` onto the N-dimensional axis-aligned
+/// ellipsoid `sum_i (t_i / c_i)^2 <= 1` via safeguarded 1D KKT secular Newton-bisection.
+/// Inactive axes (`c_i <= eps_cap`) are pinned to `0.0`. Scale-invariant in `c_max` so
+/// extreme `mu >> mu_spin/mu_roll` ratios preserve tangential impulses without radial throttling.
+#[inline]
+fn project_ellipsoid_kkt_f64<const N: usize>(
+    a: [f64; N],
+    c: [f64; N],
+    eps_cap: f64,
+) -> [f64; N] {
+    let mut out = [0.0_f64; N];
+    let mut active = [false; N];
+    let mut c_max = 0.0_f64;
+    for i in 0..N {
+        if c[i].is_finite() && c[i] > eps_cap && a[i].is_finite() {
+            active[i] = true;
+            if c[i] > c_max {
+                c_max = c[i];
+            }
+        }
+    }
+    if c_max <= 0.0 {
+        return out;
+    }
+
+    let inv_cmax = 1.0 / c_max;
+    let mut u2_sum = 0.0_f64;
+    let mut r2_sum = 0.0_f64;
+    let mut c_min = 1.0_f64;
+    let mut s_lb_axis = 0.0_f64;
+    let mut a_hat = [0.0_f64; N];
+    let mut ca = [0.0_f64; N];
+    let mut c2 = [0.0_f64; N];
+    for i in 0..N {
+        if !active[i] {
+            continue;
+        }
+        let ch = c[i] * inv_cmax;
+        if ch < 1e-150 {
+            active[i] = false;
+            continue;
+        }
+        let ah = a[i] * inv_cmax;
+        a_hat[i] = ah;
+        let u = ah / ch;
+        u2_sum += u * u;
+        let cai = ch * ah;
+        let c2i = ch * ch;
+        ca[i] = cai;
+        c2[i] = c2i;
+        r2_sum += cai * cai;
+        if ch < c_min {
+            c_min = ch;
+        }
+        let lb_i = cai.abs() - c2i;
+        if lb_i > s_lb_axis {
+            s_lb_axis = lb_i;
+        }
+    }
+    if u2_sum <= 1.0 {
+        for i in 0..N {
+            if active[i] {
+                out[i] = a[i];
+            }
+        }
+        return out;
+    }
+
+    let r = r2_sum.sqrt();
+    let c_min2 = c_min * c_min;
+    let mut lo = (r - 1.0).max(s_lb_axis).max(0.0);
+    let mut hi = (r - c_min2).max(lo);
+    hi = hi * (1.0 + 1e-12) + 1e-15 * r;
+
+    let eval_g_gp = |sv: f64| -> (f64, f64) {
+        let mut g = -1.0_f64;
+        let mut gp = 0.0_f64;
+        for i in 0..N {
+            if active[i] {
+                let d = c2[i] + sv;
+                let q = ca[i] / d;
+                let q2 = q * q;
+                g += q2;
+                gp -= 2.0 * q2 / d;
+            }
+        }
+        (g, gp)
+    };
+
+    let (g0, _) = eval_g_gp(lo);
+    let mut s = if g0 > 0.0 {
+        lo
+    } else if g0 < -1e-13 {
+        hi = lo;
+        lo = 0.0;
+        0.5 * hi
+    } else {
+        lo
+    };
+
+    if g0.abs() > 1e-13 {
+        for _ in 0..64 {
+            let (g, gp) = eval_g_gp(s);
+            if g.abs() <= 1e-13 {
+                break;
+            }
+            if g > 0.0 {
+                lo = s;
+            } else {
+                hi = s;
+            }
+            let span = hi - lo;
+            let scale_s = lo.max(hi).max(c_min2).max(1e-30);
+            if span <= 1e-14 * scale_s {
+                break;
+            }
+            let s_next = if gp < 0.0 && gp.is_finite() {
+                let cand = s - g / gp;
+                if cand.is_finite() && cand > lo && cand < hi {
+                    cand
+                } else {
+                    0.5 * (lo + hi)
+                }
+            } else {
+                0.5 * (lo + hi)
+            };
+            if (s_next - s).abs() <= 1e-14 * s.max(c_min2).max(1e-30) {
+                s = s_next;
+                break;
+            }
+            s = s_next;
+        }
+    }
+
+    for i in 0..N {
+        if active[i] {
+            out[i] = c_max * (c2[i] * a_hat[i]) / (c2[i] + s);
+        }
+    }
+    out
 }
 
 #[inline(always)]
@@ -1829,5 +2529,338 @@ mod tests {
         batch.reset_envs(&mask);
         assert_eq!(batch.worlds[0].step_count, 0);
         assert_eq!(batch.worlds[1].step_count, 25);
+    }
+
+    #[test]
+    fn test_unified_world_solref_solimp_soft_vs_stiff() {
+        let run = |solref: [f64; 2], solimp: [f64; 5]| -> f64 {
+            let mut w = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+                dt: 0.002,
+                pgs_iters: 20,
+                split_impulse: false,
+                solref,
+                solimp,
+                ..Default::default()
+            });
+            w.add_body(DynamicRigidBodyRs::new(
+                "ball",
+                RigidShapeRs::Sphere { radius: 0.05 },
+                1.0,
+                [0.0, 0.0, 0.06],
+                [0.0, 0.0, 0.0, 1.0],
+                false,
+            ));
+            let mut max_pen = 0.0_f64;
+            for _ in 0..150 {
+                let d = w.step(None).unwrap();
+                max_pen = max_pen.max(d.max_penetration_m);
+            }
+            max_pen
+        };
+
+        let pen_stiff = run([0.005, 1.0], [0.95, 0.99, 0.001, 0.5, 2.0]);
+        let pen_soft = run([0.08, 1.0], [0.2, 0.4, 0.01, 0.5, 2.0]);
+        assert!(
+            pen_soft > pen_stiff * 3.0,
+            "soft solref/solimp must sink deeper (soft={pen_soft:.5}, stiff={pen_stiff:.5})"
+        );
+    }
+
+    #[test]
+    fn test_unified_world_noslip_reduces_drift() {
+        let slope = 0.25_f64;
+        let (sn, cs) = slope.sin_cos();
+        let run = |noslip_iters: usize| -> f64 {
+            let mut w = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+                dt: 0.004,
+                gravity: [-9.81 * sn, 0.0, -9.81 * cs],
+                pgs_iters: 12,
+                cfm: 0.25,
+                split_impulse: false,
+                warm_start_factor: 0.0,
+                ground_mu: 1.0,
+                noslip_iters,
+                ..Default::default()
+            });
+            let bid = w.add_body(
+                DynamicRigidBodyRs::new(
+                    "slider",
+                    RigidShapeRs::Box {
+                        half_extents: [0.10, 0.10, 0.05],
+                    },
+                    1.0,
+                    [0.0, 0.0, 0.05],
+                    [0.0, 0.0, 0.0, 1.0],
+                    false,
+                )
+                .with_friction(1.0, 0.0, 0.0),
+            );
+            for _ in 0..120 {
+                w.step(None).unwrap();
+            }
+            w.bodies[bid].pos[0].abs()
+        };
+
+        let drift_plain = run(0);
+        let drift_noslip = run(12);
+        assert!(
+            drift_noslip < drift_plain * 0.25,
+            "noslip must suppress CFM tangential drift (plain={drift_plain:.5}m, noslip={drift_noslip:.5}m)"
+        );
+    }
+
+    #[test]
+    fn test_unified_world_excluded_body_pairs() {
+        let run = |excluded: Vec<(usize, usize)>| -> f64 {
+            let mut w = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+                dt: 0.004,
+                pgs_iters: 20,
+                split_impulse: true,
+                excluded_body_pairs: excluded,
+                ..Default::default()
+            });
+            w.add_body(DynamicRigidBodyRs::new(
+                "bottom",
+                RigidShapeRs::Box {
+                    half_extents: [0.15, 0.15, 0.10],
+                },
+                1.0,
+                [0.0, 0.0, 0.10],
+                [0.0, 0.0, 0.0, 1.0],
+                true,
+            ));
+            let top_id = w.add_body(DynamicRigidBodyRs::new(
+                "top",
+                RigidShapeRs::Box {
+                    half_extents: [0.15, 0.15, 0.10],
+                },
+                1.0,
+                [0.0, 0.0, 0.30],
+                [0.0, 0.0, 0.0, 1.0],
+                false,
+            ));
+            for _ in 0..100 {
+                w.step(None).unwrap();
+            }
+            w.bodies[top_id].pos[2]
+        };
+
+        let z_col = run(Vec::new());
+        let z_exc = run(vec![(0, 1)]);
+        assert!((z_col - 0.30).abs() < 0.015, "non-excluded box must rest at ~0.30m, got {z_col:.4}");
+        assert!(z_exc < 0.15, "excluded pair must let upper box pass through, got {z_exc:.4}");
+    }
+
+    #[test]
+    fn test_unified_world_elliptic_cone_bound() {
+        let mut w = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+            dt: 0.002,
+            condim: 4,
+            pgs_iters: 16,
+            warm_start_factor: 0.0,
+            elliptic_cone: true,
+            ground_mu: 0.6,
+            ..Default::default()
+        });
+        let mut b = DynamicRigidBodyRs::new(
+            "spinner",
+            RigidShapeRs::Sphere { radius: 0.05 },
+            1.0,
+            [0.0, 0.0, 0.05],
+            [0.0, 0.0, 0.0, 1.0],
+            false,
+        )
+        .with_friction(0.6, 0.15, 0.0);
+        b.lin_vel = [5.0, 0.0, 0.0];
+        b.ang_vel = [0.0, 0.0, 20.0];
+        w.add_body(b);
+        w.step(None).unwrap();
+
+        let c = w.contacts[0];
+        let lt = c.imp[1].hypot(c.imp[2]);
+        let ls = c.imp[3];
+        let ratio = ((lt / c.mu).powi(2) + (ls / c.torsional_mu).powi(2)).sqrt() / c.imp[0].max(1e-12);
+        assert!(
+            ratio <= 1.0 + 1e-10,
+            "unified_world elliptic_cone violated joint cone bound: ratio={ratio:.6}"
+        );
+    }
+
+    #[test]
+    fn test_unified_world_golden_section_capsule_box_edge_accuracy() {
+        let pa = [0.04, 0.0, 0.025];
+        let pb = [0.20, 0.0, -0.015];
+        let r_cap = 0.020;
+        let mid = v3_scale(v3_add(pa, pb), 0.5);
+        let seg = v3_sub(pb, pa);
+        let len = v3_norm(seg);
+        let d = v3_scale(seg, 1.0 / len);
+        let ang = d[2].clamp(-1.0, 1.0).acos();
+        let cap_quat = [0.0, (0.5 * ang).sin(), 0.0, (0.5 * ang).cos()];
+
+        let cap = PrimitiveShapeRs::Capsule {
+            radius: r_cap,
+            half_height: 0.5 * len,
+        };
+        let box_s = PrimitiveShapeRs::Box {
+            half_extents: [0.10, 0.50, 0.05],
+        };
+        let (_pt, _n, pen) =
+            collide_prim_prim(&cap, mid, cap_quat, &box_s, [0.0, 0.0, -0.05], [0.0, 0.0, 0.0, 1.0], 0.002)
+                .expect("capsule-box edge contact");
+
+        let t_star = 0.0004_f64 / 0.0272_f64;
+        let d_exact = ((0.16 * t_star).powi(2) + (0.010 - 0.04 * t_star).powi(2)).sqrt();
+        let pen_exact = r_cap - d_exact;
+        let err_m = (pen - pen_exact).abs();
+        assert!(
+            err_m < 5e-5,
+            "unified_world Golden-Section capsule-box error {:.4} mm >= 0.05 mm (got={pen:.6}, exact={pen_exact:.6})",
+            err_m * 1e3
+        );
+    }
+
+    #[test]
+    fn test_unified_world_elliptic_cone_extreme_aniso_preserves_tangent() {
+        let a = [4.0, -2.0, 10.0, 8.0, 99.0];
+        let c = [1.0, 0.5, 1e-3, 1e-4, 0.0];
+        let t = project_ellipsoid_kkt_f64(a, c, 0.0);
+        assert_eq!(t[4], 0.0);
+        let q_ell: f64 = (0..4).map(|i| (t[i] / c[i]).powi(2)).sum();
+        assert!((q_ell - 1.0).abs() < 1e-12);
+        let s_ref = (a[0] - t[0]) / (t[0] / (c[0] * c[0]));
+        for i in 0..4 {
+            let s_i = (a[i] - t[i]) / (t[i] / (c[i] * c[i]));
+            assert!((s_i - s_ref).abs() <= 1e-10 * (1.0 + s_ref));
+        }
+
+        let mut w = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+            dt: 0.002,
+            condim: 6,
+            pgs_iters: 16,
+            warm_start_factor: 0.0,
+            elliptic_cone: true,
+            noslip_iters: 4,
+            ground_mu: 1.0,
+            ..Default::default()
+        });
+        let mut b = DynamicRigidBodyRs::new(
+            "spinner",
+            RigidShapeRs::Sphere { radius: 0.05 },
+            1.0,
+            [0.0, 0.0, 0.05],
+            [0.0, 0.0, 0.0, 1.0],
+            false,
+        )
+        .with_friction(1.0, 1e-3, 1e-4);
+        b.lin_vel = [5.0, 0.0, 0.0];
+        b.ang_vel = [0.0, 50.0, 100.0];
+        w.add_body(b);
+        w.step(None).unwrap();
+
+        let con = w.contacts[0];
+        let lt = con.imp[1].hypot(con.imp[2]);
+        let ratio = ((lt / con.mu).powi(2)
+            + (con.imp[3] / con.torsional_mu).powi(2)
+            + (con.imp[4].hypot(con.imp[5]) / con.rolling_mu).powi(2))
+        .sqrt()
+            / con.imp[0].max(1e-12);
+        assert!(ratio <= 1.0 + 1e-10, "elliptic cone bound violated: {ratio:.6}");
+        assert!(
+            lt / (con.mu * con.imp[0]) > 0.99,
+            "extreme mu >> mu_spin/mu_roll throttled tangent impulse: ratio={:.6}",
+            lt / (con.mu * con.imp[0])
+        );
+    }
+
+    #[test]
+    fn test_unified_world_degenerate_capsule_and_nan_sdf() {
+        let pa = [0.1, -0.2, 0.3];
+        let (u, pt, phi) = refine_capsule_sdf_golden(pa, pa, |p| p[2]);
+        assert_eq!(u, 0.0);
+        assert_eq!(pt, pa);
+        assert!((phi - 0.3).abs() < 1e-15);
+
+        // NaN SDF sample at midpoint must not poison bracket or produce NaN point
+        let pb = [0.5, -0.2, 0.3];
+        let (u2, pt2, phi2) = refine_capsule_sdf_golden(pa, pb, |p| {
+            if (p[0] - 0.3).abs() < 0.02 {
+                f64::NAN
+            } else {
+                (p[0] - 0.22).powi(2)
+            }
+        });
+        assert!(u2.is_finite() && (0.0..=1.0).contains(&u2));
+        assert!(pt2.iter().all(|v| v.is_finite()));
+        assert!(phi2.is_finite() && phi2 < 0.01);
+
+        // All-NaN SDF returns finite point on segment without panicking
+        let (u3, pt3, phi3) = refine_capsule_sdf_golden(pa, pb, |_| f64::NAN);
+        assert!((0.0..=1.0).contains(&u3));
+        assert!(pt3.iter().all(|v| v.is_finite()));
+        assert_eq!(phi3, f64::INFINITY);
+    }
+
+    #[test]
+    fn test_unified_world_restitution_uses_vn_pre_and_separation_clears_friction() {
+        let mut w = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+            dt: 0.002,
+            pgs_iters: 16,
+            split_impulse: true,
+            warm_start_factor: 0.0,
+            ..Default::default()
+        });
+        let mut ball = DynamicRigidBodyRs::new(
+            "bouncer",
+            RigidShapeRs::Sphere { radius: 0.05 },
+            1.0,
+            [0.0, 0.0, 0.05],
+            [0.0, 0.0, 0.0, 1.0],
+            false,
+        );
+        ball.restitution = 0.8;
+        ball.lin_vel = [0.0, 0.0, -2.0];
+        let id = w.add_body(ball);
+        w.step(None).unwrap();
+        let vz_after = w.bodies[id].lin_vel[2];
+        assert!(
+            vz_after > 1.3,
+            "restitution=0.8 must survive PGS iterations via vn_pre (got vz={vz_after:.4})"
+        );
+
+        // Warm-started sliding contact that lifts off next step must clear stale friction impulses
+        let mut w2 = UnifiedCpuWorldRs::new(UnifiedWorldConfigRs {
+            dt: 0.002,
+            pgs_iters: 12,
+            split_impulse: true,
+            warm_start_factor: 0.9,
+            ..Default::default()
+        });
+        let mut slider = DynamicRigidBodyRs::new(
+            "slider",
+            RigidShapeRs::Sphere { radius: 0.05 },
+            1.0,
+            [0.0, 0.0, 0.05],
+            [0.0, 0.0, 0.0, 1.0],
+            false,
+        );
+        slider.lin_vel = [2.0, 0.0, 0.0];
+        let sid = w2.add_body(slider);
+        w2.step(None).unwrap();
+        assert!(
+            w2.contacts[0].imp[0] > 0.0
+                && w2.contacts[0].imp[1].hypot(w2.contacts[0].imp[2]) > 0.0
+        );
+        // Strongly upward velocity inside speculative gap separates contact (new_jn == 0)
+        w2.bodies[sid].pos[2] = 0.0505;
+        w2.bodies[sid].lin_vel = [2.0, 0.0, 5.0];
+        w2.step(None).unwrap();
+        assert!(!w2.contacts.is_empty());
+        assert_eq!(w2.contacts[0].imp[0], 0.0);
+        assert_eq!(w2.contacts[0].imp[1], 0.0);
+        assert_eq!(w2.contacts[0].imp[2], 0.0);
+        assert_eq!(w2.contacts[0].imp[3], 0.0);
+        assert_eq!(w2.contacts[0].imp[4], 0.0);
+        assert_eq!(w2.contacts[0].imp[5], 0.0);
     }
 }

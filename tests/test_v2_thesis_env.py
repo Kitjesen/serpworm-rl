@@ -42,6 +42,12 @@ def test_v2_spec_and_equilibrium() -> None:
     assert obs.shape == (2, task.history_len, 77)
     assert priv.shape == (2, PRIVILEGED_DIM)
     assert est.shape == (2, EST_DIM)
+    assert bool(env.core.caster_plate_mask[11].item())
+    assert env.core.plate_has_wheel is not None
+    assert bool(env.core.plate_has_wheel[[0, 2, 4, 6, 8, 10, 11]].all())
+    assert not bool(env.core.plate_has_wheel[[1, 3, 5, 7, 9]].any())
+    assert env.core.plate_com_offsets is not None
+    assert env.core.plate_wheel_radii is not None
 
     z0 = env.core.x[:, :12, 2].clone()
     zero_act = torch.zeros((2, ACTION_DIM), device=env.device)

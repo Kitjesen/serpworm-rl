@@ -13,10 +13,12 @@ pub mod hil_udp;
 pub mod json;
 pub mod kernels;
 pub mod model;
+pub mod path_tracker;
 pub mod protocol;
 pub mod runtime;
 pub mod safety;
 pub mod swb;
+pub mod v2_controller;
 
 pub use hil_udp::{
     decode_hil_reply, encode_hil_request, hil_req_flags, hil_status, HilPacketKind,
@@ -25,6 +27,12 @@ pub use hil_udp::{
 };
 pub use kernels::{has_avx2_fma, simd_backend_name};
 pub use model::{InferOutput, InferenceWorkspace, MlpActorModel, MlpWorkspace, PolicyModel};
+pub use path_tracker::{
+    make_circle_path, make_figure8_path, make_scurve_path, make_straight_path, make_uturn_path,
+    make_z_path, path_from_waypoints, path_from_waypoints_rounded, robot_pose_2d_12,
+    robot_pose_2d_12_ex, round_polyline_corners, wrap_pi, PathDiag, PathTracker,
+    PathTrackerConfig, PresetPath,
+};
 pub use protocol::{
     BusError, HardwareBus, MockLoopbackBus, PacketPayload, ProtocolError, SerpWormPacket,
     MAX_PACKET_BYTES,
@@ -35,13 +43,14 @@ pub use runtime::{
 };
 pub use safety::{
     safety_fault, GenericSafetyConfig, GenericSafetyGuard, GenericSafetyStatus, SafetyConfig,
-    SafetyGuard, SafetyMode, SafetyStatus, SensorReading, TimeoutMode, MAX_MLP_ACT_DIM,
-    MAX_MLP_OBS_DIM,
+    SafetyGuard, SafetyMode, SafetyStatus, SensorReading, TimeoutMode, V2SafetyConfig,
+    V2SafetyGuard, V2SafetyStatus, V2SensorReading, MAX_MLP_ACT_DIM, MAX_MLP_OBS_DIM,
 };
 pub use swb::{
     ActionMode, HardwareConfig, MlpActivation, MlpMetadata, ModelType, SwbArchive, SwbMetadata,
     TendonPairing,
 };
+pub use v2_controller::{compute_actual_yaws_12, quat_xyzw_to_mat3, V2PolicyController};
 
 #[cfg(test)]
 mod tests {
@@ -512,5 +521,120 @@ mod tests {
                 got[r]
             );
         }
+    }
+
+    #[test]
+    fn test_json_and_swb_reject_nonfinite_numbers() {
+        assert!(crate::json::parse_json(r#"{"x": NaN}"#).is_err());
+        assert!(crate::json::parse_json(r#"{"x": 1e999}"#).is_err());
+        assert!(crate::json::parse_json(r#"{"x": -1e999}"#).is_err());
+
+        // Flip a float32 weight inside synthetic SWB payload to NaN and re-sign CRC32
+        let mut raw = crate::hil_udp::tests::make_synthetic_v2_swb_bytes(72, 16);
+        let n = raw.len();
+        let off_w = n - 12;
+        raw[off_w..off_w + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let crc = crc32_ieee(&raw[..n - 4]);
+        raw[n - 4..n].copy_from_slice(&crc.to_le_bytes());
+        let archive = SwbArchive::from_bytes(&raw).expect("valid container CRC");
+        assert!(PolicyModel::from_swb(&archive).is_err());
+    }
+
+    #[test]
+    fn test_v2_protocol_roundtrip_and_decode_order() {
+        let servo = [1.57f64; 12];
+        let yaw = [0.1f64, -0.1, 0.2, -0.2, 0.05];
+        let pkt_s = SerpWormPacket::v2_sensor(
+            7,
+            &servo,
+            &yaw,
+            &[0.01, -0.02, 0.03],
+            &[0.0, 0.0, -1.0],
+            1.25,
+            true,
+        );
+        let mut buf = [0u8; MAX_PACKET_BYTES];
+        let len_s = pkt_s.encode_into(&mut buf).unwrap();
+        let (dec_s, used_s) = SerpWormPacket::decode(&buf[..len_s]).unwrap();
+        assert_eq!(used_s, len_s);
+        assert_eq!(dec_s, pkt_s);
+
+        let pkt_c = SerpWormPacket::v2_command(8, &servo, &yaw, safety_fault::BUS_TIMEOUT, 1, true);
+        let len_c = pkt_c.encode_into(&mut buf).unwrap();
+        let (dec_c, used_c) = SerpWormPacket::decode(&buf[..len_c]).unwrap();
+        assert_eq!(used_c, len_c);
+        assert_eq!(dec_c, pkt_c);
+
+        // Unknown message type must report UnknownMsgType even if slice stops right after header+crc
+        let mut bad_type = [0u8; 10];
+        bad_type[0] = crate::protocol::PACKET_SYNC_0;
+        bad_type[1] = crate::protocol::PACKET_SYNC_1;
+        bad_type[2] = crate::protocol::PACKET_VERSION;
+        bad_type[3] = 0xFE;
+        assert!(matches!(
+            SerpWormPacket::decode(&bad_type),
+            Err(ProtocolError::UnknownMsgType(0xFE))
+        ));
+
+        // Known message type with declared length != expected must report InvalidPayloadLen before BufferTooSmall
+        let mut bad_len = [0u8; 10];
+        bad_len[0] = crate::protocol::PACKET_SYNC_0;
+        bad_len[1] = crate::protocol::PACKET_SYNC_1;
+        bad_len[2] = crate::protocol::PACKET_VERSION;
+        bad_len[3] = crate::protocol::MSG_V2_SENSOR;
+        bad_len[6..8].copy_from_slice(&50u16.to_le_bytes());
+        assert!(matches!(
+            SerpWormPacket::decode(&bad_len),
+            Err(ProtocolError::InvalidPayloadLen { .. })
+        ));
+    }
+
+    #[test]
+    fn test_v2_safety_and_controller_homing_nan_tilt_timeout() {
+        let raw = crate::hil_udp::tests::make_synthetic_v2_swb_bytes(72, 16);
+        let archive = SwbArchive::from_bytes(&raw).expect("synthetic v2 SWB");
+        let mut ctrl = V2PolicyController::from_archive(archive).expect("V2PolicyController");
+        ctrl.safety.cfg = V2SafetyConfig::pa12_v2_default();
+
+        let mut init_s = V2SensorReading::default();
+        init_s.servo_rad = [1.1f64; 12];
+        init_s.yaw_rad = [0.2f64; 5];
+        init_s.timestamp_s = 0.0;
+        ctrl.reset_from_hardware(&init_s, 1.0);
+
+        // Soft-start at t=0.0 blends very close to initial hardware pose (scale ~ 0)
+        let (s0, y0, st0) = ctrl.step_hardware_tick(&init_s, 0.02, Some(0.0));
+        assert!(st0.ok && !st0.estop_active);
+        assert!(st0.soft_start_scale < 1e-6);
+        assert!((s0[0] - 1.1).abs() < 1e-3 && (y0[0] - 0.2).abs() < 1e-3);
+
+        // Mid-ramp at t=0.5s gives ~50% blend scale
+        let mut s_mid = init_s;
+        s_mid.timestamp_s = 0.50;
+        let (_, _, st_mid) = ctrl.step_hardware_tick(&s_mid, 0.02, Some(0.50));
+        assert!(st_mid.ok && (st_mid.soft_start_scale - 0.5).abs() < 1e-6);
+
+        // Hard timeout > 0.25s latches estop when pa12_v2_default() is active
+        let (_, _, st_to) = ctrl.step_hardware_tick(&s_mid, 0.02, Some(0.85));
+        assert!(st_to.estop_active);
+        assert_ne!(st_to.faults & safety_fault::BUS_TIMEOUT, 0);
+
+        // Clear E-stop & verify NaN trap latches NONFINITE
+        ctrl.clear_estop();
+        let mut s_nan = s_mid;
+        s_nan.servo_rad[0] = f64::NAN;
+        s_nan.timestamp_s = 0.90;
+        let (_, _, st_nan) = ctrl.step_hardware_tick(&s_nan, 0.02, Some(0.90));
+        assert!(st_nan.estop_active);
+        assert_ne!(st_nan.faults & safety_fault::NONFINITE, 0);
+
+        // Clear & verify tilt E-stop
+        ctrl.clear_estop();
+        let mut s_tilt = s_mid;
+        s_tilt.proj_g = [0.0, 0.95, -0.1];
+        s_tilt.timestamp_s = 0.92;
+        let (_, _, st_tilt) = ctrl.step_hardware_tick(&s_tilt, 0.02, Some(0.92));
+        assert!(st_tilt.estop_active);
+        assert_ne!(st_tilt.faults & safety_fault::TILT, 0);
     }
 }

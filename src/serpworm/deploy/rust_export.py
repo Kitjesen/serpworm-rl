@@ -59,6 +59,7 @@ __all__ = [
     'SWB_TENSOR_ALIGNMENT',
     'export_model_to_swb',
     'export_checkpoint_to_swb',
+    'export_v2_checkpoint_to_swb',
     'read_swb_header',
     'find_rust_cdylib',
     'find_rust_cli_binary',
@@ -90,14 +91,30 @@ def _extract_hardware_contract(hw: HardwareConfig) -> dict[str, Any]:
         'servo_filter_tau_s': float(hw.servo_filter_tau_s),
         'servo_slew_rad_s': float(hw.servo_slew_rad_s),
         'servo_speed_limit_rad_s': float(hw.servo_speed_limit_rad_s),
+        'servo_torque_limit_nm': float(hw.servo_torque_limit_nm),
         'yaw_action_limit_deg': float(hw.yaw_action_limit_deg),
         'yaw_hard_limit_deg': float(hw.yaw_hard_limit_deg),
         'yaw_filter_tau_s': float(hw.yaw_filter_tau_s),
         'yaw_slew_rad_s': float(hw.yaw_slew_rad_s),
         'yaw_speed_limit_rad_s': float(hw.yaw_speed_limit_rad_s),
+        'yaw_torque_limit_nm': float(hw.yaw_torque_limit_nm),
         'min_upright_cos': float(hw.min_upright_cos),
         'tendon_pairing': str(hw.tendon_pairing),
     }
+
+
+def _load_v2_derated_asset_limits() -> tuple[float, float, float]:
+    """Read derated tendon torque, tendon speed, and yaw torque from V2 parameters.json."""
+    params_path = Path(__file__).resolve().parents[3] / 'assets' / 'cad' / 'meshes' / 'integrated_head_v2' / 'parameters.json'
+    t_lim, s_lim, y_lim = 0.5, 2.0, 0.5
+    if params_path.exists():
+        data = json.loads(params_path.read_text(encoding='utf-8'))
+        t_lim = float(data.get('tendon_servo_torque_limit_nm', t_lim))
+        s_lim = float(data.get('tendon_servo_speed_limit_rad_s', s_lim))
+        y_lim = float(data.get('yaw_servo_torque_limit_nm', y_lim))
+        if not (math.isfinite(t_lim) and t_lim > 0.0 and math.isfinite(s_lim) and s_lim > 0.0 and math.isfinite(y_lim) and y_lim > 0.0):
+            raise ValueError(f'Invalid V2 asset limits in {params_path}: {(t_lim, s_lim, y_lim)!r}')
+    return t_lim, s_lim, y_lim
 
 
 def _extract_safety_contract(safety: SafetyConfig) -> dict[str, Any]:
@@ -451,9 +468,20 @@ def export_model_to_swb(
     weights_blob = b''.join(blob_parts)
     weights_len = len(weights_blob)
 
-    angle_scale = [max(float(hw.servo_max_rad), 1e-3)] * 10 + [max(float(hw.yaw_action_limit_rad), 1e-3)] * 4
-    include_path_obs = bool(resolved_meta.include_path_obs or int(model.frame_size) in (55, 69))
-    cmd_dim = 7 if include_path_obs else 3
+    if int(model.action_size) == 17:
+        ten_span = min(
+            float(hw.servo_max_rad) - float(hw.servo_neutral_rad),
+            float(hw.servo_neutral_rad) - float(hw.servo_min_rad),
+        )
+        if ten_span <= 1e-3 or ten_span > math.radians(64.0) + 1e-6:
+            ten_span = math.radians(64.0)
+        angle_scale = [max(ten_span, 1e-3)] * 12 + [max(float(hw.yaw_action_limit_rad), 1e-3)] * 5
+        include_path_obs = False
+        cmd_dim = 2 if int(model.frame_size) == 71 else (7 if include_path_obs else 3)
+    else:
+        angle_scale = [max(float(hw.servo_max_rad), 1e-3)] * 10 + [max(float(hw.yaw_action_limit_rad), 1e-3)] * 4
+        include_path_obs = bool(resolved_meta.include_path_obs or int(model.frame_size) in (55, 69))
+        cmd_dim = 7 if include_path_obs else 3
 
     header_obj: dict[str, Any] = {
         'format': 'serpworm_swb_v1',
@@ -538,6 +566,143 @@ def export_checkpoint_to_swb(
     model, meta = load_checkpoint_model_and_meta(ckpt_path, device=device)
     report = export_model_to_swb(model, meta, out_path, safety_config=safety_config)
     report['checkpoint'] = str(ckpt_path)
+    return report
+
+
+def export_v2_checkpoint_to_swb(
+    ckpt_path: str | Path,
+    out_path: str | Path,
+    *,
+    device: str = 'cpu',
+    validated_hw_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Export a 6-segment 71D/72D PA12 v2 ``ProprioceptiveEstimatorActorCritic`` checkpoint to ``.swb``.
+
+    Defaults to the derated actuator limits from ``assets/cad/meshes/integrated_head_v2/parameters.json``
+    (0.5 N*m, 2.0 rad/s, 0.04 rad / 20 ms). Higher limits require an explicit ``validated_hw_profile``
+    containing ``validated=True``, non-empty ``profile_name``, and non-empty ``validation_ref``.
+    """
+    from dataclasses import replace as dc_replace
+
+    ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=False)
+    state_dict = ckpt['model_state_dict'] if 'model_state_dict' in ckpt else ckpt['model']
+    frame_size = int(ckpt['frame_size'])
+    history_len = int(ckpt['history_len'])
+    privileged_size = int(ckpt['privileged_size'])
+    est_size = int(ckpt['est_size'])
+    action_size = int(ckpt['action_size'])
+    mean_bound = float(ckpt.get('mean_bound', 2.5))
+
+    model = ProprioceptiveEstimatorActorCritic(
+        frame_size=frame_size,
+        history_len=history_len,
+        privileged_size=privileged_size,
+        est_size=est_size,
+        action_size=action_size,
+        mean_bound=mean_bound,
+    ).to(device)
+    model.load_state_dict(state_dict)
+    model.eval()
+
+    asset_ten_t, asset_ten_s, asset_yaw_t = _load_v2_derated_asset_limits()
+    if validated_hw_profile is None:
+        servo_torque_limit_nm = asset_ten_t
+        servo_speed_limit_rad_s = asset_ten_s
+        servo_slew_rad_s = min(float(ckpt.get('servo_slew_rad_s', asset_ten_s)), asset_ten_s)
+        yaw_torque_limit_nm = asset_yaw_t
+        yaw_speed_limit_rad_s = asset_ten_s
+        yaw_slew_rad_s = min(float(ckpt.get('yaw_slew_rad_s', asset_ten_s)), asset_ten_s)
+        profile_name = 'parameters_json_derated'
+    else:
+        if (
+            validated_hw_profile.get('validated') is not True
+            or not str(validated_hw_profile.get('profile_name', '')).strip()
+            or not str(validated_hw_profile.get('validation_ref', '')).strip()
+        ):
+            raise ValueError(
+                'validated_hw_profile must set validated=True with non-empty profile_name and validation_ref'
+            )
+        servo_torque_limit_nm = float(validated_hw_profile.get('servo_torque_limit_nm', asset_ten_t))
+        servo_speed_limit_rad_s = float(validated_hw_profile.get('servo_speed_limit_rad_s', asset_ten_s))
+        servo_slew_rad_s = float(validated_hw_profile.get('servo_slew_rad_s', servo_speed_limit_rad_s))
+        yaw_torque_limit_nm = float(validated_hw_profile.get('yaw_torque_limit_nm', asset_yaw_t))
+        yaw_speed_limit_rad_s = float(validated_hw_profile.get('yaw_speed_limit_rad_s', asset_ten_s))
+        yaw_slew_rad_s = float(validated_hw_profile.get('yaw_slew_rad_s', yaw_speed_limit_rad_s))
+        lim_vals = (
+            servo_torque_limit_nm,
+            servo_speed_limit_rad_s,
+            servo_slew_rad_s,
+            yaw_torque_limit_nm,
+            yaw_speed_limit_rad_s,
+            yaw_slew_rad_s,
+        )
+        if not all(math.isfinite(v) and v > 0.0 for v in lim_vals):
+            raise ValueError(f'Invalid actuator limits in validated_hw_profile: {lim_vals!r}')
+        if servo_slew_rad_s > servo_speed_limit_rad_s or yaw_slew_rad_s > yaw_speed_limit_rad_s:
+            raise ValueError('Slew limit must not exceed speed limit in validated_hw_profile')
+        profile_name = str(validated_hw_profile['profile_name']).strip()
+
+    yaw_lim_deg = float(ckpt.get('yaw_action_limit_deg', 29.0))
+    hw = dc_replace(
+        HardwareConfig.v9_needle_clutch(tendon_pairing='independent_12d', terrain='soft_soil'),
+        name='integrated_head_v2',
+        tendon_pairing='independent_12d',
+        servo_min_deg=26.0,
+        servo_max_deg=154.0,
+        servo_neutral_deg=90.0,
+        servo_filter_tau_s=float(ckpt.get('servo_filter_tau_s', 0.045)),
+        servo_slew_rad_s=servo_slew_rad_s,
+        servo_speed_limit_rad_s=servo_speed_limit_rad_s,
+        servo_torque_limit_nm=servo_torque_limit_nm,
+        yaw_action_limit_deg=yaw_lim_deg,
+        yaw_hard_limit_deg=35.0,
+        yaw_filter_tau_s=float(ckpt.get('yaw_filter_tau_s', 0.050)),
+        yaw_slew_rad_s=yaw_slew_rad_s,
+        yaw_speed_limit_rad_s=yaw_speed_limit_rad_s,
+        yaw_torque_limit_nm=yaw_torque_limit_nm,
+        min_upright_cos=0.35,
+    )
+    safety = SafetyConfig.from_hardware(
+        hw,
+        servo_min_deg=26.0,
+        servo_max_deg=154.0,
+        servo_neutral_deg=90.0,
+        yaw_hard_limit_deg=35.0,
+        min_upright_cos=0.35,
+        bus_timeout_s=0.08,
+        hard_timeout_s=0.25,
+        timeout_mode='hold_last_safe',
+        neutral_ramp_rate_rad_s=1.2,
+        estop_on_joint_limit=True,
+        estop_on_tilt=True,
+    )
+    meta = DeployMetadata(
+        model_type='autonomous_est',
+        source_schema='serpworm_v2_pa12_6seg_track' if frame_size == 72 else 'serpworm_v2_pa12_6seg',
+        frame_size=frame_size,
+        history_len=history_len,
+        action_size=action_size,
+        est_size=est_size,
+        risk_size=0,
+        include_q_err=True,
+        include_path_obs=False,
+        tendon_pairing='independent_12d',
+        action_mode=str(ckpt.get('action_mode', 'delta')),  # type: ignore[arg-type]
+        delta_step_scale=float(ckpt.get('delta_step_scale', 0.45)),
+        mean_bound=mean_bound,
+        policy_dt_s=float(ckpt.get('policy_dt_s', 0.06)),
+        sensor_dt_s=0.02,
+        vx_max_mm_s=float(ckpt.get('vx_max_m_s', 0.25)) * 1000.0,
+        wz_max_rad_s=float(ckpt.get('wz_max_rad_s', 0.32)),
+        vx_scale_floor=0.05,
+        dq_ema_alpha=0.35,
+        frame_flip=(1.0, 1.0, 1.0),
+        hardware=hw.to_dict(),
+        source_checkpoint=str(ckpt_path),
+    )
+    report = export_model_to_swb(model, meta, out_path, safety_config=safety)
+    report['checkpoint'] = str(ckpt_path)
+    report['actuator_profile'] = profile_name
     return report
 
 

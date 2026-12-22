@@ -21,7 +21,9 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
-from typing import Sequence
+import os
+import threading
+from typing import Any, Sequence
 
 import torch
 
@@ -42,7 +44,58 @@ __all__ = [
     'load_tet_mesh',
 ]
 
-_CONTINUUM_MOD_CACHE: dict[str, NvrtcModule] = {}
+_CONTINUUM_MOD_CACHE: dict[str, '_DeviceBoundModule'] = {}
+_CONTINUUM_MOD_LOCK = threading.RLock()
+_CU_CTX_GET_CURRENT: Any | None = None
+
+
+def _get_cuda_ctx_id(device: torch.device) -> int:
+    global _CU_CTX_GET_CURRENT
+    if _CU_CTX_GET_CURRENT is None:
+        try:
+            libcuda = ctypes.CDLL('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1')
+            fn = libcuda.cuCtxGetCurrent
+            fn.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+            fn.restype = ctypes.c_int
+            _CU_CTX_GET_CURRENT = fn
+        except Exception:
+            _CU_CTX_GET_CURRENT = False
+    if _CU_CTX_GET_CURRENT is False:
+        return 0
+    ctx_ptr = ctypes.c_void_p()
+    if int(_CU_CTX_GET_CURRENT(ctypes.byref(ctx_ptr))) == 0 and ctx_ptr.value:
+        return int(ctx_ptr.value)
+    return 0
+
+
+def _resolve_cuda_device(device: str | torch.device | int | None) -> tuple[torch.device, int]:
+    if device is None:
+        dev_idx = int(torch.cuda.current_device())
+        return torch.device('cuda', dev_idx), dev_idx
+    dev = torch.device(device)
+    if dev.type != 'cuda' or dev.index is None:
+        dev_idx = int(torch.cuda.current_device())
+        return torch.device('cuda', dev_idx), dev_idx
+    return dev, int(dev.index)
+
+
+class _DeviceBoundModule:
+    """Thin wrapper ensuring ``func``/``launch`` execute on the owning CUDA device."""
+
+    def __init__(self, mod: NvrtcModule, device: torch.device) -> None:
+        self._mod = mod
+        self._device = device
+
+    def func(self, name: str) -> Any:
+        with torch.cuda.device(self._device):
+            return self._mod.func(name)
+
+    def launch(self, *args: Any, **kwargs: Any) -> Any:
+        with torch.cuda.device(self._device):
+            return self._mod.launch(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._mod, name)
 
 
 def _ptr(t: torch.Tensor | None) -> ctypes.c_void_p:
@@ -57,18 +110,35 @@ def _compile_continuum_module(
     *,
     use_fp64: bool,
     kernel_names: Sequence[str],
-) -> NvrtcModule:
-    """Compile and cache an NVRTC module keyed strictly by CUDA source SHA-256."""
-    digest = hashlib.sha256(source.encode('utf-8')).hexdigest()[:14]
-    key = f'{prefix}_{"fp64" if use_fp64 else "fp32"}_{digest}'
-    mod = _CONTINUUM_MOD_CACHE.get(key)
-    if mod is None:
-        # Keep strict IEEE arithmetic (no --use_fast_math) so isfinite/SVD/conservation stay exact
-        mod = NvrtcModule(source, key, extra_opts=(), use_cache=True)
-        for kn in kernel_names:
-            mod.func(kn)
-        _CONTINUUM_MOD_CACHE[key] = mod
-    return mod
+    fast_math: bool = False,
+    device: str | torch.device | int | None = None,
+) -> _DeviceBoundModule:
+    """Compile and cache an NVRTC module keyed by device, CUDA context, source SHA-256, and math mode."""
+    use_fm = (not use_fp64) and bool(fast_math)
+    opts: tuple[str, ...] = ('--use_fast_math',) if use_fm else ()
+    norm_source = source.replace('\r\n', '\n').replace('\r', '\n')
+    digest = hashlib.sha256(norm_source.encode('utf-8')).hexdigest()[:14]
+    mode_tag = 'fp64' if use_fp64 else ('fp32fm' if use_fm else 'fp32')
+    dev, dev_idx = _resolve_cuda_device(device)
+    with torch.cuda.device(dev):
+        _ = torch.empty(0, device=dev)
+        ctx_id = _get_cuda_ctx_id(dev)
+        key = f'{prefix}_dev{dev_idx}_ctx{ctx_id:x}_{mode_tag}_{digest}'
+        with _CONTINUUM_MOD_LOCK:
+            wrapped = _CONTINUUM_MOD_CACHE.get(key)
+            if wrapped is None:
+                # Keep strict IEEE arithmetic by default unless FP32 fast_math=True is explicitly requested
+                mod = NvrtcModule(
+                    norm_source,
+                    f'{prefix}_{mode_tag}_{digest}',
+                    extra_opts=opts,
+                    use_cache=True,
+                )
+                for kn in kernel_names:
+                    mod.func(kn)
+                wrapped = _DeviceBoundModule(mod, dev)
+                _CONTINUUM_MOD_CACHE[key] = wrapped
+    return wrapped
 
 
 def _build_continuum_preamble(world: ComposableSDFWorld, use_fp64: bool) -> tuple[str, list[float]]:
@@ -4658,6 +4728,600 @@ extern "C" __global__ void soft_tet_kelvin_damping_kernel(
     }
 }
 
+__device__ __forceinline__ bool _vbd_solve_sym3x3(
+    real_t a00, real_t a01, real_t a02,
+    real_t a11, real_t a12, real_t a22,
+    const real_t g[3], real_t dx[3]
+) {
+    real_t d0 = a00;
+    if (!(d0 > EPS_PIVOT) || !r_isfinite(d0)) return false;
+    real_t l10 = a01 / d0;
+    real_t l20 = a02 / d0;
+    real_t d1 = a11 - l10 * a01;
+    if (!(d1 > EPS_PIVOT) || !r_isfinite(d1)) return false;
+    real_t l21 = (a12 - l20 * a01) / d1;
+    real_t d2 = a22 - l20 * a02 - l21 * l21 * d1;
+    if (!(d2 > EPS_PIVOT) || !r_isfinite(d2)) return false;
+    real_t y0 = -g[0];
+    real_t y1 = -g[1] - l10 * y0;
+    real_t y2 = -g[2] - l20 * y0 - l21 * y1;
+    real_t z2 = y2 / d2;
+    real_t z1 = y1 / d1 - l21 * z2;
+    real_t z0 = y0 / d0 - l10 * z1 - l20 * z2;
+    if (!r_isfinite(z0) || !r_isfinite(z1) || !r_isfinite(z2)) return false;
+    dx[0] = z0; dx[1] = z1; dx[2] = z2;
+    return true;
+}
+
+__device__ __forceinline__ size_t _vbd_smem_align8(size_t off) {
+    return (off + 7u) & ~((size_t)7u);
+}
+
+__device__ __forceinline__ void soft_tet_vbd_predict_one_vertex(
+    int has_pins, int has_ext_f, int has_cheb,
+    real_t dt_sub, real_t gx, real_t gy, real_t gz,
+    real_t damp, real_t max_speed,
+    real_t m_vi, uint8_t pin_flag,
+    const real_t* pin_pos_vo,
+    const real_t* ext_f_vo,
+    real_t* x_prev_vo,
+    real_t* x_tilde_vo,
+    real_t* x_cheb_prev_vo,
+    real_t* x_vo,
+    real_t* v_vo
+) {
+    if (has_pins && pin_flag != 0) {
+        real_t px = pin_pos_vo[0], py = pin_pos_vo[1], pz = pin_pos_vo[2];
+        x_prev_vo[0] = px; x_prev_vo[1] = py; x_prev_vo[2] = pz;
+        x_tilde_vo[0] = px; x_tilde_vo[1] = py; x_tilde_vo[2] = pz;
+        if (has_cheb && x_cheb_prev_vo != nullptr) {
+            x_cheb_prev_vo[0] = px; x_cheb_prev_vo[1] = py; x_cheb_prev_vo[2] = pz;
+        }
+        x_vo[0] = px; x_vo[1] = py; x_vo[2] = pz;
+        v_vo[0] = R(0.0); v_vo[1] = R(0.0); v_vo[2] = R(0.0);
+        return;
+    }
+
+    real_t x0 = x_vo[0], y0 = x_vo[1], z0 = x_vo[2];
+    x_prev_vo[0] = x0; x_prev_vo[1] = y0; x_prev_vo[2] = z0;
+
+    real_t m = r_max(m_vi, EPS_SAFE);
+    real_t inv_m = R(1.0) / m;
+    real_t fx = m * gx + (has_ext_f ? ext_f_vo[0] : R(0.0));
+    real_t fy = m * gy + (has_ext_f ? ext_f_vo[1] : R(0.0));
+    real_t fz = m * gz + (has_ext_f ? ext_f_vo[2] : R(0.0));
+
+    real_t vx = (v_vo[0] + dt_sub * fx * inv_m) * damp;
+    real_t vy = (v_vo[1] + dt_sub * fy * inv_m) * damp;
+    real_t vz = (v_vo[2] + dt_sub * fz * inv_m) * damp;
+    if (max_speed > R(0.0)) {
+        real_t sp2 = vx * vx + vy * vy + vz * vz;
+        if (sp2 > max_speed * max_speed) {
+            real_t sc = max_speed / r_sqrt(sp2);
+            vx *= sc; vy *= sc; vz *= sc;
+        }
+    }
+    real_t tx = x0 + dt_sub * vx;
+    real_t ty = y0 + dt_sub * vy;
+    real_t tz = z0 + dt_sub * vz;
+    x_tilde_vo[0] = tx; x_tilde_vo[1] = ty; x_tilde_vo[2] = tz;
+    x_vo[0] = tx; x_vo[1] = ty; x_vo[2] = tz;
+    if (has_cheb && x_cheb_prev_vo != nullptr) {
+        x_cheb_prev_vo[0] = tx; x_cheb_prev_vo[1] = ty; x_cheb_prev_vo[2] = tz;
+    }
+}
+
+__device__ __forceinline__ void soft_tet_vbd_solve_one_vertex(
+    int vi,
+    real_t m_vi,
+    const real_t* yi_vo,
+    const real_t* xpi_vo,
+    real_t mu, real_t lam_snh, real_t alpha_snh,
+    real_t kelvin_beta, real_t dt_sub,
+    real_t sdf_k, real_t sdf_c, real_t sdf_mu, real_t vertex_radius,
+    const int* __restrict__ v2t_ptr,
+    const int* __restrict__ v2t_tet,
+    const int* __restrict__ v2t_loc,
+    const int* __restrict__ tets,
+    const real_t* __restrict__ Bm,
+    const real_t* __restrict__ V0,
+    const real_t* __restrict__ sdf_buf,
+    const real_t* __restrict__ xp_env,
+    real_t* x_env
+) {
+    int off = vi * 3;
+    real_t xi[3] = {x_env[off + 0], x_env[off + 1], x_env[off + 2]};
+    real_t yi[3] = {yi_vo[0], yi_vo[1], yi_vo[2]};
+    real_t xpi[3] = {xpi_vo[0], xpi_vo[1], xpi_vo[2]};
+
+    real_t inv_dt = R(1.0) / r_max(dt_sub, R(1e-12));
+    real_t inv_h2 = inv_dt * inv_dt;
+    real_t w_m = r_max(m_vi, EPS_SAFE) * inv_h2;
+
+    real_t g[3] = {w_m * (xi[0] - yi[0]), w_m * (xi[1] - yi[1]), w_m * (xi[2] - yi[2])};
+    real_t H00 = w_m, H01 = R(0.0), H02 = R(0.0);
+    real_t H11 = w_m, H12 = R(0.0), H22 = w_m;
+
+    real_t kd_inv_dt = (kelvin_beta > R(0.0)) ? (kelvin_beta * inv_dt) : R(0.0);
+    real_t h_scale = R(1.0) + kd_inv_dt;
+
+    int ps = v2t_ptr[vi];
+    int pe = v2t_ptr[vi + 1];
+    for (int idx_e = ps; idx_e < pe; ++idx_e) {
+        int t = v2t_tet[idx_e];
+        int loc = v2t_loc[idx_e];
+        int i0 = tets[t * 4 + 0];
+        int i1 = tets[t * 4 + 1];
+        int i2 = tets[t * 4 + 2];
+        int i3 = tets[t * 4 + 3];
+        const real_t* x0 = x_env + i0 * 3;
+        const real_t* x1 = x_env + i1 * 3;
+        const real_t* x2 = x_env + i2 * 3;
+        const real_t* x3 = x_env + i3 * 3;
+
+        real_t Ds[9];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            Ds[r * 3 + 0] = x1[r] - x0[r];
+            Ds[r * 3 + 1] = x2[r] - x0[r];
+            Ds[r * 3 + 2] = x3[r] - x0[r];
+        }
+        const real_t* Bmt = Bm + t * 9;
+        real_t F[9];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                F[r * 3 + c] = Ds[r * 3 + 0] * Bmt[0 * 3 + c]
+                             + Ds[r * 3 + 1] * Bmt[1 * 3 + c]
+                             + Ds[r * 3 + 2] * Bmt[2 * 3 + c];
+            }
+        }
+        real_t f0[3] = {F[0], F[3], F[6]};
+        real_t f1[3] = {F[1], F[4], F[7]};
+        real_t f2[3] = {F[2], F[5], F[8]};
+        real_t c0[3], c1[3], c2[3];
+        cross3(f1, f2, c0);
+        cross3(f2, f0, c1);
+        cross3(f0, f1, c2);
+        real_t J = dot3(f0, c0);
+        real_t jc = lam_snh * (J - alpha_snh);
+
+        real_t gk[3];
+        if (loc == 0) {
+            gk[0] = -(Bmt[0] + Bmt[3] + Bmt[6]);
+            gk[1] = -(Bmt[1] + Bmt[4] + Bmt[7]);
+            gk[2] = -(Bmt[2] + Bmt[5] + Bmt[8]);
+        } else {
+            int rb = (loc - 1) * 3;
+            gk[0] = Bmt[rb + 0];
+            gk[1] = Bmt[rb + 1];
+            gk[2] = Bmt[rb + 2];
+        }
+
+        real_t vol = V0[t];
+        real_t ck[3] = {
+            c0[0] * gk[0] + c1[0] * gk[1] + c2[0] * gk[2],
+            c0[1] * gk[0] + c1[1] * gk[1] + c2[1] * gk[2],
+            c0[2] * gk[0] + c1[2] * gk[1] + c2[2] * gk[2],
+        };
+        real_t Fgk[3] = {
+            F[0] * gk[0] + F[1] * gk[1] + F[2] * gk[2],
+            F[3] * gk[0] + F[4] * gk[1] + F[5] * gk[2],
+            F[6] * gk[0] + F[7] * gk[1] + F[8] * gk[2],
+        };
+        g[0] += vol * (mu * Fgk[0] + jc * ck[0]);
+        g[1] += vol * (mu * Fgk[1] + jc * ck[1]);
+        g[2] += vol * (mu * Fgk[2] + jc * ck[2]);
+
+        if (kd_inv_dt > R(0.0)) {
+            const real_t* xp0 = xp_env + i0 * 3;
+            const real_t* xp1 = xp_env + i1 * 3;
+            const real_t* xp2 = xp_env + i2 * 3;
+            const real_t* xp3 = xp_env + i3 * 3;
+            real_t Dsp[9], Fp[9];
+            #pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                Dsp[r * 3 + 0] = xp1[r] - xp0[r];
+                Dsp[r * 3 + 1] = xp2[r] - xp0[r];
+                Dsp[r * 3 + 2] = xp3[r] - xp0[r];
+            }
+            #pragma unroll
+            for (int r = 0; r < 3; ++r) {
+                #pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    Fp[r * 3 + c] = Dsp[r * 3 + 0] * Bmt[0 * 3 + c]
+                                  + Dsp[r * 3 + 1] * Bmt[1 * 3 + c]
+                                  + Dsp[r * 3 + 2] * Bmt[2 * 3 + c];
+                }
+            }
+            real_t fp0[3] = {Fp[0], Fp[3], Fp[6]};
+            real_t fp1[3] = {Fp[1], Fp[4], Fp[7]};
+            real_t fp2[3] = {Fp[2], Fp[5], Fp[8]};
+            real_t cp0[3];
+            cross3(fp1, fp2, cp0);
+            real_t Jp = dot3(fp0, cp0);
+            real_t Fpgk[3] = {
+                Fp[0] * gk[0] + Fp[1] * gk[1] + Fp[2] * gk[2],
+                Fp[3] * gk[0] + Fp[4] * gk[1] + Fp[5] * gk[2],
+                Fp[6] * gk[0] + Fp[7] * gk[1] + Fp[8] * gk[2],
+            };
+            real_t kd_w = vol * kd_inv_dt;
+            real_t dJ_d = lam_snh * (J - Jp);
+            g[0] += kd_w * (mu * (Fgk[0] - Fpgk[0]) + dJ_d * ck[0]);
+            g[1] += kd_w * (mu * (Fgk[1] - Fpgk[1]) + dJ_d * ck[1]);
+            g[2] += kd_w * (mu * (Fgk[2] - Fpgk[2]) + dJ_d * ck[2]);
+        }
+
+        real_t gk2 = dot3(gk, gk);
+        real_t ed = vol * h_scale * mu * gk2;
+        real_t lv = vol * h_scale * lam_snh;
+        H00 += ed + lv * ck[0] * ck[0];
+        H11 += ed + lv * ck[1] * ck[1];
+        H22 += ed + lv * ck[2] * ck[2];
+        H01 += lv * ck[0] * ck[1];
+        H02 += lv * ck[0] * ck[2];
+        H12 += lv * ck[1] * ck[2];
+    }
+
+    SdfHit hit = sdf_world_query(xi[0], xi[1], xi[2], sdf_buf);
+    bool in_contact = (hit.phi < vertex_radius) && (sdf_k > R(0.0));
+    if (in_contact) {
+        real_t d = vertex_radius - hit.phi;
+        real_t* n = hit.normal;
+        real_t kc = sdf_k;
+        g[0] -= kc * d * n[0];
+        g[1] -= kc * d * n[1];
+        g[2] -= kc * d * n[2];
+
+        real_t u[3] = {xi[0] - xpi[0], xi[1] - xpi[1], xi[2] - xpi[2]};
+        real_t un = dot3(u, n);
+        real_t kd_c = (sdf_c > R(0.0)) ? (sdf_c * inv_dt) : R(0.0);
+        if (kd_c > R(0.0)) {
+            g[0] += kd_c * un * n[0];
+            g[1] += kd_c * un * n[1];
+            g[2] += kd_c * un * n[2];
+        }
+        real_t hn = kc + kd_c;
+        H00 += hn * n[0] * n[0];
+        H11 += hn * n[1] * n[1];
+        H22 += hn * n[2] * n[2];
+        H01 += hn * n[0] * n[1];
+        H02 += hn * n[0] * n[2];
+        H12 += hn * n[1] * n[2];
+
+        if (sdf_mu > R(0.0)) {
+            real_t uT[3] = {u[0] - un * n[0], u[1] - un * n[1], u[2] - un * n[2]};
+            real_t s2 = dot3(uT, uT);
+            real_t eps_v = dt_sub * R(1e-3);
+            real_t eps2 = eps_v * eps_v;
+            real_t denom2 = s2 + eps2;
+            real_t denom = r_sqrt(denom2);
+            real_t kf = (sdf_mu * kc * d) / denom;
+            real_t kf_tan = (kf * R(0.999)) / denom2;
+            g[0] += kf * uT[0];
+            g[1] += kf * uT[1];
+            g[2] += kf * uT[2];
+            H00 += kf * (R(1.0) - n[0] * n[0]) - kf_tan * uT[0] * uT[0];
+            H11 += kf * (R(1.0) - n[1] * n[1]) - kf_tan * uT[1] * uT[1];
+            H22 += kf * (R(1.0) - n[2] * n[2]) - kf_tan * uT[2] * uT[2];
+            H01 -= kf * n[0] * n[1] + kf_tan * uT[0] * uT[1];
+            H02 -= kf * n[0] * n[2] + kf_tan * uT[0] * uT[2];
+            H12 -= kf * n[1] * n[2] + kf_tan * uT[1] * uT[2];
+        }
+    }
+
+    real_t dx[3];
+    if (_vbd_solve_sym3x3(H00, H01, H02, H11, H12, H22, g, dx)) {
+        x_env[off + 0] = xi[0] + dx[0];
+        x_env[off + 1] = xi[1] + dx[1];
+        x_env[off + 2] = xi[2] + dx[2];
+    }
+}
+
+__device__ __forceinline__ void soft_tet_vbd_cheb_one_vertex(
+    real_t omega, real_t vertex_radius, real_t sdf_k,
+    const real_t* __restrict__ sdf_buf,
+    const real_t* xk_vo,
+    real_t* xkm1_vo,
+    real_t* x_vo
+) {
+    real_t gx = x_vo[0], gy = x_vo[1], gz = x_vo[2];
+    real_t xk0 = xk_vo[0], xk1 = xk_vo[1], xk2 = xk_vo[2];
+    real_t km0 = xkm1_vo[0], km1 = xkm1_vo[1], km2 = xkm1_vo[2];
+    if (sdf_k > R(0.0)) {
+        SdfHit hit = sdf_world_query(gx, gy, gz, sdf_buf);
+        if (hit.phi < vertex_radius) {
+            xkm1_vo[0] = gx; xkm1_vo[1] = gy; xkm1_vo[2] = gz;
+            return;
+        }
+    }
+    xkm1_vo[0] = xk0; xkm1_vo[1] = xk1; xkm1_vo[2] = xk2;
+    x_vo[0] = km0 + omega * (gx - km0);
+    x_vo[1] = km1 + omega * (gy - km1);
+    x_vo[2] = km2 + omega * (gz - km2);
+}
+
+__device__ __forceinline__ void soft_tet_vbd_finalize_one_vertex(
+    int has_pins, uint8_t pin_flag,
+    real_t inv_dt, real_t max_speed,
+    const real_t* pin_pos_vo,
+    const real_t* x_prev_vo,
+    real_t* x_vo,
+    real_t* v_vo
+) {
+    if (has_pins && pin_flag != 0) {
+        x_vo[0] = pin_pos_vo[0];
+        x_vo[1] = pin_pos_vo[1];
+        x_vo[2] = pin_pos_vo[2];
+        v_vo[0] = R(0.0);
+        v_vo[1] = R(0.0);
+        v_vo[2] = R(0.0);
+        return;
+    }
+    real_t vx = (x_vo[0] - x_prev_vo[0]) * inv_dt;
+    real_t vy = (x_vo[1] - x_prev_vo[1]) * inv_dt;
+    real_t vz = (x_vo[2] - x_prev_vo[2]) * inv_dt;
+    if (max_speed > R(0.0)) {
+        real_t sp2 = vx * vx + vy * vy + vz * vz;
+        if (sp2 > max_speed * max_speed) {
+            real_t sc = max_speed / r_sqrt(sp2);
+            vx *= sc; vy *= sc; vz *= sc;
+        }
+    }
+    v_vo[0] = vx; v_vo[1] = vy; v_vo[2] = vz;
+}
+
+extern "C" __global__ void soft_tet_vbd_predict_kernel(
+    int B, int V,
+    real_t dt_sub, real_t gx, real_t gy, real_t gz,
+    real_t rayleigh_alpha, real_t max_speed,
+    int has_pins, int has_ext_f,
+    const real_t* __restrict__ m_v,
+    const uint8_t* __restrict__ pin_mask,
+    const real_t* __restrict__ pin_pos,
+    const real_t* __restrict__ ext_f,
+    real_t* __restrict__ x_prev,
+    real_t* __restrict__ x_tilde,
+    real_t* __restrict__ x_cheb_prev,
+    real_t* __restrict__ x,
+    real_t* __restrict__ v
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * V) return;
+    int off = idx * 3;
+    int vi = idx - (idx / V) * V;
+    real_t damp = R(1.0) / (R(1.0) + rayleigh_alpha * dt_sub);
+    uint8_t pf = has_pins ? pin_mask[idx] : 0;
+    soft_tet_vbd_predict_one_vertex(
+        has_pins, has_ext_f, (x_cheb_prev != nullptr) ? 1 : 0,
+        dt_sub, gx, gy, gz, damp, max_speed,
+        m_v[vi], pf,
+        has_pins ? (pin_pos + off) : nullptr,
+        has_ext_f ? (ext_f + off) : nullptr,
+        x_prev + off, x_tilde + off,
+        (x_cheb_prev != nullptr) ? (x_cheb_prev + off) : nullptr,
+        x + off, v + off
+    );
+}
+
+extern "C" __global__ void soft_tet_vbd_color_kernel(
+    int B, int V, int color_start, int color_count,
+    real_t mu, real_t lam_snh, real_t alpha_snh,
+    real_t kelvin_beta, real_t dt_sub,
+    real_t sdf_k, real_t sdf_c, real_t sdf_mu, real_t vertex_radius,
+    int has_pins,
+    const int* __restrict__ color_ids,
+    const int* __restrict__ v2t_ptr,
+    const int* __restrict__ v2t_tet,
+    const int* __restrict__ v2t_loc,
+    const int* __restrict__ tets,
+    const real_t* __restrict__ Bm,
+    const real_t* __restrict__ V0,
+    const real_t* __restrict__ m_v,
+    const uint8_t* __restrict__ pin_mask,
+    const real_t* __restrict__ sdf_buf,
+    const real_t* __restrict__ x_prev,
+    const real_t* __restrict__ x_tilde,
+    real_t* __restrict__ x
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= B * color_count) return;
+    int e = tid / color_count;
+    int li = tid - e * color_count;
+    int vi = color_ids[color_start + li];
+    int base = e * V;
+    if (has_pins && pin_mask[base + vi] != 0) return;
+
+    int off = (base + vi) * 3;
+    soft_tet_vbd_solve_one_vertex(
+        vi, m_v[vi], x_tilde + off, x_prev + off,
+        mu, lam_snh, alpha_snh, kelvin_beta, dt_sub,
+        sdf_k, sdf_c, sdf_mu, vertex_radius,
+        v2t_ptr, v2t_tet, v2t_loc, tets, Bm, V0, sdf_buf,
+        x_prev + base * 3, x + base * 3
+    );
+}
+
+extern "C" __global__ void soft_tet_vbd_cheb_kernel(
+    int B, int V, real_t omega, real_t vertex_radius, real_t sdf_k,
+    int has_pins,
+    const uint8_t* __restrict__ pin_mask,
+    const real_t* __restrict__ sdf_buf,
+    const real_t* __restrict__ x_k,
+    real_t* __restrict__ x_km1,
+    real_t* __restrict__ x
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * V) return;
+    int off = idx * 3;
+    if (has_pins && pin_mask[idx] != 0) return;
+    soft_tet_vbd_cheb_one_vertex(
+        omega, vertex_radius, sdf_k, sdf_buf,
+        x_k + off, x_km1 + off, x + off
+    );
+}
+
+extern "C" __global__ void soft_tet_vbd_fused_mega_kernel(
+    int B, int V, int n_colors,
+    int n_sub, int vbd_iters,
+    int has_pins, int has_ext_f, int use_cheb,
+    real_t dt_sub, real_t gx, real_t gy, real_t gz,
+    real_t rayleigh_alpha, real_t max_speed,
+    real_t mu, real_t lam_snh, real_t alpha_snh, real_t kelvin_beta,
+    real_t sdf_k, real_t sdf_c, real_t sdf_mu, real_t vertex_radius,
+    double vbd_cheb_rho,
+    const int* __restrict__ v_color_offsets,
+    const int* __restrict__ v_color_ids,
+    const int* __restrict__ v2t_ptr,
+    const int* __restrict__ v2t_tet,
+    const int* __restrict__ v2t_loc,
+    const int* __restrict__ tets,
+    const real_t* __restrict__ Bm,
+    const real_t* __restrict__ V0,
+    const real_t* __restrict__ m_v,
+    const uint8_t* __restrict__ pin_mask,
+    const real_t* __restrict__ pin_pos,
+    const real_t* __restrict__ ext_f,
+    const real_t* __restrict__ sdf_buf,
+    real_t* __restrict__ x_prev_glb,
+    real_t* __restrict__ x_tilde_glb,
+    real_t* __restrict__ x_cheb_glb,
+    real_t* __restrict__ x,
+    real_t* __restrict__ v
+) {
+    int e = blockIdx.x;
+    if (e >= B) return;
+    int tid = threadIdx.x;
+    int bd = blockDim.x;
+
+    extern __shared__ unsigned char smem_raw[];
+    size_t off_b = 0;
+    real_t* s_x = (real_t*)(smem_raw + off_b);      off_b = _vbd_smem_align8(off_b + (size_t)(3 * V) * sizeof(real_t));
+    real_t* s_xp = (real_t*)(smem_raw + off_b);     off_b = _vbd_smem_align8(off_b + (size_t)(3 * V) * sizeof(real_t));
+    real_t* s_xtilde = (real_t*)(smem_raw + off_b); off_b = _vbd_smem_align8(off_b + (size_t)(3 * V) * sizeof(real_t));
+    real_t* s_v = (real_t*)(smem_raw + off_b);      off_b = _vbd_smem_align8(off_b + (size_t)(3 * V) * sizeof(real_t));
+    real_t* s_mv = (real_t*)(smem_raw + off_b);     off_b = _vbd_smem_align8(off_b + (size_t)V * sizeof(real_t));
+    real_t* s_xk = nullptr;
+    real_t* s_xkm1 = nullptr;
+    if (use_cheb) {
+        s_xk = (real_t*)(smem_raw + off_b);   off_b = _vbd_smem_align8(off_b + (size_t)(3 * V) * sizeof(real_t));
+        s_xkm1 = (real_t*)(smem_raw + off_b); off_b = _vbd_smem_align8(off_b + (size_t)(3 * V) * sizeof(real_t));
+    }
+    uint8_t* s_pin_mask = nullptr;
+    if (has_pins) {
+        s_pin_mask = (uint8_t*)(smem_raw + off_b); off_b = _vbd_smem_align8(off_b + (size_t)V);
+    }
+
+    int base_v = e * V;
+    int base_v3 = base_v * 3;
+    real_t* x_env = x + base_v3;
+    real_t* v_env = v + base_v3;
+    real_t* xp_glb_env = x_prev_glb + base_v3;
+    real_t* xtilde_glb_env = x_tilde_glb + base_v3;
+    real_t* xcheb_glb_env = (use_cheb && x_cheb_glb != nullptr) ? (x_cheb_glb + base_v3) : nullptr;
+    const real_t* pin_pos_env = has_pins ? (pin_pos + base_v3) : nullptr;
+    const real_t* ext_f_env = has_ext_f ? (ext_f + base_v3) : nullptr;
+
+    for (int i = tid; i < 3 * V; i += bd) {
+        s_x[i] = x_env[i];
+        s_v[i] = v_env[i];
+    }
+    for (int i = tid; i < V; i += bd) {
+        s_mv[i] = m_v[i];
+        if (has_pins) s_pin_mask[i] = pin_mask[base_v + i];
+    }
+    __syncthreads();
+
+    real_t damp = R(1.0) / (R(1.0) + rayleigh_alpha * dt_sub);
+    real_t inv_dt = R(1.0) / r_max(dt_sub, R(1e-12));
+    double rho2_d = __dmul_rn(vbd_cheb_rho, vbd_cheb_rho);
+
+    for (int sub = 0; sub < n_sub; ++sub) {
+        for (int vi = tid; vi < V; vi += bd) {
+            int vo = vi * 3;
+            uint8_t pf = has_pins ? s_pin_mask[vi] : 0;
+            soft_tet_vbd_predict_one_vertex(
+                has_pins, has_ext_f, use_cheb,
+                dt_sub, gx, gy, gz, damp, max_speed,
+                s_mv[vi], pf,
+                has_pins ? (pin_pos_env + vo) : nullptr,
+                has_ext_f ? (ext_f_env + vo) : nullptr,
+                s_xp + vo, s_xtilde + vo,
+                use_cheb ? (s_xkm1 + vo) : nullptr,
+                s_x + vo, s_v + vo
+            );
+        }
+        __syncthreads();
+
+        double omega_d = 1.0;
+        for (int it = 0; it < vbd_iters; ++it) {
+            real_t omega_cheb = R(1.0);
+            if (use_cheb) {
+                if (it == 0) omega_d = 1.0;
+                else if (it == 1) omega_d = __ddiv_rn(2.0, __dsub_rn(2.0, rho2_d));
+                else omega_d = __ddiv_rn(4.0, __dsub_rn(4.0, __dmul_rn(rho2_d, omega_d)));
+                omega_cheb = (real_t)omega_d;
+                if (it > 0) {
+                    for (int i = tid; i < 3 * V; i += bd) s_xk[i] = s_x[i];
+                    __syncthreads();
+                }
+            }
+
+            for (int c = 0; c < n_colors; ++c) {
+                int c0 = v_color_offsets[c];
+                int c1 = v_color_offsets[c + 1];
+                for (int idx = c0 + tid; idx < c1; idx += bd) {
+                    int vi = v_color_ids[idx];
+                    if (has_pins && s_pin_mask[vi] != 0) continue;
+                    int vo = vi * 3;
+                    soft_tet_vbd_solve_one_vertex(
+                        vi, s_mv[vi], s_xtilde + vo, s_xp + vo,
+                        mu, lam_snh, alpha_snh, kelvin_beta, dt_sub,
+                        sdf_k, sdf_c, sdf_mu, vertex_radius,
+                        v2t_ptr, v2t_tet, v2t_loc, tets, Bm, V0, sdf_buf,
+                        s_xp, s_x
+                    );
+                }
+                __syncthreads();
+            }
+
+            if (use_cheb && it > 0) {
+                for (int vi = tid; vi < V; vi += bd) {
+                    if (has_pins && s_pin_mask[vi] != 0) continue;
+                    int vo = vi * 3;
+                    soft_tet_vbd_cheb_one_vertex(
+                        omega_cheb, vertex_radius, sdf_k, sdf_buf,
+                        s_xk + vo, s_xkm1 + vo, s_x + vo
+                    );
+                }
+                __syncthreads();
+            }
+        }
+
+        for (int vi = tid; vi < V; vi += bd) {
+            int vo = vi * 3;
+            uint8_t pf = has_pins ? s_pin_mask[vi] : 0;
+            soft_tet_vbd_finalize_one_vertex(
+                has_pins, pf, inv_dt, max_speed,
+                has_pins ? (pin_pos_env + vo) : nullptr,
+                s_xp + vo, s_x + vo, s_v + vo
+            );
+        }
+        __syncthreads();
+    }
+
+    for (int i = tid; i < 3 * V; i += bd) {
+        x_env[i] = s_x[i];
+        v_env[i] = s_v[i];
+        xp_glb_env[i] = s_xp[i];
+        xtilde_glb_env[i] = s_xtilde[i];
+        if (xcheb_glb_env != nullptr) {
+            xcheb_glb_env[i] = s_xkm1[i];
+        }
+    }
+}
+
 extern "C" __global__ void soft_tet_attachment_kernel(
     int B, int V, int N_b, int N_att_bodies, int N_att,
     int mode, int n_sweeps,
@@ -8523,6 +9187,74 @@ def _build_exclusion_csr(
     return torch.tensor(offsets, dtype=torch.int32), torch.tensor(ids, dtype=torch.int32)
 
 
+def _color_vertices_and_v2t_csr(
+    tets: torch.Tensor,
+    num_verts: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]], torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build Welsh-Powell greedy vertex coloring and CSR vertex->tet adjacency for VBD."""
+    V = int(num_verts)
+    t_cpu = tets.detach().to(device='cpu', dtype=torch.int64).tolist()
+    nbrs: list[set[int]] = [set() for _ in range(V)]
+    inc: list[list[tuple[int, int]]] = [[] for _ in range(V)]
+    for tid, (i0, i1, i2, i3) in enumerate(t_cpu):
+        vs = (i0, i1, i2, i3)
+        for loc, va in enumerate(vs):
+            inc[va].append((tid, loc))
+            for vb in vs:
+                if vb != va:
+                    nbrs[va].add(vb)
+
+    # Descending degree order (Welsh-Powell) minimizes color count
+    order = sorted(range(V), key=lambda u: len(nbrs[u]), reverse=True)
+    colors = [-1] * V
+    buckets: list[list[int]] = []
+    for u in order:
+        used = 0
+        for nb in nbrs[u]:
+            c = colors[nb]
+            if c >= 0:
+                used |= (1 << c)
+        lsb = (used + 1) & ~used
+        cu = lsb.bit_length() - 1
+        colors[u] = cu
+        while len(buckets) <= cu:
+            buckets.append([])
+        buckets[cu].append(u)
+
+    c_offsets = [0]
+    c_ids: list[int] = []
+    c_ranges: list[tuple[int, int]] = []
+    for grp in buckets:
+        if not grp:
+            continue
+        grp.sort()
+        st = len(c_ids)
+        c_ids.extend(grp)
+        c_offsets.append(len(c_ids))
+        c_ranges.append((st, len(grp)))
+
+    v2t_ptr = [0]
+    v2t_tet: list[int] = []
+    v2t_loc: list[int] = []
+    for v in range(V):
+        for tid, loc in inc[v]:
+            v2t_tet.append(tid)
+            v2t_loc.append(loc)
+        v2t_ptr.append(len(v2t_tet))
+    if not v2t_tet:
+        v2t_tet = [0]
+        v2t_loc = [0]
+
+    return (
+        torch.tensor(c_offsets, dtype=torch.int32),
+        torch.tensor(c_ids, dtype=torch.int32),
+        c_ranges,
+        torch.tensor(v2t_ptr, dtype=torch.int32),
+        torch.tensor(v2t_tet, dtype=torch.int32),
+        torch.tensor(v2t_loc, dtype=torch.int32),
+    )
+
+
 def _prepare_rigid_step_inputs(
     B: int,
     device: torch.device,
@@ -8984,9 +9716,13 @@ class SoftTetGpuSolver:
         integrator: str = 'explicit',
         xpbd_iters: int = 8,
         xpbd_omega: float = 0.5,
+        vbd_iters: int = 10,
+        vbd_chebyshev_rho: float = 0.0,
         enable_self_collision: bool = False,
         volumetric_mode: str = 'auto',
         use_fused_megakernel: bool = True,
+        use_cuda_graph: bool = False,
+        fast_math: bool = False,
     ):
         if not is_gpu_nvrtc_available():
             raise RuntimeError('CUDA GPU + NVRTC runtime required for SoftTetGpuSolver')
@@ -8994,10 +9730,14 @@ class SoftTetGpuSolver:
             raise ValueError(f'dtype must be float32 or float64, got {dtype}')
         if not (-0.99 < float(poisson_ratio) < 0.499):
             raise ValueError(f'poisson_ratio must lie in (-0.99, 0.499), got {poisson_ratio}')
-        if integrator not in ('explicit', 'xpbd'):
-            raise ValueError(f"integrator must be 'explicit' or 'xpbd', got {integrator!r}")
+        if integrator not in ('explicit', 'xpbd', 'vbd'):
+            raise ValueError(f"integrator must be 'explicit', 'xpbd', or 'vbd', got {integrator!r}")
         if int(xpbd_iters) < 1:
             raise ValueError(f'xpbd_iters must be >= 1, got {xpbd_iters}')
+        if int(vbd_iters) < 1:
+            raise ValueError(f'vbd_iters must be >= 1, got {vbd_iters}')
+        if not (0.0 <= float(vbd_chebyshev_rho) < 1.0):
+            raise ValueError(f'vbd_chebyshev_rho must lie in [0, 1), got {vbd_chebyshev_rho}')
         if not (0.0 < float(xpbd_omega) <= 2.0):
             raise ValueError(f'xpbd_omega must lie in (0, 2], got {xpbd_omega}')
         if volumetric_mode not in ('auto', 'anp', 'element'):
@@ -9018,9 +9758,15 @@ class SoftTetGpuSolver:
         self.integrator = str(integrator)
         self.xpbd_iters = int(xpbd_iters)
         self.xpbd_omega = float(xpbd_omega)
+        self.vbd_iters = int(vbd_iters)
+        self.vbd_chebyshev_rho = float(vbd_chebyshev_rho)
         self.enable_self_collision = bool(enable_self_collision)
         self.volumetric_mode = str(volumetric_mode)
         self.use_fused_megakernel = bool(use_fused_megakernel)
+        self.use_cuda_graph = bool(use_cuda_graph)
+        self.fast_math = bool(fast_math)
+        self._cuda_graphs: dict[tuple, torch.cuda.CUDAGraph] = {}
+        self._cg_ext_f: torch.Tensor | None = None
 
         self.youngs_modulus = float(youngs_modulus)
         self.poisson_ratio = float(poisson_ratio)
@@ -9109,6 +9855,8 @@ class SoftTetGpuSolver:
         self._pin_pos: torch.Tensor | None = None
 
         self._x_prev: torch.Tensor | None = None
+        self._x_tilde: torch.Tensor | None = None
+        self._x_cheb_prev: torch.Tensor | None = None
         self._x_soa: torch.Tensor | None = None
         self._lam_d: torch.Tensor | None = None
         self._lam_h: torch.Tensor | None = None
@@ -9119,6 +9867,14 @@ class SoftTetGpuSolver:
         self._L_start: torch.Tensor | None = None
         self._soft_tau_ext: torch.Tensor | None = None
         self._sdf_hit_flag: torch.Tensor | None = None
+        self._v_color_offsets: torch.Tensor | None = None
+        self._v_color_ids: torch.Tensor | None = None
+        self._v_color_ranges: list[tuple[int, int]] = []
+        self._v_n_colors: int = 0
+        self._v_max_color_cnt: int = 0
+        self._v2t_ptr: torch.Tensor | None = None
+        self._v2t_tet: torch.Tensor | None = None
+        self._v2t_loc: torch.Tensor | None = None
         if self.integrator == 'xpbd':
             self._x_prev = torch.empty((self.batch, self.V, 3), device=self.device, dtype=self.dtype)
             self._x_soa = torch.empty((3 * self.V, self.batch), device=self.device, dtype=self.dtype)
@@ -9131,6 +9887,20 @@ class SoftTetGpuSolver:
             self._L_start = torch.zeros((self.batch, 6), device=self.device, dtype=self.dtype)
             self._soft_tau_ext = torch.zeros((self.batch, 6), device=self.device, dtype=self.dtype)
             self._sdf_hit_flag = torch.zeros((self.batch,), device=self.device, dtype=torch.int32)
+        elif self.integrator == 'vbd':
+            vc_off, vc_ids, vc_ranges, v2t_ptr, v2t_tet, v2t_loc = _color_vertices_and_v2t_csr(t_i32, self.V)
+            self._v_color_offsets = vc_off.to(device=self.device).contiguous()
+            self._v_color_ids = vc_ids.to(device=self.device).contiguous()
+            self._v_color_ranges = vc_ranges
+            self._v_n_colors = len(vc_ranges)
+            self._v_max_color_cnt = max((cnt for _, cnt in vc_ranges), default=0)
+            self._v2t_ptr = v2t_ptr.to(device=self.device).contiguous()
+            self._v2t_tet = v2t_tet.to(device=self.device).contiguous()
+            self._v2t_loc = v2t_loc.to(device=self.device).contiguous()
+            self._x_prev = torch.empty((self.batch, self.V, 3), device=self.device, dtype=self.dtype)
+            self._x_tilde = torch.empty((self.batch, self.V, 3), device=self.device, dtype=self.dtype)
+            if self.vbd_chebyshev_rho > 0.0:
+                self._x_cheb_prev = torch.empty((self.batch, self.V, 3), device=self.device, dtype=self.dtype)
 
         self._att = _AttachmentManager(self.batch, self.V, self.device, self.dtype)
         self._self_col: _SelfCollisionManager | None = None
@@ -9145,8 +9915,10 @@ class SoftTetGpuSolver:
         self._sdf_buf = torch.tensor(sdf_vals, device=self.device, dtype=self.dtype)
         self._mod = _compile_continuum_module(
             src,
-            'fg_soft_tet_v10_envsoa',
+            'fg_soft_tet_v11_vbdmega',
             use_fp64=use_fp64,
+            fast_math=self.fast_math,
+            device=self.device,
             kernel_names=(
                 'soft_tet_clear_forces_kernel',
                 'soft_tet_neohookean_forces_kernel',
@@ -9163,6 +9935,10 @@ class SoftTetGpuSolver:
                 'soft_tet_anp_scatter_kernel',
                 'soft_tet_xpbd_finalize_kernel',
                 'soft_tet_kelvin_damping_kernel',
+                'soft_tet_vbd_predict_kernel',
+                'soft_tet_vbd_color_kernel',
+                'soft_tet_vbd_cheb_kernel',
+                'soft_tet_vbd_fused_mega_kernel',
                 'soft_tet_attachment_kernel',
                 'continuum_xpbd_sdf_contact_kernel',
                 'continuum_xpbd_surface_vf_kernel',
@@ -9268,12 +10044,17 @@ class SoftTetGpuSolver:
             pm = self._pin_mask.bool()[..., None] & m
             self.x.copy_(torch.where(pm, self._pin_pos, self.x))
 
+    def close(self) -> None:
+        """Release cached CUDA Graphs."""
+        self._cuda_graphs.clear()
+
     def set_pins(
         self,
         pin_mask: torch.Tensor | None,
         pin_pos: torch.Tensor | None = None,
     ) -> None:
         """Pin selected vertices (`[V]` or `[B, V]` bool/uint8) to `pin_pos` (or current/rest `x`)."""
+        self._cuda_graphs.clear()
         if pin_mask is None:
             self._pin_mask = None
             self._pin_pos = None
@@ -9452,13 +10233,11 @@ class SoftTetGpuSolver:
         attachment_wrench_out: torch.Tensor | None = None,
         enable_surface_contact: bool = True,
     ) -> torch.Tensor | None:
-        """Advance 3D Stable Neo-Hookean FEM state by ``dt`` using explicit or XPBD substeps."""
+        """Advance 3D Stable Neo-Hookean FEM state by ``dt`` using explicit, XPBD, or VBD substeps."""
         dt_tot = float(self.dt if dt is None else dt)
         if dt_tot <= 0.0:
             return None
         n_sub = max(1, int(self.substeps if substeps is None else substeps))
-        dt_sub = dt_tot / float(n_sub)
-        cs = self._c_scalar
 
         ext_f_t: torch.Tensor | None = None
         if ext_forces is not None:
@@ -9477,6 +10256,102 @@ class SoftTetGpuSolver:
             has_att_wrench_out=(attachment_wrench_out is not None),
             body_inv_spatial_inertia=body_inv_spatial_inertia,
         )
+
+        if (
+            self.use_cuda_graph
+            and self.device.type == 'cuda'
+            and body_pack is None
+            and attachment_wrench_out is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            has_pins = 1 if self._pin_mask is not None else 0
+            has_ext = 1 if ext_f_t is not None else 0
+            cg_ext_t: torch.Tensor | None = None
+            if has_ext:
+                if self._cg_ext_f is None:
+                    self._cg_ext_f = torch.empty_like(self.x)
+                self._cg_ext_f.copy_(ext_f_t)
+                cg_ext_t = self._cg_ext_f
+
+            cg_key = (
+                dt_tot, n_sub, self.integrator, self.use_fused_megakernel,
+                self._use_anp, has_pins, has_ext,
+                self.xpbd_iters, self.xpbd_omega, self.vbd_iters, self.vbd_chebyshev_rho,
+                self.mu, self.lam_phys, self.rayleigh_alpha, self.kelvin_beta,
+                self.sdf_k, self.sdf_c, self.sdf_mu, self.vertex_radius, self.max_speed,
+            )
+            graph = self._cuda_graphs.get(cg_key)
+            if graph is None:
+                mutable_tensors = [
+                    t for t in (
+                        self.x, self.v, self._f,
+                        self._x_prev, self._x_tilde, self._x_cheb_prev, self._x_soa,
+                        self._lam_d, self._lam_h, self._lam_anp,
+                        self._anp_vol, self._anp_denom, self._anp_pinc,
+                        self._L_start, self._soft_tau_ext, self._sdf_hit_flag,
+                        self._att.lam_att,
+                    )
+                    if t is not None
+                ]
+                saved = [t.clone() for t in mutable_tensors]
+                try:
+                    warmup_stream = torch.cuda.Stream(device=self.device)
+                    warmup_stream.wait_stream(torch.cuda.current_stream(device=self.device))
+                    with torch.cuda.stream(warmup_stream):
+                        for _ in range(2):
+                            self._step_eager(
+                                dt_tot, n_sub, cg_ext_t, None, box_pack, None, None, None,
+                                body_mu, body_restitution, body_k, body_c,
+                                None, None, enable_surface_contact,
+                            )
+                    torch.cuda.current_stream(device=self.device).wait_stream(warmup_stream)
+                    for t, s in zip(mutable_tensors, saved):
+                        t.copy_(s)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        self._step_eager(
+                            dt_tot, n_sub, cg_ext_t, None, box_pack, None, None, None,
+                            body_mu, body_restitution, body_k, body_c,
+                            None, None, enable_surface_contact,
+                        )
+                    for t, s in zip(mutable_tensors, saved):
+                        t.copy_(s)
+                except Exception:
+                    for t, s in zip(mutable_tensors, saved):
+                        t.copy_(s)
+                    raise
+                if len(self._cuda_graphs) >= 8:
+                    self._cuda_graphs.pop(next(iter(self._cuda_graphs)))
+                self._cuda_graphs[cg_key] = graph
+            graph.replay()
+            return None
+
+        return self._step_eager(
+            dt_tot, n_sub, ext_f_t, body_pack, box_pack, bq_0, binvI_0, binvW6_0,
+            body_mu, body_restitution, body_k, body_c,
+            wrench_out, attachment_wrench_out, enable_surface_contact,
+        )
+
+    def _step_eager(
+        self,
+        dt_tot: float,
+        n_sub: int,
+        ext_f_t: torch.Tensor | None,
+        body_pack,
+        box_pack,
+        bq_0: torch.Tensor | None,
+        binvI_0: torch.Tensor | None,
+        binvW6_0: torch.Tensor | None,
+        body_mu: float,
+        body_restitution: float,
+        body_k: float | None,
+        body_c: float | None,
+        wrench_out: torch.Tensor | None,
+        attachment_wrench_out: torch.Tensor | None,
+        enable_surface_contact: bool,
+    ) -> torch.Tensor | None:
+        dt_sub = dt_tot / float(n_sub)
+        cs = self._c_scalar
 
         total_v = self.batch * self.V
         total_t = self.batch * self.T
@@ -9685,6 +10560,140 @@ class SoftTetGpuSolver:
                 bx_cur, bq_cur, bv_cur, sub_w = self._att.ensure_virtual_bodies(body_pack[0], bq_0, body_pack[1])
         elif attachment_wrench_out is not None:
             attachment_wrench_out.zero_()
+
+        if self.integrator == 'vbd':
+            assert self._x_prev is not None and self._x_tilde is not None
+            assert self._v_color_offsets is not None and self._v_color_ids is not None
+            assert self._v2t_ptr is not None and self._v2t_tet is not None and self._v2t_loc is not None
+            use_cheb = 1 if (self._x_cheb_prev is not None and self.vbd_chebyshev_rho > 0.0) else 0
+            if (
+                self.use_fused_megakernel
+                and self.V <= 128
+                and body_pack is None
+                and self._self_col is None
+                and total_v > 0
+            ):
+                bd = min(256, max(64, ((max(self.V, self._v_max_color_cnt) + 31) // 32) * 32))
+                r_sz = 8 if self.dtype == torch.float64 else 4
+                al8 = lambda n: (n + 7) & ~7
+                smem_bytes = 0
+                smem_bytes = al8(smem_bytes + 3 * self.V * r_sz)  # s_x
+                smem_bytes = al8(smem_bytes + 3 * self.V * r_sz)  # s_xp
+                smem_bytes = al8(smem_bytes + 3 * self.V * r_sz)  # s_xtilde
+                smem_bytes = al8(smem_bytes + 3 * self.V * r_sz)  # s_v
+                smem_bytes = al8(smem_bytes + self.V * r_sz)      # s_mv
+                if use_cheb:
+                    smem_bytes = al8(smem_bytes + 3 * self.V * r_sz)  # s_xk
+                    smem_bytes = al8(smem_bytes + 3 * self.V * r_sz)  # s_xkm1
+                if has_pins:
+                    smem_bytes = al8(smem_bytes + self.V)         # s_pin_mask
+                if smem_bytes <= 46080:
+                    self._mod.launch(
+                        'soft_tet_vbd_fused_mega_kernel',
+                        (self.batch, 1, 1), (bd, 1, 1),
+                        [
+                            ctypes.c_int(self.batch), ctypes.c_int(self.V),
+                            ctypes.c_int(self._v_n_colors),
+                            ctypes.c_int(n_sub), ctypes.c_int(self.vbd_iters),
+                            ctypes.c_int(has_pins), ctypes.c_int(has_ext), ctypes.c_int(use_cheb),
+                            cs(dt_sub), cs(self.gravity[0]), cs(self.gravity[1]), cs(self.gravity[2]),
+                            cs(self.rayleigh_alpha), cs(self.max_speed),
+                            cs(self.mu), cs(self.lam_snh), cs(self.alpha_snh), cs(self.kelvin_beta),
+                            cs(self.sdf_k), cs(self.sdf_c), cs(self.sdf_mu), cs(self.vertex_radius),
+                            ctypes.c_double(self.vbd_chebyshev_rho),
+                            _ptr(self._v_color_offsets), _ptr(self._v_color_ids),
+                            _ptr(self._v2t_ptr), _ptr(self._v2t_tet), _ptr(self._v2t_loc),
+                            _ptr(self.tets), _ptr(self._Bm), _ptr(self.rest_volumes),
+                            _ptr(self.vertex_mass), _ptr(self._pin_mask), _ptr(self._pin_pos),
+                            _ptr(ext_f_t), _ptr(self._sdf_buf),
+                            _ptr(self._x_prev), _ptr(self._x_tilde), _ptr(self._x_cheb_prev),
+                            _ptr(self.x), _ptr(self.v),
+                        ],
+                        shared_mem_bytes=smem_bytes,
+                    )
+                    return wrench
+
+            rho2 = self.vbd_chebyshev_rho * self.vbd_chebyshev_rho
+            for _ in range(n_sub):
+                if total_v > 0:
+                    self._mod.launch(
+                        'soft_tet_vbd_predict_kernel',
+                        (v_blocks, 1, 1), (self.BLOCK_THREADS, 1, 1),
+                        [
+                            ctypes.c_int(self.batch), ctypes.c_int(self.V),
+                            cs(dt_sub), cs(self.gravity[0]), cs(self.gravity[1]), cs(self.gravity[2]),
+                            cs(self.rayleigh_alpha), cs(self.max_speed),
+                            ctypes.c_int(has_pins), ctypes.c_int(has_ext),
+                            _ptr(self.vertex_mass), _ptr(self._pin_mask), _ptr(self._pin_pos),
+                            _ptr(ext_f_t), _ptr(self._x_prev), _ptr(self._x_tilde),
+                            _ptr(self._x_cheb_prev), _ptr(self.x), _ptr(self.v),
+                        ],
+                    )
+                    omega_cheb = 1.0
+                    for it in range(self.vbd_iters):
+                        if use_cheb:
+                            if it == 0:
+                                omega_cheb = 1.0
+                            elif it == 1:
+                                omega_cheb = 2.0 / (2.0 - rho2)
+                            else:
+                                omega_cheb = 4.0 / (4.0 - rho2 * omega_cheb)
+                            if it > 0:
+                                self._f.copy_(self.x)
+                        for c_start, c_cnt in self._v_color_ranges:
+                            c_blocks = (self.batch * c_cnt + self.BLOCK_THREADS - 1) // self.BLOCK_THREADS
+                            self._mod.launch(
+                                'soft_tet_vbd_color_kernel',
+                                (c_blocks, 1, 1), (self.BLOCK_THREADS, 1, 1),
+                                [
+                                    ctypes.c_int(self.batch), ctypes.c_int(self.V),
+                                    ctypes.c_int(c_start), ctypes.c_int(c_cnt),
+                                    cs(self.mu), cs(self.lam_snh), cs(self.alpha_snh),
+                                    cs(self.kelvin_beta), cs(dt_sub),
+                                    cs(self.sdf_k), cs(self.sdf_c), cs(self.sdf_mu), cs(self.vertex_radius),
+                                    ctypes.c_int(has_pins),
+                                    _ptr(self._v_color_ids), _ptr(self._v2t_ptr),
+                                    _ptr(self._v2t_tet), _ptr(self._v2t_loc),
+                                    _ptr(self.tets), _ptr(self._Bm), _ptr(self.rest_volumes),
+                                    _ptr(self.vertex_mass), _ptr(self._pin_mask), _ptr(self._sdf_buf),
+                                    _ptr(self._x_prev), _ptr(self._x_tilde), _ptr(self.x),
+                                ],
+                            )
+                        if use_cheb and it > 0:
+                            self._mod.launch(
+                                'soft_tet_vbd_cheb_kernel',
+                                (v_blocks, 1, 1), (self.BLOCK_THREADS, 1, 1),
+                                [
+                                    ctypes.c_int(self.batch), ctypes.c_int(self.V),
+                                    cs(omega_cheb), cs(self.vertex_radius), cs(self.sdf_k),
+                                    ctypes.c_int(has_pins), _ptr(self._pin_mask),
+                                    _ptr(self._sdf_buf), _ptr(self._f),
+                                    _ptr(self._x_cheb_prev), _ptr(self.x),
+                                ],
+                            )
+                    self._mod.launch(
+                        'soft_tet_xpbd_finalize_kernel',
+                        (v_blocks, 1, 1), (self.BLOCK_THREADS, 1, 1),
+                        [
+                            ctypes.c_int(self.batch), ctypes.c_int(self.V),
+                            cs(dt_sub), cs(self.max_speed), ctypes.c_int(has_pins),
+                            _ptr(self._pin_mask), _ptr(self._pin_pos),
+                            _ptr(self._x_prev), _ptr(self.x), _ptr(self.v),
+                        ],
+                    )
+                if self._self_col is not None:
+                    self._self_col.launch_explicit(
+                        self._mod, cs, self.BLOCK_THREADS, dt_sub, self.sdf_mu,
+                        has_pins, self.vertex_mass, self._pin_mask, self.x, self.v,
+                    )
+                if body_pack is not None and wrench is not None:
+                    bx, bv, br, bm, N_b, N_c, ca, cb, cr, co = body_pack
+                    N_box, bp, bq_box, bh, bo = box_pack
+                    self._launch_couple(
+                        bx, bv, br, bm, N_b, N_c, ca, cb, cr, co, N_box, bp, bq_box, bh, bo,
+                        dt_sub, dt_tot, float(body_mu), float(body_restitution), k_u, c_u, wrench,
+                    )
+            return wrench
 
         if self.integrator == 'explicit':
             for _ in range(n_sub):
@@ -10059,6 +11068,36 @@ class SoftTetGpuSolver:
         p = self.vertex_mass[None, :, None] * self.v
         return torch.linalg.cross(self.x, p, dim=-1).sum(dim=1)
 
+    def compute_vbd_energy(
+        self,
+        dt_sub: float,
+        x_tilde: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute total conservative VBD incremental potential ``[B]`` at current ``self.x``."""
+        dt2 = max(float(dt_sub), 1e-12) ** 2
+        yt = self._x_tilde if x_tilde is None else x_tilde
+        if yt is None:
+            e_in = torch.zeros((self.batch,), device=self.device, dtype=torch.float64)
+        else:
+            diff = (self.x - yt).to(torch.float64)
+            e_in = 0.5 / dt2 * (self.vertex_mass[None, :, None].to(torch.float64) * (diff * diff)).sum(dim=(1, 2))
+        t = self.tets.long()
+        x64 = self.x.to(torch.float64)
+        x0, x1, x2, x3 = x64[:, t[:, 0]], x64[:, t[:, 1]], x64[:, t[:, 2]], x64[:, t[:, 3]]
+        Ds = torch.stack((x1 - x0, x2 - x0, x3 - x0), dim=-1)  # (B, T, 3, 3)
+        Bm = self._Bm.to(torch.float64).reshape(1, self.T, 3, 3)
+        F = Ds @ Bm
+        J = torch.linalg.det(F)
+        f2 = (F * F).sum(dim=(-2, -1))
+        e_elas = (
+            self.rest_volumes[None, :].to(torch.float64)
+            * (0.5 * self.mu * (f2 - 3.0) + 0.5 * self.lam_snh * ((J - self.alpha_snh) ** 2))
+        ).sum(dim=1)
+        q_sdf = self.world.query(x64)
+        pen = (self.vertex_radius - q_sdf.phi).clamp_min(0.0)
+        e_sdf = 0.5 * self.sdf_k * (pen * pen).sum(dim=1)
+        return e_in + e_elas + e_sdf
+
     def check_finite(self) -> bool:
         return bool(torch.isfinite(self.x).all().item() and torch.isfinite(self.v).all().item())
 
@@ -10240,6 +11279,7 @@ class ClothShellGpuSolver:
             src,
             'fg_cloth_v6_rotdel',
             use_fp64=use_fp64,
+            device=self.device,
             kernel_names=(
                 'cloth_clear_forces_kernel',
                 'cloth_edge_forces_kernel',
@@ -11283,6 +12323,7 @@ class MultiSoftContactGpuSolver:
             pre + _CONTINUUM_SHARED_CUDA + _MULTISOFT_CUDA_BODY,
             'fg_multi_soft_v2',
             use_fp64=use_fp64,
+            device=self.device,
             kernel_names=(
                 'multisoft_clear_hash_kernel',
                 'multisoft_insert_tri_hash_kernel',

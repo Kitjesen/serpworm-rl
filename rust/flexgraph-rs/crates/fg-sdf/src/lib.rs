@@ -13,6 +13,7 @@
 
 pub mod bvh;
 pub mod csg;
+pub mod grid_heightfield;
 pub mod material;
 #[cfg(feature = "parry-mesh")]
 pub mod parry_mesh;
@@ -29,6 +30,7 @@ pub use csg::{
     DifferenceSdf, IntersectionSdf, SmoothDifferenceSdf, SmoothIntersectionSdf, SmoothUnionSdf,
     TransformSdf, UnionSdf, WorldSdf,
 };
+pub use grid_heightfield::*;
 pub use material::{
     MaterialLibrary, NormalContactModel, SurfaceMaterial, MAT_ACRYLIC_WALL, MAT_BEKKER_SOFT_SOIL,
     MAT_CARPET, MAT_GRAVEL, MAT_HARD_FLOOR,

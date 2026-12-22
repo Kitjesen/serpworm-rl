@@ -7,7 +7,12 @@ from typing import Any
 import torch
 from torch.nn import functional as F
 
-from flexgraph.engine.integrated_head_v2 import _apply_overhang_gravity_torques
+from flexgraph.engine.integrated_head_v2 import (
+    V2_CASTER_RADIUS_M,
+    V2_OVERHANG_COM_X_M,
+    _apply_overhang_gravity_torques,
+    compute_v2_plate_inertia_diag,
+)
 from serpworm.config import HardwareConfig
 from serpworm.physics.gpu_core import GPUCore, matrix
 from serpworm.physics.pipe_geometry import (
@@ -140,8 +145,8 @@ class V2ThesisEnv:
         # Actuator ranges
         self.ten_neutral = float(self.hw.servo_neutral_deg) * math.pi / 180.0
         self.ten_span = math.radians(64.0)
-        self.ten_lo = math.radians(max(float(self.hw.servo_min_deg) + 4.0, 4.0))
-        self.ten_hi = math.radians(min(float(self.hw.servo_max_deg) - 4.0, 176.0))
+        self.ten_lo = math.radians(max(float(self.hw.servo_min_deg), 4.0))
+        self.ten_hi = math.radians(min(float(self.hw.servo_max_deg), 176.0))
         self.yaw_span = math.radians(float(self.hw.yaw_action_limit_deg))
         self.servo_gain = 1.0 - math.exp(-self.sensor_dt / max(self.hw.servo_filter_tau_s, 1e-4))
         self.servo_slew = self.hw.servo_slew_rad_s * self.sensor_dt
@@ -193,22 +198,46 @@ class V2ThesisEnv:
         c.guides[:, 0] = 0.0
         c.env_dynamics[:, 4] = float(self.hw.tendon_slack_m)
 
-        # Match exact CAD wheel contact bottom (-0.07823 m) with GPUCore 0.018 m wheel radius
-        z_mount = spec.wheel_bot_z_rel_plate_m + 0.018
+        # Match exact CAD wheel contact bottom (-0.07823 m) with calibrated wheel_radius_m (0.0115 m)
+        wheel_r = float(self.hw.wheel_radius_m)
+        z_mount = spec.wheel_bot_z_rel_plate_m + wheel_r
         y_half = spec.wheel_track_half_y_m
         new_mounts = torch.zeros((12, 2, 3), device=self.device, dtype=self.dtype)
         for p in range(11):
-            x_off = -0.0425 if (p % 2 == 0) else 0.0425
-            new_mounts[p, 0] = c.tensor([x_off, +y_half, z_mount])
-            new_mounts[p, 1] = c.tensor([x_off, -y_half, z_mount])
-        z_front = spec.front_caster_bot_z_rel_plate_m + 0.018
+            if p % 2 == 0:
+                new_mounts[p, 0] = c.tensor([-0.0425, +y_half, z_mount])
+                new_mounts[p, 1] = c.tensor([-0.0425, -y_half, z_mount])
+            else:
+                new_mounts[p, 0] = c.tensor([0.0, +y_half, 0.50])
+                new_mounts[p, 1] = c.tensor([0.0, -y_half, 0.50])
+        caster_r = float(spec.manifest.get('front_caster_radius_m', V2_CASTER_RADIUS_M))
+        z_front = spec.front_caster_bot_z_rel_plate_m + caster_r
         casters = spec.front_casters_rel_p11_m
         new_mounts[11, 0] = c.tensor([casters[0][0], casters[0][1], z_front])
         new_mounts[11, 1] = c.tensor([casters[1][0], casters[1][1], z_front])
         c.mounts.copy_(new_mounts)
+        # Canonical 6-segment integrated_head_v2 overrides matching v2_rl_terrain_env & dynamics_v2:
+        c.caster_plate_mask.zero_()
+        c.caster_plate_mask[11] = True
+        c.caster_radius = caster_r
+        radii = torch.full((12,), wheel_r, device=self.device, dtype=self.dtype)
+        radii[11] = caster_r
+        c.plate_wheel_radii = radii
+        c.plate_inertia_per_plate = compute_v2_plate_inertia_diag(
+            c.plate_masses_base[None], c.plate_inertia_diag
+        )[0]
+        com_off = torch.zeros((12, 3), device=self.device, dtype=self.dtype)
+        com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
+        com_off[11, 0] = V2_OVERHANG_COM_X_M[1]
+        c.plate_com_offsets = com_off
+        has_wh = torch.zeros((12,), device=self.device, dtype=torch.bool)
+        has_wh[[0, 2, 4, 6, 8, 10, 11]] = True
+        c.plate_has_wheel = has_wh
         c._mounts_c = c.mounts.contiguous()
         c._anchors_c = c.anchors.contiguous()
         c._guides_c = c.guides.contiguous()
+        if hasattr(c, 'refresh_static_consts'):
+            c.refresh_static_consts()
 
         # Shift rest pose so wheels sit cleanly on z=0 with zero drop shock
         rest_bot_z = float(c.rest[0, 0, 2].item()) + spec.wheel_bot_z_rel_plate_m
@@ -734,7 +763,7 @@ class V2ThesisEnv:
 
             slip_mag = torch.linalg.vector_norm(c.last_slip, dim=-1).mean(dim=(1, 2))
             slip_acc.add_(slip_mag)
-            ten_trq_pair = c.tension.reshape(self.n, 12, 2).mean(dim=-1)
+            ten_trq_pair = c.tension.reshape(self.n, 12, 2).sum(dim=-1)
             ten_p = (ten_trq_pair * self.dq_ten.abs() * 0.0235).sum(dim=-1)
             yaw_p = (c.last_yaw_torque.abs() * self.dq_yaw.abs()).sum(dim=-1)
             power_acc.add_(ten_p + yaw_p)

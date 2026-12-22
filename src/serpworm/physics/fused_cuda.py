@@ -17,7 +17,7 @@ __all__ = ['is_available', 'get_extension']
 
 _EXTENSION = None
 _LOAD_ERROR: Exception | None = None
-_NVRTC_EXT: dict[int, '_NvrtcFusedExtension'] = {}
+_NVRTC_EXT: dict[tuple[int, int], '_NvrtcFusedExtension'] = {}
 
 
 def _check_cuda_tensor(name: str, t: torch.Tensor, exp_dtype: torch.dtype, dev: torch.device) -> None:
@@ -157,7 +157,17 @@ def _extract_fused_physics_nvrtc_source() -> str:
     from serpworm.physics.rom_nvrtc import _NVRTC_PREAMBLE
 
     cu_path = Path(__file__).resolve().parent / 'csrc' / 'fused_physics.cu'
-    lines = cu_path.read_text(encoding='utf-8').splitlines()
+    text = cu_path.read_text(encoding='utf-8')
+    s_tag = '// === FUSED_NVRTC_START ==='
+    e_tag = '// === FUSED_NVRTC_END ==='
+    s_idx = text.find(s_tag)
+    e_idx = text.find(e_tag)
+    if s_idx >= 0 and e_idx > s_idx:
+        s_line_end = text.find('\n', s_idx)
+        body = text[s_line_end + 1 : e_idx].strip('\r\n')
+        return _NVRTC_PREAMBLE + '\n' + body + '\n'
+
+    lines = text.splitlines()
     start_idx = 0
     end_idx = len(lines)
     for i, line in enumerate(lines):
@@ -195,19 +205,29 @@ class _NvrtcFusedExtension:
     ENVS_PER_EXT_BLK = 8
     SEG_THREADS = 64
 
-    def __init__(self) -> None:
+    def __init__(self, device: int | torch.device | None = None) -> None:
         from serpworm.physics.rom_nvrtc import NvrtcModule
 
         src = _extract_fused_physics_nvrtc_source()
         # NEVER pass --use_fast_math for lossless IEEE-754 FP64 mechanics parity!
-        self._mod = NvrtcModule.get_cached(src, 'serpworm_fused_v3_nvrtc', extra_opts=('--std=c++17',))
+        self._mod = NvrtcModule.get_cached(
+            src,
+            'serpworm_fused_v3_nvrtc',
+            extra_opts=('--std=c++17',),
+            device=device,
+        )
         for kname in (
             'external_kernel_v3',
             'segment_solve_kernel_v3_e16',
             'segment_solve_kernel_v3_e8',
             'segment_solve_kernel_v3_e0',
+            'sync_failed_bool_to_u32_kernel',
+            'sync_failed_u32_to_bool_kernel',
         ):
             self._mod.func(kname)
+        self._failed_u32 = torch.zeros(
+            (1,), device=f'cuda:{self._mod.device_index}', dtype=torch.int32
+        )
 
     def advance_steps(
         self,
@@ -286,12 +306,23 @@ class _NvrtcFusedExtension:
         obs_field: torch.Tensor | None = None,
         tendon_rest_base: float = 0.101,
         wheel_radius: float = 0.018,
+        servo_min_rad: float = 0.0,
+        servo_max_rad: float = 3.14159265358979323846,
+        yaw_hard_limit_rad: float = 0.0,
+        per_plate_inertia: bool = False,
+        caster_radius: float = -1.0,
+        has_wheel: torch.Tensor | None = None,
+        servo_neutral_rad: float = 0.0,
+        strip_arc_lengths: torch.Tensor | None = None,
+        plate_com_offsets: torch.Tensor | None = None,
     ) -> None:
         from serpworm.physics.rom_nvrtc import _ptr_val
 
         cnt = int(count)
         if not (1 <= cnt <= 10):
             raise ValueError(f'count={cnt} outside NVRTC kernel MAX_P limit [1, 10]')
+        if int(steps) <= 0:
+            return
         if not isinstance(x, torch.Tensor) or not x.is_cuda:
             raise RuntimeError(f'x must be a CUDA tensor, got {getattr(x, "device", type(x))}')
         dev = x.device
@@ -311,6 +342,10 @@ class _NvrtcFusedExtension:
             if obs_field is None:
                 obs_field = torch.zeros((int(x.size(0)), 16), device=dev, dtype=torch.float64)
                 cache[key_z] = obs_field
+        if failed.dtype not in (torch.bool, torch.int32):
+            raise TypeError(f'failed expected dtype bool or int32, got {failed.dtype}')
+        if failed.numel() < 1:
+            raise ValueError('failed must have numel >= 1')
         for name, tensor, exp_dtype in (
             ('x', x, torch.float64),
             ('v', v, torch.float64),
@@ -325,7 +360,7 @@ class _NvrtcFusedExtension:
             ('last_slip', last_slip, torch.float64),
             ('last_yaw_torque', last_yaw_torque, torch.float64),
             ('last_yaw_cap', last_yaw_cap, torch.float64),
-            ('failed', failed, torch.bool),
+            ('failed', failed, failed.dtype),
             ('wheel_mu', wheel_mu, torch.float64),
             ('mass_scale', mass_scale, torch.float64),
             ('yaw_kp', yaw_kp, torch.float64),
@@ -372,6 +407,27 @@ class _NvrtcFusedExtension:
         S = int(strip_nodes.size(0))
         E = int(strip_nodes.size(1)) - 1
         P = 2 * cnt
+        auto_ppi = (plate_inertia.ndim == 2 and int(plate_inertia.size(0)) == P and int(plate_inertia.size(1)) == 3)
+        ppi_i = 1 if (per_plate_inertia or auto_ppi) else 0
+        min_pi = 3 * P if ppi_i else 3
+        if int(plate_inertia.numel()) < min_pi:
+            raise ValueError(f'plate_inertia too small: expected at least {min_pi} doubles, got {plate_inertia.numel()}')
+        if has_wheel is not None:
+            _check_cuda_tensor('has_wheel', has_wheel, torch.int32, dev)
+            if int(has_wheel.numel()) < P:
+                raise ValueError(f'has_wheel too small: expected >= {P}, got {has_wheel.numel()}')
+        if strip_arc_lengths is not None:
+            _check_cuda_tensor('strip_arc_lengths', strip_arc_lengths, torch.float64, dev)
+            if int(strip_arc_lengths.numel()) < S:
+                raise ValueError(f'strip_arc_lengths too small: expected >= {S}, got {strip_arc_lengths.numel()}')
+        if plate_com_offsets is not None:
+            _check_cuda_tensor('plate_com_offsets', plate_com_offsets, torch.float64, dev)
+            if int(plate_com_offsets.numel()) < 3 * P:
+                raise ValueError(f'plate_com_offsets too small: expected >= {3 * P}, got {plate_com_offsets.numel()}')
+
+        eff_caster_r = float(caster_radius) if float(caster_radius) > 0.0 else float(wheel_radius)
+        failed_is_bool = (failed.dtype == torch.bool)
+        failed_u32 = self._failed_u32 if failed_is_bool else failed
         total_strips = B * S
         cm_id = int(contact_model_id)
         imp_c = 1 if implicit_contact else 0
@@ -417,6 +473,12 @@ class _NvrtcFusedExtension:
             _ptr_val(plate_terrain), _ptr_val(use_plate_terrain), _ptr_val(obs_field),
             ctypes.c_double(float(tendon_rest_base)),
             ctypes.c_double(float(wheel_radius)),
+            ctypes.c_double(float(servo_min_rad)),
+            ctypes.c_double(float(servo_max_rad)),
+            ctypes.c_double(float(yaw_hard_limit_rad)),
+            ctypes.c_double(eff_caster_r),
+            _ptr_val(has_wheel),
+            ctypes.c_double(float(servo_neutral_rad)),
         ]
         seg_args = [
             ctypes.c_int(B), ctypes.c_int(cnt), ctypes.c_int(S), ctypes.c_int(E), ctypes.c_int(D),
@@ -424,27 +486,49 @@ class _NvrtcFusedExtension:
             _ptr_val(x), _ptr_val(v), _ptr_val(plate_ext), _ptr_val(plate_K_contact),
             _ptr_val(mass_scale), _ptr_val(strip_nodes), _ptr_val(lengths),
             _ptr_val(transforms), _ptr_val(rest_local), _ptr_val(K_pack), _ptr_val(M_pack), _ptr_val(A_pack),
-            _ptr_val(plate_inertia), _ptr_val(strip_buf), _ptr_val(failed),
+            _ptr_val(plate_inertia), _ptr_val(strip_buf), _ptr_val(failed_u32),
             ctypes.c_double(float(rayleigh_alpha)), _ptr_val(plate_masses), _ptr_val(rayleigh_beta),
             ctypes.c_int(gc_i), ctypes.c_int(snc_i),
             _ptr_val(ground_geom), _ptr_val(pipe_cfg),
             _ptr_val(last_strip_wall_force), _ptr_val(last_strip_min_z),
             ctypes.c_double(float(gravity_z)), _ptr_val(obs_field),
+            ctypes.c_int(ppi_i),
+            _ptr_val(strip_arc_lengths),
+            _ptr_val(plate_com_offsets),
         ]
+        if len(ext_args) != 73 or len(seg_args) != 36:
+            raise RuntimeError(f'ABI mismatch: expected 73/36 args, got {len(ext_args)}/{len(seg_args)}')
 
-        for _ in range(int(steps)):
-            self._mod.launch('external_kernel_v3', (ext_blocks, 1, 1), ext_block, ext_args)
-            self._mod.launch(seg_kname, (seg_blocks, 1, 1), seg_block, seg_args)
+        with torch.cuda.device(dev):
+            if failed_is_bool:
+                self._mod.launch(
+                    'sync_failed_bool_to_u32_kernel', (1, 1, 1), (1, 1, 1),
+                    [_ptr_val(failed), _ptr_val(failed_u32)],
+                )
+            for _ in range(int(steps)):
+                self._mod.launch('external_kernel_v3', (ext_blocks, 1, 1), ext_block, ext_args)
+                self._mod.launch(seg_kname, (seg_blocks, 1, 1), seg_block, seg_args)
+            if failed_is_bool:
+                self._mod.launch(
+                    'sync_failed_u32_to_bool_kernel', (1, 1, 1), (1, 1, 1),
+                    [_ptr_val(failed_u32), _ptr_val(failed)],
+                )
 
 
-def _get_nvrtc_fused_extension() -> _NvrtcFusedExtension:
+def _get_nvrtc_fused_extension(device: int | torch.device | None = None) -> _NvrtcFusedExtension:
+    from serpworm.physics.rom_nvrtc import _current_ctx_id, _load_nvrtc_and_driver, _resolve_device_index
+
     torch.cuda.init()
-    dev_idx = int(torch.cuda.current_device())
-    ext = _NVRTC_EXT.get(dev_idx)
-    if ext is None:
-        ext = _NvrtcFusedExtension()
-        _NVRTC_EXT[dev_idx] = ext
-    return ext
+    dev_idx = _resolve_device_index(device)
+    with torch.cuda.device(dev_idx):
+        _ = torch.empty(1, device=f'cuda:{dev_idx}')
+        _, cuda_dll = _load_nvrtc_and_driver()
+        key = (dev_idx, _current_ctx_id(cuda_dll))
+        ext = _NVRTC_EXT.get(key)
+        if ext is None:
+            ext = _NvrtcFusedExtension(device=dev_idx)
+            _NVRTC_EXT[key] = ext
+        return ext
 
 
 def is_available() -> bool:

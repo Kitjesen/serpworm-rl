@@ -26,8 +26,27 @@ _NVRTC_DLL: ctypes.CDLL | None = None
 _CUDA_DLL: ctypes.CDLL | None = None
 _PROBE_DONE = False
 _PROBE_OK = False
-_MODULE_CACHE: dict[tuple[str, int], 'NvrtcModule'] = {}
-_ROM_NVRTC_EXT: dict[int, '_NvrtcRomExtension'] = {}
+_MODULE_CACHE: dict[tuple[str, int, int], 'NvrtcModule'] = {}
+_ROM_NVRTC_EXT: dict[tuple[int, int], '_NvrtcRomExtension'] = {}
+
+
+def _resolve_device_index(device: int | torch.device | None = None) -> int:
+    if device is None:
+        return int(torch.cuda.current_device())
+    if isinstance(device, torch.device):
+        if device.type != 'cuda':
+            raise ValueError(f'Expected CUDA device, got {device}')
+        return int(torch.cuda.current_device()) if device.index is None else int(device.index)
+    return int(device)
+
+
+def _current_ctx_id(cuda_dll: ctypes.CDLL) -> int:
+    if hasattr(cuda_dll, 'cuCtxGetCurrent'):
+        ctx = ctypes.c_void_p()
+        rc = cuda_dll.cuCtxGetCurrent(ctypes.byref(ctx))
+        if rc == 0 and ctx.value is not None:
+            return int(ctx.value)
+    return 0
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -134,6 +153,12 @@ def _load_nvrtc_and_driver() -> tuple[ctypes.CDLL, ctypes.CDLL]:
         ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
     ]
     cuda_dll.cuLaunchKernel.restype = ctypes.c_int
+    if hasattr(cuda_dll, 'cuCtxGetCurrent'):
+        cuda_dll.cuCtxGetCurrent.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+        cuda_dll.cuCtxGetCurrent.restype = ctypes.c_int
+    if hasattr(cuda_dll, 'cuCtxGetDevice'):
+        cuda_dll.cuCtxGetDevice.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        cuda_dll.cuCtxGetDevice.restype = ctypes.c_int
 
     _NVRTC_DLL = nvrtc_dll
     _CUDA_DLL = cuda_dll
@@ -182,23 +207,28 @@ class NvrtcModule:
         *,
         extra_opts: tuple[str, ...] = ('--use_fast_math',),
         use_cache: bool = True,
+        device: int | torch.device | None = None,
     ) -> 'NvrtcModule':
-        """Return cached module keyed by source/options hash and active CUDA device index."""
+        """Return cached module keyed by source/options hash, CUDA device index, and context id."""
         if not torch.cuda.is_available():
             raise RuntimeError('CUDA GPU is not available')
         torch.cuda.init()
-        dev_idx = int(torch.cuda.current_device())
-        maj, min_ = torch.cuda.get_device_capability(dev_idx)
-        h = hashlib.sha256(source.encode('utf-8'))
-        h.update(f'|sm_{maj}{min_}|{" ".join(extra_opts)}'.encode('utf-8'))
-        mod_key = f'{name}_sm_{maj}{min_}_{h.hexdigest()[:14]}'
-        cache_key = (mod_key, dev_idx)
-        cached = _MODULE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-        mod = cls(source, name, extra_opts=extra_opts, use_cache=use_cache)
-        _MODULE_CACHE[cache_key] = mod
-        return mod
+        dev_idx = _resolve_device_index(device)
+        with torch.cuda.device(dev_idx):
+            _ = torch.empty(1, device=f'cuda:{dev_idx}')
+            _, cuda_dll = _load_nvrtc_and_driver()
+            ctx_id = _current_ctx_id(cuda_dll)
+            maj, min_ = torch.cuda.get_device_capability(dev_idx)
+            h = hashlib.sha256(source.encode('utf-8'))
+            h.update(f'|sm_{maj}{min_}|{" ".join(extra_opts)}'.encode('utf-8'))
+            mod_key = f'{name}_sm_{maj}{min_}_{h.hexdigest()[:14]}'
+            cache_key = (mod_key, dev_idx, ctx_id)
+            cached = _MODULE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+            mod = cls(source, name, extra_opts=extra_opts, use_cache=use_cache, device=dev_idx)
+            _MODULE_CACHE[cache_key] = mod
+            return mod
 
     def __init__(
         self,
@@ -207,57 +237,72 @@ class NvrtcModule:
         *,
         extra_opts: tuple[str, ...] = ('--use_fast_math',),
         use_cache: bool = True,
+        device: int | torch.device | None = None,
     ):
         if not torch.cuda.is_available():
             raise RuntimeError('CUDA GPU is not available')
-        # Ensure PyTorch has created and bound the primary CUDA context on current device
+        # Ensure PyTorch has created and bound the primary CUDA context on the requested device
         torch.cuda.init()
-        dev_idx = int(torch.cuda.current_device())
-        _ = torch.empty(1, device=f'cuda:{dev_idx}')
-        self.device_index = dev_idx
-        self._nvrtc, self._cuda = _load_nvrtc_and_driver()
+        dev_idx = _resolve_device_index(device)
+        with torch.cuda.device(dev_idx):
+            _ = torch.empty(1, device=f'cuda:{dev_idx}')
+            self.device_index = dev_idx
+            self._nvrtc, self._cuda = _load_nvrtc_and_driver()
+            self.ctx_id = _current_ctx_id(self._cuda)
 
-        maj, min_ = torch.cuda.get_device_capability(dev_idx)
-        arch_sm = f'sm_{maj}{min_}'
-        arch_ptx = f'compute_{maj}{min_}'
+            maj, min_ = torch.cuda.get_device_capability(dev_idx)
+            arch_sm = f'sm_{maj}{min_}'
+            arch_ptx = f'compute_{maj}{min_}'
 
-        h = hashlib.sha256(source.encode('utf-8'))
-        h.update(f'|{arch_sm}|{" ".join(extra_opts)}'.encode('utf-8'))
-        digest = h.hexdigest()[:14]
-        cache_dir = Path(os.environ.get('SERPWORM_CUDA_CACHE', Path.home() / '.cache' / 'serpworm_cuda'))
-        cache_path = cache_dir / f'{name}_{arch_sm}_{digest}.cubin'
+            h = hashlib.sha256(source.encode('utf-8'))
+            h.update(f'|{arch_sm}|{" ".join(extra_opts)}'.encode('utf-8'))
+            digest = h.hexdigest()[:14]
+            cache_dir = Path(os.environ.get('SERPWORM_CUDA_CACHE', Path.home() / '.cache' / 'serpworm_cuda'))
+            cache_path = cache_dir / f'{name}_{arch_sm}_{digest}.cubin'
 
-        binary: bytes | None = None
-        loaded_from_cache = False
-        if use_cache and cache_path.is_file():
-            try:
-                raw = cache_path.read_bytes()
-                if raw:
-                    binary = raw
-                    loaded_from_cache = True
-            except OSError:
-                binary = None
-
-        if binary is None:
-            binary = self._compile(source, name, arch_sm, arch_ptx, extra_opts)
-            if use_cache:
+            binary: bytes | None = None
+            loaded_from_cache = False
+            if use_cache and cache_path.is_file():
                 try:
-                    _atomic_write_bytes(cache_path, binary)
+                    raw = cache_path.read_bytes()
+                    if raw:
+                        binary = raw
+                        loaded_from_cache = True
                 except OSError:
-                    pass
+                    binary = None
 
-        self._binary_buf = ctypes.create_string_buffer(binary)
-        self._mod = ctypes.c_void_p()
-        rc = self._cuda.cuModuleLoadData(ctypes.byref(self._mod), self._binary_buf)
-        if rc != 0:
-            if loaded_from_cache:
-                try:
-                    cache_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                # Regenerate fresh cubin cleanly before falling back to PTX
-                try:
-                    binary = self._compile(source, name, arch_sm, arch_ptx, extra_opts)
+            if binary is None:
+                binary = self._compile(source, name, arch_sm, arch_ptx, extra_opts)
+                if use_cache:
+                    try:
+                        _atomic_write_bytes(cache_path, binary)
+                    except OSError:
+                        pass
+
+            self._binary_buf = ctypes.create_string_buffer(binary)
+            self._mod = ctypes.c_void_p()
+            rc = self._cuda.cuModuleLoadData(ctypes.byref(self._mod), self._binary_buf)
+            if rc != 0:
+                if loaded_from_cache:
+                    try:
+                        cache_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    # Regenerate fresh cubin cleanly before falling back to PTX
+                    try:
+                        binary = self._compile(source, name, arch_sm, arch_ptx, extra_opts)
+                        self._binary_buf = ctypes.create_string_buffer(binary)
+                        rc = self._cuda.cuModuleLoadData(ctypes.byref(self._mod), self._binary_buf)
+                        if rc == 0 and use_cache:
+                            try:
+                                _atomic_write_bytes(cache_path, binary)
+                            except OSError:
+                                pass
+                    except Exception:
+                        rc = -1
+                if rc != 0:
+                    # Retry compiling to PTX if cubin still failed/incompatible
+                    binary = self._compile(source, name, arch_ptx, arch_ptx, extra_opts)
                     self._binary_buf = ctypes.create_string_buffer(binary)
                     rc = self._cuda.cuModuleLoadData(ctypes.byref(self._mod), self._binary_buf)
                     if rc == 0 and use_cache:
@@ -265,22 +310,10 @@ class NvrtcModule:
                             _atomic_write_bytes(cache_path, binary)
                         except OSError:
                             pass
-                except Exception:
-                    rc = -1
-            if rc != 0:
-                # Retry compiling to PTX if cubin still failed/incompatible
-                binary = self._compile(source, name, arch_ptx, arch_ptx, extra_opts)
-                self._binary_buf = ctypes.create_string_buffer(binary)
-                rc = self._cuda.cuModuleLoadData(ctypes.byref(self._mod), self._binary_buf)
-                if rc == 0 and use_cache:
-                    try:
-                        _atomic_write_bytes(cache_path, binary)
-                    except OSError:
-                        pass
-                if rc != 0:
-                    raise RuntimeError(f'cuModuleLoadData failed for {name} (CUDA error {rc})')
-        self._funcs: dict[str, ctypes.c_void_p] = {}
-        self._globals: dict[str, tuple[int, int]] = {}
+                    if rc != 0:
+                        raise RuntimeError(f'cuModuleLoadData failed for {name} (CUDA error {rc})')
+            self._funcs: dict[str, ctypes.c_void_p] = {}
+            self._globals: dict[str, tuple[int, int]] = {}
 
     def _compile(
         self,
@@ -342,26 +375,36 @@ class NvrtcModule:
             raise RuntimeError(f'cuFuncSetAttribute(MAX_DYNAMIC_SMEM={smem_bytes}) failed ({rc})')
 
     def copy_to_symbol_from_device(self, symbol: str, src_tensor: torch.Tensor) -> None:
-        info = self._globals.get(symbol)
-        if info is None:
-            dptr = ctypes.c_uint64()
-            nbytes = ctypes.c_size_t()
-            rc = self._cuda.cuModuleGetGlobal_v2(
-                ctypes.byref(dptr), ctypes.byref(nbytes), self._mod, symbol.encode('utf-8')
+        if src_tensor.is_cuda and src_tensor.device.index != self.device_index:
+            raise RuntimeError(
+                f'Symbol {symbol!r} belongs to cuda:{self.device_index}, got tensor on {src_tensor.device}'
             )
+        with torch.cuda.device(self.device_index):
+            cur_ctx = _current_ctx_id(self._cuda)
+            if self.ctx_id != 0 and cur_ctx != 0 and cur_ctx != self.ctx_id:
+                raise RuntimeError(
+                    f'CUDA context mismatch for cuda:{self.device_index}: module ctx={self.ctx_id:#x}, current={cur_ctx:#x}'
+                )
+            info = self._globals.get(symbol)
+            if info is None:
+                dptr = ctypes.c_uint64()
+                nbytes = ctypes.c_size_t()
+                rc = self._cuda.cuModuleGetGlobal_v2(
+                    ctypes.byref(dptr), ctypes.byref(nbytes), self._mod, symbol.encode('utf-8')
+                )
+                if rc != 0:
+                    raise RuntimeError(f'cuModuleGetGlobal_v2({symbol!r}) failed ({rc})')
+                info = (int(dptr.value), int(nbytes.value))
+                self._globals[symbol] = info
+            dptr_val, max_bytes = info
+            src = src_tensor.contiguous()
+            copy_bytes = src.numel() * src.element_size()
+            if copy_bytes > max_bytes:
+                raise ValueError(f'Symbol {symbol!r} size {max_bytes} B < tensor {copy_bytes} B')
+            stream = ctypes.c_void_p(int(torch.cuda.current_stream(self.device_index).cuda_stream))
+            rc = self._cuda.cuMemcpyDtoDAsync_v2(dptr_val, int(src.data_ptr()), copy_bytes, stream)
             if rc != 0:
-                raise RuntimeError(f'cuModuleGetGlobal_v2({symbol!r}) failed ({rc})')
-            info = (int(dptr.value), int(nbytes.value))
-            self._globals[symbol] = info
-        dptr_val, max_bytes = info
-        src = src_tensor.contiguous()
-        copy_bytes = src.numel() * src.element_size()
-        if copy_bytes > max_bytes:
-            raise ValueError(f'Symbol {symbol!r} size {max_bytes} B < tensor {copy_bytes} B')
-        stream = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
-        rc = self._cuda.cuMemcpyDtoDAsync_v2(dptr_val, int(src.data_ptr()), copy_bytes, stream)
-        if rc != 0:
-            raise RuntimeError(f'cuMemcpyDtoDAsync_v2({symbol!r}) failed ({rc})')
+                raise RuntimeError(f'cuMemcpyDtoDAsync_v2({symbol!r}) failed ({rc})')
 
     def launch(
         self,
@@ -372,20 +415,27 @@ class NvrtcModule:
         *,
         shared_mem_bytes: int = 0,
     ) -> None:
-        fn = self.func(fn_name)
-        packed, _keep = _pack_args(args)
-        stream = ctypes.c_void_p(int(torch.cuda.current_stream().cuda_stream))
-        rc = self._cuda.cuLaunchKernel(
-            fn,
-            int(grid[0]), int(grid[1]), int(grid[2]),
-            int(block[0]), int(block[1]), int(block[2]),
-            int(shared_mem_bytes),
-            stream,
-            packed,
-            None,
-        )
-        if rc != 0:
-            raise RuntimeError(f'cuLaunchKernel({fn_name!r}) failed (CUDA error {rc})')
+        with torch.cuda.device(self.device_index):
+            cur_ctx = _current_ctx_id(self._cuda)
+            if self.ctx_id != 0 and cur_ctx != 0 and cur_ctx != self.ctx_id:
+                raise RuntimeError(
+                    f'CUDA context mismatch launching {fn_name!r} on cuda:{self.device_index}: '
+                    f'module ctx={self.ctx_id:#x}, current={cur_ctx:#x}'
+                )
+            fn = self.func(fn_name)
+            packed, _keep = _pack_args(args)
+            stream = ctypes.c_void_p(int(torch.cuda.current_stream(self.device_index).cuda_stream))
+            rc = self._cuda.cuLaunchKernel(
+                fn,
+                int(grid[0]), int(grid[1]), int(grid[2]),
+                int(block[0]), int(block[1]), int(block[2]),
+                int(shared_mem_bytes),
+                stream,
+                packed,
+                None,
+            )
+            if rc != 0:
+                raise RuntimeError(f'cuLaunchKernel({fn_name!r}) failed (CUDA error {rc})')
 
 
 _NVRTC_PREAMBLE = """
@@ -573,11 +623,15 @@ class _NvrtcRomExtension:
         self._mod.launch('rom_reset_sample_v8_kernel', (blocks, 1, 1), (256, 1, 1), args)
 
 
-def get_rom_nvrtc_extension() -> _NvrtcRomExtension:
+def get_rom_nvrtc_extension(device: int | torch.device | None = None) -> _NvrtcRomExtension:
     torch.cuda.init()
-    dev_idx = int(torch.cuda.current_device())
-    ext = _ROM_NVRTC_EXT.get(dev_idx)
-    if ext is None:
-        ext = _NvrtcRomExtension()
-        _ROM_NVRTC_EXT[dev_idx] = ext
-    return ext
+    dev_idx = _resolve_device_index(device)
+    with torch.cuda.device(dev_idx):
+        _ = torch.empty(1, device=f'cuda:{dev_idx}')
+        _, cuda_dll = _load_nvrtc_and_driver()
+        key = (dev_idx, _current_ctx_id(cuda_dll))
+        ext = _ROM_NVRTC_EXT.get(key)
+        if ext is None:
+            ext = _NvrtcRomExtension()
+            _ROM_NVRTC_EXT[key] = ext
+        return ext

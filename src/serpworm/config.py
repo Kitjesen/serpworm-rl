@@ -26,7 +26,7 @@ __all__ = [
 ]
 
 ContactModel = Literal['kelvin', 'arpc_hard', 'arpc_carpet', 'arpc_soft_soil']
-TendonPairing = Literal['paired_5d', 'independent_10d']
+TendonPairing = Literal['paired_5d', 'independent_10d', 'independent_12d']
 TendonModel = Literal['legacy_wrap', 'crank_calibrated']
 
 
@@ -73,6 +73,9 @@ class HardwareConfig:
     tendon_damping_ns_m: float = 0.5
     tendon_y_m: float = 0.0285
     tendon_rest_base_m: float = 0.101
+    # Reference horn angle (rad) subtracted from takeup(sv): 0.0 preserves V1 Exp 126-128;
+    # pi/2 (90 deg) zeroes V2 neutral-pose preload (no spurious 12.91 Nm / 103 J).
+    tendon_neutral_ref_rad: float = 0.0
     # Optional UTM-identified spring-steel strip & morphology geometry overrides
     # (None -> assets/inputs/parameters.json / nominal CAD defaults)
     strip_width_m: float | None = None
@@ -81,7 +84,9 @@ class HardwareConfig:
     strip_chord_m: float | None = None
     wheel_track_scale: float | None = None
     # Wide thin-ribbon shell correction (E/(1-nu^2) plate bending + restrained-warping torsion)
-    strip_thin_shell_compat: bool = False
+    strip_thin_shell_compat: bool = True
+    # Przemieniecki Timoshenko transverse-shear correction (k_y = k_z = 5/6 for rectangular strips)
+    timoshenko_shear: bool = True
     # Assembly prestress fraction in [0, 1]: 0=heat-set stress-free arch, 1=flat ribbon elastically buckled into clamps
     strip_prestress_frac: float = 0.0
     # Enable implicit ground & pipe-wall contact on all 600 steel-strip interior beam nodes
@@ -120,7 +125,7 @@ class HardwareConfig:
     wheel_mu_lat_ratio: float = 1.0     # mu_lat / mu_fwd anisotropy ratio
     wheel_rolling: float = 0.06         # rolling resistance coefficient
     wheel_clutch_drag_nm: float = 0.0   # load-independent one-way needle-clutch drag torque T_0 (N*m)
-    wheel_mass_kg: float = 0.009        # single passive ratchet wheel mass for spin inertia (kg; real measured=0.0179)
+    wheel_mass_kg: float = 0.0179       # single passive ratchet wheel mass for spin inertia (kg; real measured=0.0179)
     wheel_radius_m: float = 0.018       # single passive ratchet wheel outer radius (m)
     wheel_patch_radius_m: float = 0.0   # rubber contact-patch radius for vertical pivoting torque (m)
     wheel_pivot_mu: float = 0.65        # vertical pivoting friction coefficient
@@ -212,11 +217,19 @@ class HardwareConfig:
 
     @property
     def action_size(self) -> int:
-        return 9 if self.tendon_pairing == 'paired_5d' else 14
+        if self.tendon_pairing == 'paired_5d':
+            return 9
+        if self.tendon_pairing == 'independent_12d':
+            return 17
+        return 14
 
     @property
     def tendon_action_size(self) -> int:
-        return 5 if self.tendon_pairing == 'paired_5d' else 10
+        if self.tendon_pairing == 'paired_5d':
+            return 5
+        if self.tendon_pairing == 'independent_12d':
+            return 12
+        return 10
 
     @property
     def yaw_action_limit_rad(self) -> float:
@@ -308,6 +321,8 @@ class HardwareConfig:
             wheel_static_mu_ratio=1.18,
             wheel_rolling=roll,
             ratchet_backlash_rad=math.radians(float(ratchet_backlash_deg)),
+            strip_thin_shell_compat=False,
+            timoshenko_shear=False,
         )
 
     @classmethod
@@ -364,6 +379,77 @@ class HardwareConfig:
         )
 
     @classmethod
+    def v5_wood_calibrated(
+        cls,
+        tendon_pairing: TendonPairing = 'independent_10d',
+        report_path: str | Path | None = None,
+    ) -> HardwareConfig:
+        """Pure open-loop wood-board preset calibrated in v5.2 (FP64 FEM, uniform Coulomb-consistent mu)."""
+        params: dict[str, Any] = {
+            'wheel_mu': 0.514684,
+            'wheel_mu_lat_ratio': 0.942254,
+            'wheel_rolling': 0.022575,
+            'wheel_clutch_drag_nm': 0.000639,
+            'wheel_patch_radius_m': 0.002764,
+            'yaw_kp': 14.652593,
+            'yaw_kd': 0.206534,
+            'yaw_torque_limit_nm': 0.911349,
+            'yaw_speed_limit_rad_s': 7.962704,
+            'servo_neutral_deg': 51.906104,
+        }
+        if report_path is not None:
+            loaded = json.loads(Path(report_path).read_text(encoding='utf-8'))
+            cal = loaded.get('calibrated_params', loaded)
+            for key in tuple(params.keys()):
+                if key in cal:
+                    params[key] = float(cal[key])
+
+        base = cls.v9_needle_clutch(tendon_pairing=tendon_pairing, terrain='hard')
+        mu = float(params['wheel_mu'])
+        return replace(
+            base,
+            name='v5_wood_calibrated',
+            wheel_mu=mu,
+            wheel_pivot_mu=mu,
+            wheel_mu_lat_ratio=float(params['wheel_mu_lat_ratio']),
+            wheel_rolling=float(params['wheel_rolling']),
+            wheel_clutch_drag_nm=float(params['wheel_clutch_drag_nm']),
+            wheel_patch_radius_m=float(params['wheel_patch_radius_m']),
+            yaw_kp_nm_rad=float(params['yaw_kp']),
+            yaw_kd_nms_rad=float(params['yaw_kd']),
+            yaw_torque_limit_nm=float(params['yaw_torque_limit_nm']),
+            yaw_speed_limit_rad_s=float(params['yaw_speed_limit_rad_s']),
+            servo_neutral_deg=float(params['servo_neutral_deg']),
+            strip_chord_m=0.1140,
+            tendon_rest_base_m=0.1140,
+            plate_stop_gap_m=0.081,
+            strip_thickness_m=0.000220,
+            stress_free_bow_m=0.0300,
+            rayleigh_beta=0.0005,
+            ratchet_backlash_rad=math.radians(1.8),
+            wheel_static_mu_ratio=1.15,
+            yaw_static_friction_nm=0.035,
+            tendon_capstan_mu_theta=0.18,
+            tendon_slack_m=0.0114,
+            servo_deadband_rad=math.radians(0.50),
+            yaw_filter_tau_s=0.030,
+            yaw_slew_rad_s=14.0,
+            yaw_hard_limit_deg=65.0,
+            yaw_action_limit_deg=60.0,
+            strip_thin_shell_compat=False,
+            timoshenko_shear=False,
+        )
+
+    @classmethod
+    def v2_wood_calibrated(
+        cls,
+        report_path: str | Path | None = None,
+    ) -> HardwareConfig:
+        """Wood-board calibrated preset for the canonical 6-segment ``integrated_head_v2`` (2026-12-04)."""
+        from serpworm.thesis_v2.spec import make_v2_wood_calibrated_hardware
+        return make_v2_wood_calibrated_hardware(report_path=report_path)
+
+    @classmethod
     def legacy_v5(cls) -> HardwareConfig:
         """Exact v5 contract parameters for numerical parity tests."""
         return cls(
@@ -384,6 +470,9 @@ class HardwareConfig:
             servo_min_deg=0.0,
             servo_max_deg=180.0,
             tendon_pairing='paired_5d',
+            strip_thin_shell_compat=False,
+            timoshenko_shear=False,
+            wheel_mass_kg=0.009,
         )
 
     def to_dict(self) -> dict:
@@ -477,6 +566,25 @@ class DomainRandConfig:
             wheel_patch_radius_range=(0.0025, 0.0065),
             ratchet_backlash_deg_range=(0.5, 3.0),
             clutch_drag_nm_range=(0.0006, 0.0040),
+        )
+
+    @classmethod
+    def v5_wood_calibrated(cls, enabled: bool = False, dr_ramp_rollouts: int = 20) -> DomainRandConfig:
+        """Domain randomization centered directly on the v5.2 wood-calibrated nominal preset."""
+        return cls(
+            enabled=bool(enabled),
+            dr_ramp_rollouts=int(dr_ramp_rollouts),
+            wheel_mu_range=(0.38, 0.66),
+            wheel_rolling_range=(0.014, 0.034),
+            wheel_mu_lat_ratio_range=(0.85, 1.12),
+            wheel_static_mu_ratio_range=(1.05, 1.28),
+            wheel_patch_radius_range=(0.0016, 0.0045),
+            ratchet_backlash_deg_range=(0.8, 2.8),
+            clutch_drag_nm_range=(0.0003, 0.0014),
+            ground_slope_deg_max=1.5,
+            ground_wave_amp_max_m=0.0010,
+            joint_bias_deg=1.2,
+            gyro_bias_rad_s=0.04,
         )
 
 

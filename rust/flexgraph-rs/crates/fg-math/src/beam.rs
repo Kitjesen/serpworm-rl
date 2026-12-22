@@ -1346,7 +1346,10 @@ pub fn local_beam_matrices(
 }
 
 /// Exact local `12x12` stiffness and lumped mass matrices with optional total beam rest span `L`
-/// for Vlasov thin-shell warping torsion scaling (falls back to `0.145` m when `total_length` is `None` or `<= 0`).
+/// for Vlasov thin-shell warping torsion scaling.
+///
+/// Validity predicate: `total_length` is used iff it is `Some(v)` with `v.is_finite() && v > 0.0`;
+/// otherwise `l_span` falls back to `0.145` m (shared across Rust and Python `gpu_core.py`).
 pub fn local_beam_matrices_with_span(
     length: f64,
     section: &BeamSection,

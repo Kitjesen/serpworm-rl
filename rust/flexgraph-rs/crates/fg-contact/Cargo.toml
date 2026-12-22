@@ -14,3 +14,6 @@ fg-ir.workspace = true
 fg-sdf.workspace = true
 serde.workspace = true
 clarabel = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

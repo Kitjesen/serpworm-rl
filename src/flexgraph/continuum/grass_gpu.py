@@ -232,7 +232,24 @@ __device__ __forceinline__ bool grass_obb_closest_hit(
     real_t ql_surf[3] = {{ql[0], ql[1], ql[2]}};
     real_t pen = R(0.0);
 
-    if (box_h[2] >= box_h[0] && pl[2] < (-box_h[2] + box_h[0])) {{
+    const bool is_sphere = (box_h[0] > R(0.0))
+        && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
+        && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    if (is_sphere) {{
+        real_t R_sph = box_h[0];
+        real_t d_c = r_sqrt(pl[0] * pl[0] + pl[1] * pl[1] + pl[2] * pl[2]);
+        if (!r_isfinite(d_c) || d_c >= R_sph + r_p) return false;
+        if (d_c > EPS_PIVOT) {{
+            real_t inv_dc = R(1.0) / d_c;
+            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        }} else {{
+            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+        }}
+        ql_surf[0] = R_sph * nl[0];
+        ql_surf[1] = R_sph * nl[1];
+        ql_surf[2] = R_sph * nl[2];
+        pen = R_sph + r_p - d_c;
+    }} else if (box_h[2] >= box_h[0]) {{
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
         real_t dx_c = pl[0];
@@ -264,7 +281,7 @@ __device__ __forceinline__ bool grass_obb_closest_hit(
             real_t d_tread = -sd_xz;
             real_t d_side = -sd_y;
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
-            if (d_tread <= d_side * R(1.8)) {{
+            if (d_tread <= d_side) {{
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
                 ql_surf[0] = R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
                 pen = r_p + d_tread;
@@ -495,9 +512,11 @@ extern "C" __global__ void grass_rootmat_soil_kernel(
                 }}
             }}
 
+            // Attenuate discrete column-edge horizontal plowing on compliant root-mat while
+            // preserving 100% vertical bearing and 100% anisotropic Coulomb tangential traction.
             real_t F_to_body[3] = {{
-                (fn * n_to_body[0] + fx_t * tx[0] + fy_t * ty[0]) * w_avg_scale,
-                (fn * n_to_body[1] + fx_t * tx[1] + fy_t * ty[1]) * w_avg_scale,
+                (fn * R(0.25) * n_to_body[0] + fx_t * tx[0] + fy_t * ty[0]) * w_avg_scale,
+                (fn * R(0.25) * n_to_body[1] + fx_t * tx[1] + fy_t * ty[1]) * w_avg_scale,
                 (fn * n_to_body[2] + fx_t * tx[2] + fy_t * ty[2]) * w_avg_scale
             }};
             grass_accum_body_wrench(body_wrench, b_idx, bx, p_surf, F_to_body);

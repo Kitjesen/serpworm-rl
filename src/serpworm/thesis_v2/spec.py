@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -25,6 +27,7 @@ __all__ = [
     'V2ThesisTaskConfig',
     'load_v2_robot_spec',
     'make_v2_thesis_hardware',
+    'make_v2_wood_calibrated_hardware',
     'build_v2_pipe_tables',
     'build_v2_terrain_table',
 ]
@@ -42,10 +45,10 @@ V2_THESIS_TERRAIN_LABELS_ZH: dict[str, str] = {
 # Columns: [wheel_rolling, hc_k, soil_unload_ratio, rut_lat_k, mu_lat_ratio, wheel_mu, wave_amp_m, wave_kx, wave_ky]
 V2_THESIS_TERRAIN_PROFILES: dict[str, tuple[float, ...]] = {
     'hard':   (0.030, 1.6e5, 1.00,   0.0, 1.00, 0.85, 0.0000, 10.0, 10.0),
-    'sand':   (0.140, 1.2e4, 4.20,   0.0, 0.04, 0.80, 0.0015, 14.0, 10.0),
-    'soil':   (0.180, 1.8e4, 3.60, 750.0, 1.35, 0.80, 0.0020, 11.0, 12.0),
-    'gravel': (0.160, 3.8e4, 1.80,   0.0, 0.04, 0.82, 0.0070, 30.0, 26.0),
-    'grass':  (0.065, 2.4e4, 1.15, 240.0, 1.30, 0.88, 0.0016, 12.0, 12.0),
+    'sand':   (0.065, 1.6e4, 4.00, 180.0, 1.05, 0.68, 0.0015, 14.0, 10.0),
+    'soil':   (0.085, 1.9e4, 3.60, 620.0, 1.12, 0.74, 0.0020, 11.0, 12.0),
+    'gravel': (0.115, 3.5e4, 1.80,  70.0, 1.10, 0.66, 0.0065, 30.0, 26.0),
+    'grass':  (0.028, 2.8e4, 1.15, 260.0, 1.10, 0.94, 0.0016, 12.0, 12.0),
 }
 
 # 10 regimes covering open hard floor, all 8 analytical confined pipes, and deformable terrains
@@ -208,11 +211,76 @@ def make_v2_thesis_hardware(
         base_hw,
         contact_model='arpc_soft_soil',
         implicit_contact=True,
-        servo_slew_rad_s=10.5,
-        servo_filter_tau_s=0.025,
-        yaw_slew_rad_s=7.5,
-        yaw_filter_tau_s=0.035,
+        servo_slew_rad_s=6.0,
+        servo_filter_tau_s=0.045,
+        yaw_slew_rad_s=5.0,
+        yaw_filter_tau_s=0.050,
         yaw_action_limit_deg=float(yaw_action_limit_deg),
+    )
+
+
+def make_v2_wood_calibrated_hardware(
+    spec: V2RobotSpec | None = None,
+    *,
+    report_path: str | Path | None = None,
+) -> HardwareConfig:
+    """Return wood-board calibrated ``HardwareConfig`` for 6-segment ``integrated_head_v2``."""
+    params: dict[str, Any] = {
+        'wheel_mu': 0.315704,
+        'wheel_mu_lat_ratio': 1.143415,
+        'wheel_rolling': 0.039181,
+        'wheel_clutch_drag_nm': 0.000697,
+        'wheel_patch_radius_m': 0.003200,
+        'yaw_kp': 13.760492,
+        'yaw_kd': 0.029875,
+        'yaw_torque_limit_nm': 1.212812,
+        'yaw_speed_limit_rad_s': 6.527635,
+        'servo_neutral_deg': 103.024580,
+    }
+    rp = Path(report_path) if report_path is not None else (
+        Path(__file__).resolve().parents[3] / 'runs' / 'v2_wood_sim2real' / 'calibration_report_v2_wood.json'
+    )
+    if rp.is_file():
+        loaded = json.loads(rp.read_text(encoding='utf-8'))
+        cal = loaded.get('calibrated_params', loaded)
+        for key in tuple(params.keys()):
+            if key in cal:
+                params[key] = float(cal[key])
+
+    manifest = _load_v2_assets()[0] if spec is None else spec.manifest
+    base_hw = _make_v2_hardware(manifest)
+    mu = float(params['wheel_mu'])
+    return replace(
+        base_hw,
+        name='integrated_head_v2_wood_calibrated',
+        contact_model='arpc_soft_soil',
+        implicit_contact=True,
+        ground_hc_k=1.6e5,
+        ground_soil_unload_ratio=1.0,
+        ground_rut_lat_k=0.0,
+        wheel_mu=mu,
+        wheel_pivot_mu=mu,
+        wheel_mu_lat_ratio=float(params['wheel_mu_lat_ratio']),
+        wheel_rolling=float(params['wheel_rolling']),
+        wheel_clutch_drag_nm=float(params['wheel_clutch_drag_nm']),
+        wheel_patch_radius_m=float(params['wheel_patch_radius_m']),
+        yaw_kp_nm_rad=float(params['yaw_kp']),
+        yaw_kd_nms_rad=float(params['yaw_kd']),
+        yaw_torque_limit_nm=float(params['yaw_torque_limit_nm']),
+        yaw_speed_limit_rad_s=float(params['yaw_speed_limit_rad_s']),
+        servo_neutral_deg=float(params['servo_neutral_deg']),
+        tendon_neutral_ref_rad=math.radians(90.0),
+        tendon_slack_m=0.0,
+        rayleigh_beta=0.0005,
+        ratchet_backlash_rad=math.radians(1.8),
+        wheel_static_mu_ratio=1.15,
+        yaw_static_friction_nm=0.035,
+        tendon_capstan_mu_theta=0.18,
+        servo_deadband_rad=math.radians(0.50),
+        yaw_filter_tau_s=0.030,
+        yaw_slew_rad_s=14.0,
+        yaw_hard_limit_deg=55.0,
+        yaw_action_limit_deg=50.0,
     )
 
 

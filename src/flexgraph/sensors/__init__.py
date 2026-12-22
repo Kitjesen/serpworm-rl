@@ -37,18 +37,30 @@ from flexgraph.sensors.v2_lidar_heightmap import (
     V2Mid360HeightmapSensor,
     eval_obs_field_torch,
 )
+from flexgraph.sensors.imu_contact_gpu import (
+    ForceTorqueSensorCfg,
+    GpuForceTorqueSensor,
+    GpuImuSensor,
+    ImuSensorCfg,
+    MjcfSensorBank,
+)
 
 __all__ = [
     'BVH_DEVICE_CUH',
     'DepthCameraResult',
+    'ForceTorqueSensorCfg',
     'GpuDepthCamera',
+    'GpuForceTorqueSensor',
     'GpuHeightScanner',
+    'GpuImuSensor',
     'GpuLidar3D',
     'GpuRayCaster',
     'GpuTactileSkin',
     'GpuTriangleBVH',
     'HeightScanResult',
+    'ImuSensorCfg',
     'Lidar3DResult',
+    'MjcfSensorBank',
     'RayCastResult',
     'TactileSkinResult',
     'V2Mid360HeightmapSensor',

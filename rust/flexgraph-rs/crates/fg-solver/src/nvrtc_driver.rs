@@ -282,15 +282,24 @@ type FnCuDeviceGetName = unsafe extern "system" fn(*mut c_char, c_int, c_int) ->
 type FnCuDeviceGetAttribute = unsafe extern "system" fn(*mut c_int, c_int, c_int) -> c_int;
 type FnCuCtxGetCurrent = unsafe extern "system" fn(*mut *mut c_void) -> c_int;
 type FnCuCtxSetCurrent = unsafe extern "system" fn(*mut c_void) -> c_int;
+type FnCuCtxGetDevice = unsafe extern "system" fn(*mut c_int) -> c_int;
 type FnCuDevicePrimaryCtxRetain = unsafe extern "system" fn(*mut *mut c_void, c_int) -> c_int;
 type FnCuModuleLoadData = unsafe extern "system" fn(*mut *mut c_void, *const c_void) -> c_int;
 type FnCuModuleUnload = unsafe extern "system" fn(*mut c_void) -> c_int;
 type FnCuModuleGetFunction =
     unsafe extern "system" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
+type FnCuFuncGetAttribute = unsafe extern "system" fn(*mut c_int, c_int, *mut c_void) -> c_int;
+type FnCuFuncSetAttribute = unsafe extern "system" fn(*mut c_void, c_int, c_int) -> c_int;
 type FnCuMemAlloc = unsafe extern "system" fn(*mut u64, usize) -> c_int;
 type FnCuMemFree = unsafe extern "system" fn(u64) -> c_int;
 type FnCuMemcpyHtoD = unsafe extern "system" fn(u64, *const c_void, usize) -> c_int;
 type FnCuMemcpyDtoH = unsafe extern "system" fn(*mut c_void, u64, usize) -> c_int;
+type FnCuMemcpyHtoDAsync =
+    unsafe extern "system" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+type FnCuMemcpyDtoHAsync =
+    unsafe extern "system" fn(*mut c_void, u64, usize, *mut c_void) -> c_int;
+type FnCuMemcpyDtoD = unsafe extern "system" fn(u64, u64, usize) -> c_int;
+type FnCuMemcpyDtoDAsync = unsafe extern "system" fn(u64, u64, usize, *mut c_void) -> c_int;
 type FnCuLaunchKernel = unsafe extern "system" fn(
     *mut c_void,
     c_uint,
@@ -322,8 +331,18 @@ type FnCuStreamWaitEvent = unsafe extern "system" fn(*mut c_void, *mut c_void, c
 type FnCuMemsetD32Async = unsafe extern "system" fn(u64, c_uint, usize, *mut c_void) -> c_int;
 type FnCuMemsetD8Async = unsafe extern "system" fn(u64, u8, usize, *mut c_void) -> c_int;
 
+const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+/// CUDA Driver `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` (statically allocated shared mem per block).
+pub const CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES: c_int = 1;
+/// CUDA Driver `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` (allows > 48 KB dynamic shared mem).
+pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
+/// CUDA Driver `CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT`.
+pub const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: c_int = 9;
+const CUDA_ERROR_INVALID_VALUE: c_int = 1;
+const CUDA_ERROR_NOT_SUPPORTED: c_int = 801;
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
 const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
@@ -338,14 +357,21 @@ struct CudaDriverApi {
     cu_device_get_attribute: FnCuDeviceGetAttribute,
     cu_ctx_get_current: FnCuCtxGetCurrent,
     cu_ctx_set_current: FnCuCtxSetCurrent,
+    cu_ctx_get_device: FnCuCtxGetDevice,
     cu_device_primary_ctx_retain: FnCuDevicePrimaryCtxRetain,
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_unload: FnCuModuleUnload,
     cu_module_get_function: FnCuModuleGetFunction,
+    cu_func_get_attribute: FnCuFuncGetAttribute,
+    cu_func_set_attribute: FnCuFuncSetAttribute,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
     cu_memcpy_htod: FnCuMemcpyHtoD,
     cu_memcpy_dtoh: FnCuMemcpyDtoH,
+    cu_memcpy_htod_async: FnCuMemcpyHtoDAsync,
+    cu_memcpy_dtoh_async: FnCuMemcpyDtoHAsync,
+    cu_memcpy_dtod: FnCuMemcpyDtoD,
+    cu_memcpy_dtod_async: FnCuMemcpyDtoDAsync,
     cu_launch_kernel: FnCuLaunchKernel,
     cu_ctx_synchronize: FnCuCtxSynchronize,
     cu_stream_synchronize: FnCuStreamSynchronize,
@@ -589,14 +615,21 @@ fn load_cuda_driver_api() -> Result<CudaDriverApi, String> {
             cu_device_get_attribute: lib.sym("cuDeviceGetAttribute")?,
             cu_ctx_get_current: lib.sym("cuCtxGetCurrent")?,
             cu_ctx_set_current: lib.sym("cuCtxSetCurrent")?,
+            cu_ctx_get_device: lib.sym("cuCtxGetDevice")?,
             cu_device_primary_ctx_retain: lib.sym("cuDevicePrimaryCtxRetain")?,
             cu_module_load_data: lib.sym("cuModuleLoadData")?,
             cu_module_unload: lib.sym("cuModuleUnload")?,
             cu_module_get_function: lib.sym("cuModuleGetFunction")?,
+            cu_func_get_attribute: lib.sym("cuFuncGetAttribute")?,
+            cu_func_set_attribute: lib.sym("cuFuncSetAttribute")?,
             cu_mem_alloc: lib.sym("cuMemAlloc_v2")?,
             cu_mem_free: lib.sym("cuMemFree_v2")?,
             cu_memcpy_htod: lib.sym("cuMemcpyHtoD_v2")?,
             cu_memcpy_dtoh: lib.sym("cuMemcpyDtoH_v2")?,
+            cu_memcpy_htod_async: lib.sym("cuMemcpyHtoDAsync_v2")?,
+            cu_memcpy_dtoh_async: lib.sym("cuMemcpyDtoHAsync_v2")?,
+            cu_memcpy_dtod: lib.sym("cuMemcpyDtoD_v2")?,
+            cu_memcpy_dtod_async: lib.sym("cuMemcpyDtoDAsync_v2")?,
             cu_launch_kernel: lib.sym("cuLaunchKernel")?,
             cu_ctx_synchronize: lib.sym("cuCtxSynchronize")?,
             cu_stream_synchronize: lib.sym("cuStreamSynchronize")?,
@@ -889,7 +922,13 @@ impl CudaDeviceBuf {
             (self.api.cu_memcpy_htod)(self.ptr, src.as_ptr().cast::<c_void>(), nbytes)
         };
         if rc != 0 {
-            Err(format!("cuMemcpyHtoD_v2 failed with CUDA error {rc}"))
+            return Err(format!("cuMemcpyHtoD_v2 failed with CUDA error {rc}"));
+        }
+        let sync_rc = unsafe { (self.api.cu_stream_synchronize)(ptr::null_mut()) };
+        if sync_rc != 0 {
+            Err(format!(
+                "cuStreamSynchronize failed after cuMemcpyHtoD_v2 with CUDA error {sync_rc}"
+            ))
         } else {
             Ok(())
         }
@@ -913,6 +952,134 @@ impl CudaDeviceBuf {
             Ok(())
         }
     }
+
+    /// Asynchronously copy host slice to GPU device memory on `stream`.
+    ///
+    /// # Safety
+    /// Host memory `src` must remain valid until the async transfer on `stream` completes.
+    pub unsafe fn copy_from_host_async<T: Copy>(
+        &self,
+        src: &[T],
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let nbytes = std::mem::size_of_val(src);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if nbytes > self.bytes {
+            return Err(format!(
+                "async host copy size {nbytes} exceeds device buffer size {}",
+                self.bytes
+            ));
+        }
+        let rc =
+            (self.api.cu_memcpy_htod_async)(self.ptr, src.as_ptr().cast::<c_void>(), nbytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemcpyHtoDAsync_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously copy GPU device memory to host slice on `stream`.
+    ///
+    /// # Safety
+    /// Host memory `dst` must remain valid and not be read until `stream` synchronizes.
+    pub unsafe fn copy_to_host_async<T: Copy>(
+        &self,
+        dst: &mut [T],
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        let nbytes = std::mem::size_of_val(dst);
+        if nbytes == 0 {
+            return Ok(());
+        }
+        if nbytes > self.bytes {
+            return Err(format!(
+                "async device copy size {nbytes} exceeds buffer size {}",
+                self.bytes
+            ));
+        }
+        let rc = (self.api.cu_memcpy_dtoh_async)(
+            dst.as_mut_ptr().cast::<c_void>(),
+            self.ptr,
+            nbytes,
+            stream,
+        );
+        if rc != 0 {
+            Err(format!("cuMemcpyDtoHAsync_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Copy `bytes` from another GPU device buffer synchronously.
+    pub fn copy_from_device(&self, src: &CudaDeviceBuf, bytes: usize) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > self.bytes || bytes > src.bytes {
+            return Err(format!(
+                "device-to-device copy size {bytes} out of bounds (dst={}, src={})",
+                self.bytes, src.bytes
+            ));
+        }
+        let rc = unsafe { (self.api.cu_memcpy_dtod)(self.ptr, src.ptr, bytes) };
+        if rc != 0 {
+            return Err(format!("cuMemcpyDtoD_v2 failed with CUDA error {rc}"));
+        }
+        let sync_rc = unsafe { (self.api.cu_stream_synchronize)(ptr::null_mut()) };
+        if sync_rc != 0 {
+            Err(format!(
+                "cuStreamSynchronize failed after cuMemcpyDtoD_v2 with CUDA error {sync_rc}"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously copy `bytes` from another GPU device buffer on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `CUstream` in the active CUDA context.
+    pub unsafe fn copy_from_device_async(
+        &self,
+        src: &CudaDeviceBuf,
+        bytes: usize,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > self.bytes || bytes > src.bytes {
+            return Err(format!(
+                "async device-to-device copy size {bytes} out of bounds (dst={}, src={})",
+                self.bytes, src.bytes
+            ));
+        }
+        let rc = (self.api.cu_memcpy_dtod_async)(self.ptr, src.ptr, bytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemcpyDtoDAsync_v2 failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Asynchronously zero the entire buffer on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `CUstream` in the active CUDA context.
+    pub unsafe fn zero_async(&self, stream: *mut c_void) -> Result<(), String> {
+        if self.bytes == 0 {
+            return Ok(());
+        }
+        let rc = (self.api.cu_memset_d8_async)(self.ptr, 0, self.bytes, stream);
+        if rc != 0 {
+            Err(format!("cuMemsetD8Async failed with CUDA error {rc}"))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Drop for CudaDeviceBuf {
@@ -930,6 +1097,7 @@ impl Drop for CudaDeviceBuf {
 pub struct NvrtcCudaRuntime {
     nvrtc: &'static NvrtcApi,
     cuda: &'static CudaDriverApi,
+    device: c_int,
     info: NvrtcDeviceInfo,
 }
 
@@ -965,18 +1133,34 @@ impl NvrtcCudaRuntime {
             return Err(format!("cuDeviceGet({device_ordinal}) failed ({rc})"));
         }
 
-        // Preserve PyTorch's bound context if already current; else retain primary context.
+        // Preserve an active current context only if it already targets `dev`; otherwise retain
+        // and bind `dev`'s primary context so all modules/attributes operate on `device_ordinal`.
         let mut cur_ctx: *mut c_void = ptr::null_mut();
         let rc = unsafe { (cuda.cu_ctx_get_current)(&mut cur_ctx) };
-        if rc != 0 || cur_ctx.is_null() {
+        let mut need_bind = rc != 0 || cur_ctx.is_null();
+        if !need_bind {
+            let mut cur_dev: c_int = -1;
+            let rc_cd = unsafe { (cuda.cu_ctx_get_device)(&mut cur_dev) };
+            if rc_cd != 0 || cur_dev != dev {
+                need_bind = true;
+            }
+        }
+        if need_bind {
             let mut primary: *mut c_void = ptr::null_mut();
             let rc_ret = unsafe { (cuda.cu_device_primary_ctx_retain)(&mut primary, dev) };
             if rc_ret != 0 || primary.is_null() {
-                return Err(format!("cuDevicePrimaryCtxRetain failed ({rc_ret})"));
+                return Err(format!("cuDevicePrimaryCtxRetain({device_ordinal}) failed ({rc_ret})"));
             }
             let rc_set = unsafe { (cuda.cu_ctx_set_current)(primary) };
             if rc_set != 0 {
-                return Err(format!("cuCtxSetCurrent failed ({rc_set})"));
+                return Err(format!("cuCtxSetCurrent({device_ordinal}) failed ({rc_set})"));
+            }
+            let mut bound_dev: c_int = -1;
+            let rc_chk = unsafe { (cuda.cu_ctx_get_device)(&mut bound_dev) };
+            if rc_chk != 0 || bound_dev != dev {
+                return Err(format!(
+                    "cuCtxGetDevice mismatch after bind: expected device {dev}, got {bound_dev} (rc={rc_chk})"
+                ));
             }
         }
 
@@ -1027,7 +1211,51 @@ impl NvrtcCudaRuntime {
             nvrtc_library_path: nvrtc.path.clone(),
         };
 
-        Ok(Self { nvrtc, cuda, info })
+        Ok(Self {
+            nvrtc,
+            cuda,
+            device: dev,
+            info,
+        })
+    }
+
+    /// Verify the thread-current CUDA context matches `self.info.device_ordinal`, binding the
+    /// device primary context if none is current or returning an error if bound to another device.
+    pub fn ensure_current_device(&self) -> Result<(), String> {
+        let mut cur_ctx: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.cuda.cu_ctx_get_current)(&mut cur_ctx) };
+        if rc != 0 {
+            return Err(format!("cuCtxGetCurrent failed with CUDA error {rc}"));
+        }
+        if cur_ctx.is_null() {
+            let mut primary: *mut c_void = ptr::null_mut();
+            let rc_ret = unsafe { (self.cuda.cu_device_primary_ctx_retain)(&mut primary, self.device) };
+            if rc_ret != 0 || primary.is_null() {
+                return Err(format!(
+                    "cuDevicePrimaryCtxRetain({}) failed with CUDA error {rc_ret}",
+                    self.info.device_ordinal
+                ));
+            }
+            let rc_set = unsafe { (self.cuda.cu_ctx_set_current)(primary) };
+            if rc_set != 0 {
+                return Err(format!(
+                    "cuCtxSetCurrent({}) failed with CUDA error {rc_set}",
+                    self.info.device_ordinal
+                ));
+            }
+        }
+        let mut cur_dev: c_int = -1;
+        let rc_dev = unsafe { (self.cuda.cu_ctx_get_device)(&mut cur_dev) };
+        if rc_dev != 0 {
+            return Err(format!("cuCtxGetDevice failed with CUDA error {rc_dev}"));
+        }
+        if cur_dev != self.device {
+            return Err(format!(
+                "current CUDA context device {cur_dev} does not match runtime device {} ({})",
+                self.info.device_ordinal, self.device
+            ));
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1271,6 +1499,7 @@ impl NvrtcCudaRuntime {
         if binary.is_empty() {
             return Err("cannot load empty CUBIN/PTX binary".into());
         }
+        self.ensure_current_device()?;
         let mut mod_handle: *mut c_void = ptr::null_mut();
         let rc = unsafe {
             (self.cuda.cu_module_load_data)(&mut mod_handle, binary.as_ptr().cast::<c_void>())
@@ -1298,6 +1527,149 @@ impl NvrtcCudaRuntime {
                 bytes,
             })
         }
+    }
+
+    /// Allocate `bytes` of zero-initialized GPU device memory.
+    pub fn alloc_zeros(&self, bytes: usize) -> Result<CudaDeviceBuf, String> {
+        let buf = self.alloc_bytes(bytes)?;
+        if bytes > 0 {
+            unsafe {
+                buf.zero_async(ptr::null_mut())?;
+            }
+            let sync_rc = unsafe { (self.cuda.cu_stream_synchronize)(ptr::null_mut()) };
+            if sync_rc != 0 {
+                return Err(format!(
+                    "cuStreamSynchronize failed after alloc_zeros with CUDA error {sync_rc}"
+                ));
+            }
+        }
+        Ok(buf)
+    }
+
+    /// Allocate GPU device memory sized to `src` and copy `src` onto the GPU synchronously.
+    pub fn alloc_slice<T: Copy>(&self, src: &[T]) -> Result<CudaDeviceBuf, String> {
+        let bytes = std::mem::size_of_val(src);
+        let buf = self.alloc_bytes(bytes)?;
+        if bytes > 0 {
+            buf.copy_from_host(src)?;
+        }
+        Ok(buf)
+    }
+
+    /// Query `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` for the active runtime device.
+    /// Falls back to base `MAX_SHARED_MEMORY_PER_BLOCK` only when the opt-in attribute is
+    /// unsupported or returns zero; propagates all other CUDA errors directly.
+    pub fn max_shared_mem_per_block_optin(&self) -> Result<i32, String> {
+        self.ensure_current_device()?;
+        let mut val: c_int = 0;
+        let rc = unsafe {
+            (self.cuda.cu_device_get_attribute)(
+                &mut val,
+                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+                self.device,
+            )
+        };
+        if rc == 0 && val > 0 {
+            return Ok(val);
+        }
+        if rc != 0 && rc != CUDA_ERROR_INVALID_VALUE && rc != CUDA_ERROR_NOT_SUPPORTED {
+            return Err(format!(
+                "cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) failed with CUDA error {rc}"
+            ));
+        }
+        let rc_base = unsafe {
+            (self.cuda.cu_device_get_attribute)(
+                &mut val,
+                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+                self.device,
+            )
+        };
+        if rc_base != 0 || val <= 0 {
+            return Err(format!(
+                "cuDeviceGetAttribute(MAX_SHARED_MEMORY_PER_BLOCK) failed (optin_rc={rc}, base_rc={rc_base}, val={val})"
+            ));
+        }
+        Ok(val)
+    }
+
+    /// Query a CUDA kernel function attribute (`cuFuncGetAttribute`) with strict error reporting.
+    pub fn get_func_attribute(&self, func: CudaFunction, attrib: c_int) -> Result<i32, String> {
+        if func.handle.is_null() {
+            return Err("cuFuncGetAttribute called with null CUfunction handle".into());
+        }
+        self.ensure_current_device()?;
+        let mut val: c_int = 0;
+        let rc = unsafe { (self.cuda.cu_func_get_attribute)(&mut val, attrib, func.handle) };
+        if rc != 0 {
+            Err(format!(
+                "cuFuncGetAttribute(attrib={attrib}) failed with CUDA error {rc}"
+            ))
+        } else {
+            Ok(val)
+        }
+    }
+
+    /// Query statically allocated shared memory per block (`CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`).
+    pub fn func_static_shared_size(&self, func: CudaFunction) -> Result<i32, String> {
+        self.get_func_attribute(func, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES)
+    }
+
+    /// Set a CUDA kernel function attribute (`cuFuncSetAttribute`) with strict error reporting.
+    pub fn set_func_attribute(
+        &self,
+        func: CudaFunction,
+        attrib: c_int,
+        value: i32,
+    ) -> Result<(), String> {
+        if func.handle.is_null() {
+            return Err("cuFuncSetAttribute called with null CUfunction handle".into());
+        }
+        self.ensure_current_device()?;
+        let rc = unsafe { (self.cuda.cu_func_set_attribute)(func.handle, attrib, value) };
+        if rc != 0 {
+            Err(format!(
+                "cuFuncSetAttribute(attrib={attrib}, value={value}) failed with CUDA error {rc}"
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Opt a kernel into dynamic shared memory beyond the default 46,080 B / 48 KB cap via
+    /// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`, subtracting the kernel's static shared
+    /// memory (`CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`) from the device opt-in capacity.
+    pub fn set_func_max_dynamic_shared_size(
+        &self,
+        func: CudaFunction,
+        bytes: usize,
+    ) -> Result<(), String> {
+        let req_i32 = i32::try_from(bytes).map_err(|_| {
+            format!("requested dynamic shared memory size {bytes} exceeds i32::MAX")
+        })?;
+        let max_optin = self.max_shared_mem_per_block_optin()?;
+        let static_smem = self.func_static_shared_size(func)?;
+        if static_smem < 0 {
+            return Err(format!(
+                "invalid negative static shared memory size {static_smem} reported by cuFuncGetAttribute"
+            ));
+        }
+        let avail = max_optin.saturating_sub(static_smem).max(0);
+        if req_i32 > avail {
+            return Err(format!(
+                "requested dynamic shared memory {bytes} B exceeds device {} available opt-in limit {avail} B (opt-in={max_optin} B, static={static_smem} B)",
+                self.info.device_name
+            ));
+        }
+        self.set_func_attribute(
+            func,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            req_i32,
+        )
+        .map_err(|e| {
+            format!(
+                "failed to set max dynamic shared memory to {bytes} B (opt-in={max_optin} B, static={static_smem} B, avail={avail} B): {e}"
+            )
+        })
     }
 
     /// Launch a compiled CUDA kernel on `stream` (pass `ptr::null_mut()` for default stream).
@@ -1781,5 +2153,83 @@ extern "C" __global__ void fg_graph_accum_f64(double* __restrict__ acc, double i
         d_acc.copy_to_host(&mut host).expect("copy to host");
         let max_err = host.iter().map(|&v| (v - 5.0).abs()).fold(0.0_f64, f64::max);
         assert!(max_err < 1e-12, "graph replay max_err={max_err:e}");
+    }
+
+    #[test]
+    fn test_nvrtc_set_func_max_dynamic_shared_size() {
+        let rt = match NvrtcCudaRuntime::init(0, &[]) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("[nvrtc_driver] CUDA/NVRTC unavailable on host: {e}");
+                return;
+            }
+        };
+        rt.ensure_current_device()
+            .expect("current CUDA context must match runtime device");
+        const SMEM_SRC: &str = r#"
+extern "C" __global__ void fg_dyn_smem_test(double* __restrict__ out, int n_d) {
+    __shared__ double s_static[2048];
+    extern __shared__ double buf[];
+    int i = threadIdx.x;
+    if (i < n_d) {
+        s_static[i] = (double)i;
+        buf[i] = s_static[i];
+    }
+    __syncthreads();
+    if (i == 0) {
+        double s = 0.0;
+        for (int k = 0; k < n_d; ++k) s += buf[k];
+        out[0] = s;
+    }
+}
+"#;
+        let max_optin = rt.max_shared_mem_per_block_optin().expect("query opt-in smem");
+        assert!(max_optin >= 48 * 1024, "unexpected opt-in smem limit {max_optin}");
+
+        let art = rt
+            .compile_cached(SMEM_SRC, "fg_dyn_smem_test_static", None, &[], None, true)
+            .expect("compile smem test kernel");
+        let module = rt.load_module(&art.binary).expect("load module");
+        let func = module.get_function("fg_dyn_smem_test").expect("get func");
+
+        let static_smem = rt.func_static_shared_size(func).expect("query static smem");
+        assert!(
+            static_smem >= 2048 * 8,
+            "expected >= 16384 B static shared memory, got {static_smem}"
+        );
+        let avail = (max_optin - static_smem).max(0) as usize;
+
+        // Request > 46,080 B if supported after subtracting static smem; cap cleanly to avail.
+        let req_bytes = (64 * 1024usize).min(avail);
+        rt.set_func_max_dynamic_shared_size(func, req_bytes)
+            .expect("set max dynamic shared size");
+
+        // Requesting > (max_optin - static_smem) must fail even when <= max_optin!
+        assert!(rt
+            .set_func_max_dynamic_shared_size(func, avail + 1024)
+            .is_err());
+
+        let d_out = rt.alloc_zeros(std::mem::size_of::<f64>()).expect("alloc out");
+        let mut p_out = d_out.device_ptr();
+        let mut n_d: i32 = 256;
+        let mut params: [*mut c_void; 2] = [
+            (&mut p_out as *mut u64).cast::<c_void>(),
+            (&mut n_d as *mut i32).cast::<c_void>(),
+        ];
+        unsafe {
+            rt.launch_kernel(
+                func,
+                [1, 1, 1],
+                [256, 1, 1],
+                req_bytes as u32,
+                ptr::null_mut(),
+                &mut params,
+            )
+            .expect("launch kernel with extended dynamic shared memory");
+        }
+        rt.synchronize().expect("sync");
+        let mut host = [0.0_f64; 1];
+        d_out.copy_to_host(&mut host).expect("copy out");
+        assert!((host[0] - 32640.0).abs() < 1e-12, "unexpected smem sum {}", host[0]);
     }
 }

@@ -1208,7 +1208,8 @@ def _build_robot_bundle_from_root(
                     'mu': mu_g, 'restitution': rest_g, 'is_foot': is_foot, 'name': f'{bp.name}_{gp.name}',
                 })
                 mesh_colliders.append(MeshColliderSpec(
-                    name=f'{bp.name}_mc_{gidx}', body_id=bid, geom_type='capsule',
+                    name=f'{bp.name}_mc_{gidx}', body_id=bid,
+                    geom_type='cylinder' if isinstance(shp, CylinderShape) else 'capsule',
                     dims=(r_c, hh), local_pose_7d=(*_clean_tuple(g_pos), *_clean_tuple(g_q)),
                 ))
             elif isinstance(shp, BoxShape):

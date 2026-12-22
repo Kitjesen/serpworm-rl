@@ -25,7 +25,6 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -50,6 +49,7 @@ from flexgraph.sdf_world import (
     ComposableSDFWorld,
     CylinderSDF,
     DifferenceSDF,
+    GridHeightFieldSDF,
     HeightFieldSDF,
     IntersectionSDF,
     SDFPrimitive,
@@ -59,6 +59,7 @@ from flexgraph.sdf_world import (
     UnionSDF,
     VoxelGridSDF,
 )
+from flexgraph.shared_kernels import load_common_cuh
 from flexgraph.solver import CondensedBundleRom, _apply_timoshenko_shear
 from serpworm.physics.rom_nvrtc import NvrtcModule, is_nvrtc_available
 
@@ -67,8 +68,6 @@ __all__ = [
     'is_gpu_nvrtc_available',
 ]
 
-_COMMON_CUH_PATH = Path(__file__).resolve().parent / 'csrc' / 'flexgraph_common.cuh'
-_COMMON_CUH_CACHE: str | None = None
 _MODULE_CACHE: dict[tuple[str, int], NvrtcModule] = {}
 
 # Exact 26-entry symmetric sparse layout of 12x12 Euler-Bernoulli / Timoshenko local matrices
@@ -100,10 +99,7 @@ def is_gpu_nvrtc_available() -> bool:
 
 
 def _load_common_cuh() -> str:
-    global _COMMON_CUH_CACHE
-    if _COMMON_CUH_CACHE is None:
-        _COMMON_CUH_CACHE = _COMMON_CUH_PATH.read_text(encoding='utf-8')
-    return _COMMON_CUH_CACHE
+    return load_common_cuh()
 
 
 def _pack_sparse26(mat12: torch.Tensor) -> list[float]:
@@ -116,6 +112,127 @@ def _ptr(t: torch.Tensor | None) -> ctypes.c_void_p:
     return ctypes.c_void_p(int(t.data_ptr()))
 
 
+_GRID_HFIELD_DEVICE_CUH = """
+#if FG_USE_FP64
+#define _ghf_floor(x) floor(x)
+#else
+#define _ghf_floor(x) floorf(x)
+#endif
+
+__device__ __forceinline__ real_t _ghf_at(const real_t* h, int nx, int ny, int ix, int iy) {
+    int cx = (ix < 0) ? 0 : ((ix >= nx) ? (nx - 1) : ix);
+    int cy = (iy < 0) ? 0 : ((iy >= ny) ? (ny - 1) : iy);
+    return __ldg(h + (cx * ny + cy));
+}
+
+__device__ __forceinline__ void _ghf_cr_w(real_t t, real_t w[4], real_t dw[4]) {
+    real_t t2 = t * t;
+    real_t t3 = t2 * t;
+    w[0] = R(-0.5) * t + t2 - R(0.5) * t3;
+    w[1] = R(1.0) - R(2.5) * t2 + R(1.5) * t3;
+    w[2] = R(0.5) * t + R(2.0) * t2 - R(1.5) * t3;
+    w[3] = R(-0.5) * t2 + R(0.5) * t3;
+    dw[0] = R(-0.5) + R(2.0) * t - R(1.5) * t2;
+    dw[1] = R(-5.0) * t + R(4.5) * t2;
+    dw[2] = R(0.5) + R(4.0) * t - R(4.5) * t2;
+    dw[3] = R(-1.0) * t + R(1.5) * t2;
+}
+
+__device__ __forceinline__ SdfHit sdf_grid_hfield(
+    real_t px, real_t py, real_t pz,
+    const real_t* h, const real_t* mat_grid, int nx, int ny,
+    real_t x0, real_t x1, real_t y0, real_t y1, real_t z_off,
+    int is_bicubic, int has_mats, int default_mat_id
+) {
+    real_t span_x = r_max(x1 - x0, R(1e-12));
+    real_t span_y = r_max(y1 - y0, R(1e-12));
+    real_t dx = span_x / (real_t)(nx - 1);
+    real_t dy = span_y / (real_t)(ny - 1);
+    bool in_x = (px >= x0 && px <= x1);
+    bool in_y = (py >= y0 && py <= y1);
+    real_t fx = r_clamp((px - x0) / span_x, R(0.0), R(1.0)) * (real_t)(nx - 1);
+    real_t fy = r_clamp((py - y0) / span_y, R(0.0), R(1.0)) * (real_t)(ny - 1);
+    int ix = (int)_ghf_floor(fx);
+    if (ix > nx - 2) ix = nx - 2;
+    if (ix < 0) ix = 0;
+    int iy = (int)_ghf_floor(fy);
+    if (iy > ny - 2) iy = ny - 2;
+    if (iy < 0) iy = 0;
+    real_t tx = fx - (real_t)ix;
+    real_t ty = fy - (real_t)iy;
+    real_t zh = R(0.0), hx = R(0.0), hy = R(0.0);
+    if (is_bicubic == 0) {
+        real_t h00 = _ghf_at(h, nx, ny, ix, iy);
+        real_t h10 = _ghf_at(h, nx, ny, ix + 1, iy);
+        real_t h01 = _ghf_at(h, nx, ny, ix, iy + 1);
+        real_t h11 = _ghf_at(h, nx, ny, ix + 1, iy + 1);
+        zh = (R(1.0) - tx) * (R(1.0) - ty) * h00
+           + tx * (R(1.0) - ty) * h10
+           + (R(1.0) - tx) * ty * h01
+           + tx * ty * h11;
+        hx = ((R(1.0) - ty) * (h10 - h00) + ty * (h11 - h01)) / dx;
+        hy = ((R(1.0) - tx) * (h01 - h00) + tx * (h11 - h10)) / dy;
+    } else {
+        real_t wx[4], dwx[4], wy[4], dwy[4];
+        _ghf_cr_w(tx, wx, dwx);
+        _ghf_cr_w(ty, wy, dwy);
+        real_t hx_raw = R(0.0), hy_raw = R(0.0);
+        #pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                real_t hab = _ghf_at(h, nx, ny, ix + a - 1, iy + b - 1);
+                zh += (wx[a] * wy[b]) * hab;
+                hx_raw += (dwx[a] * wy[b]) * hab;
+                hy_raw += (wx[a] * dwy[b]) * hab;
+            }
+        }
+        hx = hx_raw / dx;
+        hy = hy_raw / dy;
+    }
+    if (!in_x) hx = R(0.0);
+    if (!in_y) hy = R(0.0);
+    real_t inv_n = R(1.0) / r_sqrt(R(1.0) + hx * hx + hy * hy);
+    SdfHit res;
+    res.phi = (pz - (z_off + zh)) * inv_n;
+    res.normal[0] = -hx * inv_n;
+    res.normal[1] = -hy * inv_n;
+    res.normal[2] = inv_n;
+    real_t inv_tx = R(1.0) / r_sqrt(R(1.0) + hx * hx);
+    res.tangent[0] = inv_tx;
+    res.tangent[1] = R(0.0);
+    res.tangent[2] = hx * inv_tx;
+    res.arc_s = px;
+    if (has_mats != 0 && mat_grid != nullptr) {
+        int jmx = (int)_ghf_floor(fx + R(0.5));
+        if (jmx < 0) jmx = 0;
+        if (jmx >= nx) jmx = nx - 1;
+        int jmy = (int)_ghf_floor(fy + R(0.5));
+        if (jmy < 0) jmy = 0;
+        if (jmy >= ny) jmy = ny - 1;
+        res.mat_id = (int)(mat_grid[jmx * ny + jmy] + R(0.5));
+    } else {
+        res.mat_id = default_mat_id;
+    }
+    return res;
+}
+"""
+
+
+def _encode_grid_hfield(cg: Any, prim: GridHeightFieldSDF) -> tuple[int, int, int, int, int, int, int]:
+    """Pack a GridHeightFieldSDF into constant float buffer ``cg`` and return metadata."""
+    h = prim.heights.detach().cpu()
+    nx, ny = int(h.shape[0]), int(h.shape[1])
+    x0, x1 = prim.x_range
+    y0, y1 = prim.y_range
+    meta_off = cg._alloc([x0, x1, y0, y1, prim.z_offset])
+    h_off = cg._alloc(h.reshape(-1).tolist())
+    is_bicubic = 1 if prim.interpolation == 'bicubic' else 0
+    has_mats = 1 if prim.mat_ids is not None else 0
+    m_off = cg._alloc(prim.mat_ids.detach().cpu().reshape(-1).tolist()) if prim.mat_ids is not None else 0
+    return meta_off, h_off, m_off, nx, ny, is_bicubic, has_mats
+
+
 # ---------------------------------------------------------------------------
 # ComposableSDFWorld -> Specialized CUDA C++ Device Function Codegen
 # ---------------------------------------------------------------------------
@@ -126,6 +243,7 @@ class _SdfCodegen:
         self.buf: list[float] = []
         self.tmp_id: int = 0
         self.has_voxel: bool = False
+        self.has_grid_hfield: bool = False
 
     def _alloc(self, vals: list[float]) -> int:
         off = len(self.buf)
@@ -213,6 +331,16 @@ class _SdfCodegen:
             lines.append(
                 f'    SdfHit {v} = sdf_spline_tube(px, py, pz, sb + {seg_off}, {K}, '
                 f'sb[{meta_off}], sb[{meta_off+1}], sb[{meta_off+2}], {int(prim.mat_id)}, {awo});'
+            )
+            return v
+        if isinstance(prim, GridHeightFieldSDF):
+            self.has_grid_hfield = True
+            meta_off, h_off, m_off, nx, ny, is_bicubic, has_mats = _encode_grid_hfield(self, prim)
+            m_ptr = f'sb + {m_off}' if has_mats else 'nullptr'
+            lines.append(
+                f'    SdfHit {v} = sdf_grid_hfield(px, py, pz, sb + {h_off}, {m_ptr}, {nx}, {ny}, '
+                f'sb[{meta_off}], sb[{meta_off+1}], sb[{meta_off+2}], sb[{meta_off+3}], sb[{meta_off+4}], '
+                f'{is_bicubic}, {has_mats}, {int(prim.mat_id)});'
             )
             return v
         if isinstance(prim, VoxelGridSDF):
@@ -312,8 +440,10 @@ __device__ __forceinline__ SdfHit sdf_voxel_grid(
     return h;
 }
 """
+        ghf_helper = _GRID_HFIELD_DEVICE_CUH if self.has_grid_hfield else ''
         fn = (
             voxel_helper
+            + ghf_helper
             + '\n__device__ __forceinline__ SdfHit sdf_world_query('
             + 'real_t px, real_t py, real_t pz, const real_t* __restrict__ sb) {\n'
             + '\n'.join(lines)
