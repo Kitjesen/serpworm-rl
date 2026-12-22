@@ -379,6 +379,77 @@ class HardwareConfig:
         )
 
     @classmethod
+    def v5_wood_calibrated(
+        cls,
+        tendon_pairing: TendonPairing = 'independent_10d',
+        report_path: str | Path | None = None,
+    ) -> HardwareConfig:
+        """Pure open-loop wood-board preset calibrated in v5.2 (FP64 FEM, uniform Coulomb-consistent mu)."""
+        params: dict[str, Any] = {
+            'wheel_mu': 0.514684,
+            'wheel_mu_lat_ratio': 0.942254,
+            'wheel_rolling': 0.022575,
+            'wheel_clutch_drag_nm': 0.000639,
+            'wheel_patch_radius_m': 0.002764,
+            'yaw_kp': 14.652593,
+            'yaw_kd': 0.206534,
+            'yaw_torque_limit_nm': 0.911349,
+            'yaw_speed_limit_rad_s': 7.962704,
+            'servo_neutral_deg': 51.906104,
+        }
+        if report_path is not None:
+            loaded = json.loads(Path(report_path).read_text(encoding='utf-8'))
+            cal = loaded.get('calibrated_params', loaded)
+            for key in tuple(params.keys()):
+                if key in cal:
+                    params[key] = float(cal[key])
+
+        base = cls.v9_needle_clutch(tendon_pairing=tendon_pairing, terrain='hard')
+        mu = float(params['wheel_mu'])
+        return replace(
+            base,
+            name='v5_wood_calibrated',
+            wheel_mu=mu,
+            wheel_pivot_mu=mu,
+            wheel_mu_lat_ratio=float(params['wheel_mu_lat_ratio']),
+            wheel_rolling=float(params['wheel_rolling']),
+            wheel_clutch_drag_nm=float(params['wheel_clutch_drag_nm']),
+            wheel_patch_radius_m=float(params['wheel_patch_radius_m']),
+            yaw_kp_nm_rad=float(params['yaw_kp']),
+            yaw_kd_nms_rad=float(params['yaw_kd']),
+            yaw_torque_limit_nm=float(params['yaw_torque_limit_nm']),
+            yaw_speed_limit_rad_s=float(params['yaw_speed_limit_rad_s']),
+            servo_neutral_deg=float(params['servo_neutral_deg']),
+            strip_chord_m=0.1140,
+            tendon_rest_base_m=0.1140,
+            plate_stop_gap_m=0.081,
+            strip_thickness_m=0.000220,
+            stress_free_bow_m=0.0300,
+            rayleigh_beta=0.0005,
+            ratchet_backlash_rad=math.radians(1.8),
+            wheel_static_mu_ratio=1.15,
+            yaw_static_friction_nm=0.035,
+            tendon_capstan_mu_theta=0.18,
+            tendon_slack_m=0.0114,
+            servo_deadband_rad=math.radians(0.50),
+            yaw_filter_tau_s=0.030,
+            yaw_slew_rad_s=14.0,
+            yaw_hard_limit_deg=65.0,
+            yaw_action_limit_deg=60.0,
+            strip_thin_shell_compat=False,
+            timoshenko_shear=False,
+        )
+
+    @classmethod
+    def v2_wood_calibrated(
+        cls,
+        report_path: str | Path | None = None,
+    ) -> HardwareConfig:
+        """Wood-board calibrated preset for the canonical 6-segment ``integrated_head_v2`` (2026-12-04)."""
+        from serpworm.thesis_v2.spec import make_v2_wood_calibrated_hardware
+        return make_v2_wood_calibrated_hardware(report_path=report_path)
+
+    @classmethod
     def legacy_v5(cls) -> HardwareConfig:
         """Exact v5 contract parameters for numerical parity tests."""
         return cls(
@@ -495,6 +566,25 @@ class DomainRandConfig:
             wheel_patch_radius_range=(0.0025, 0.0065),
             ratchet_backlash_deg_range=(0.5, 3.0),
             clutch_drag_nm_range=(0.0006, 0.0040),
+        )
+
+    @classmethod
+    def v5_wood_calibrated(cls, enabled: bool = False, dr_ramp_rollouts: int = 20) -> DomainRandConfig:
+        """Domain randomization centered directly on the v5.2 wood-calibrated nominal preset."""
+        return cls(
+            enabled=bool(enabled),
+            dr_ramp_rollouts=int(dr_ramp_rollouts),
+            wheel_mu_range=(0.38, 0.66),
+            wheel_rolling_range=(0.014, 0.034),
+            wheel_mu_lat_ratio_range=(0.85, 1.12),
+            wheel_static_mu_ratio_range=(1.05, 1.28),
+            wheel_patch_radius_range=(0.0016, 0.0045),
+            ratchet_backlash_deg_range=(0.8, 2.8),
+            clutch_drag_nm_range=(0.0003, 0.0014),
+            ground_slope_deg_max=1.5,
+            ground_wave_amp_max_m=0.0010,
+            joint_bias_deg=1.2,
+            gyro_bias_rad_s=0.04,
         )
 
 
