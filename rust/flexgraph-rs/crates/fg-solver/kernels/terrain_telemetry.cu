@@ -132,7 +132,7 @@ __global__ void mpm_hf_coarse_median_cap_kernel(
         }
     }
     if (cnt >= 2) {
-        hfc_cap[idx] = tt_median_sort(vals, cnt) + 0.0025f;
+        hfc_cap[idx] = tt_median_sort(vals, cnt) + 0.0045f;
     } else {
         hfc_cap[idx] = 1.0e30f;
     }
@@ -176,17 +176,17 @@ __global__ void mpm_hf_fine_splat_kernel(
     float fy = (py - y0) * inv_ly * (float)ny - 0.5f;
     int ic = (int)rintf(fx);
     int jc = (int)rintf(fy);
-    for (int ox = -1; ox <= 1; ++ox) {
+    for (int ox = -2; ox <= 2; ++ox) {
         int ix = ic + ox;
         if (ix < 0 || ix >= nx) continue;
         float ddx = (fx - (float)ix) * dx_h;
-        for (int oy = -1; oy <= 1; ++oy) {
+        for (int oy = -2; oy <= 2; ++oy) {
             int iy = jc + oy;
             if (iy < 0 || iy >= ny) continue;
             float ddy = (fy - (float)iy) * dy_h;
             float d2 = ddx * ddx + ddy * ddy;
             if (d2 <= r2_max) {
-                float zd = pz - 0.35f * sqrtf(d2);
+                float zd = pz - 0.32f * sqrtf(d2);
                 atomicMax(hf_ordered + ix * ny + iy, tt_float_to_ordered_int(zd));
             }
         }
@@ -280,7 +280,7 @@ __global__ void mpm_hf_median_clamp_kernel(
     }
     float v_center = (m_in[idx] > 0.5f) ? v_in[idx] : z_floor;
     float med = tt_median9(pat);
-    hf_out[idx] = fmaxf(med - 0.0045f, fminf(v_center, med + 0.0015f));
+    hf_out[idx] = fmaxf(med - 0.0090f, fminf(v_center, med + 0.0035f));
 }
 
 __global__ void mpm_hf_smooth_med9_kernel(

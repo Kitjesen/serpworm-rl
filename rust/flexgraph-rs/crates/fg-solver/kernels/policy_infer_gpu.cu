@@ -182,10 +182,10 @@ struct EstNetOffsets {
 
 __device__ void pi_causal_conv1d_silu(
     int tid, int nt,
-    const float* __restrict__ x_tm, int t_in, int c_in,
+    const float* x_tm, int t_in, int c_in,
     const float* __restrict__ w, const float* __restrict__ b,
     int c_out, int t_out, int channel_major,
-    float* __restrict__ out
+    float* out
 ) {
     const int k_sz = 3;
     const int stride = 2;
@@ -210,10 +210,10 @@ __device__ void pi_causal_conv1d_silu(
 
 __device__ void pi_linear(
     int tid, int nt,
-    const float* __restrict__ x, int in_dim,
+    const float* x, int in_dim,
     const float* __restrict__ w, const float* __restrict__ b,
     int out_dim,
-    float* __restrict__ y
+    float* y
 ) {
     for (int r = tid; r < out_dim; r += nt) {
         const float* wr = w + r * in_dim;
@@ -227,9 +227,9 @@ __device__ void pi_linear(
 
 __device__ void pi_layernorm_silu_inplace(
     int tid,
-    float* __restrict__ x, int dim,
+    float* x, int dim,
     const float* __restrict__ w, const float* __restrict__ b,
-    double* __restrict__ s_mean_invstd
+    volatile double* s_mean_invstd
 ) {
     if (tid == 0) {
         double sum = 0.0;
@@ -284,7 +284,7 @@ __global__ void v2_policy_infer_estnet_kernel(
     __shared__ float s_buf_b[512];
     __shared__ float s_est[16];
     __shared__ float s_act[32];
-    __shared__ double s_ln[2];
+    __shared__ volatile double s_ln[2];
 
     int tid = threadIdx.x;
     int nt = blockDim.x;

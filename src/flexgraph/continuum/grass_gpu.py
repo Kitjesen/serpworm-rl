@@ -512,8 +512,8 @@ extern "C" __global__ void grass_rootmat_soil_kernel(
                 }}
             }}
 
-            # Attenuate discrete column-edge horizontal plowing on compliant root-mat while
-            # preserving 100% vertical bearing and 100% anisotropic Coulomb tangential traction.
+            // Attenuate discrete column-edge horizontal plowing on compliant root-mat while
+            // preserving 100% vertical bearing and 100% anisotropic Coulomb tangential traction.
             real_t F_to_body[3] = {{
                 (fn * R(0.25) * n_to_body[0] + fx_t * tx[0] + fy_t * ty[0]) * w_avg_scale,
                 (fn * R(0.25) * n_to_body[1] + fx_t * tx[1] + fy_t * ty[1]) * w_avg_scale,

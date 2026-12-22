@@ -12,6 +12,14 @@
 //! - `fg-cli load-scene <path> [--json]`
 //! - `fg-cli core-check [--json]`
 //! - `fg-cli core-bench [--iters N] [--json]`
+//! - `fg-cli newton-check [--fp64] [--json]`
+//! - `fg-cli newton-bench [--iters N] [--json]`
+//! - `fg-cli newton-v2-check [--terrain sand|soil|mud|snow|rigid|ramp|all] [--steps N] [--json]`
+//! - `fg-cli newton-sysid-check [--json]`
+//! - `fg-cli newton-v3-check [--json]`
+//! - `fg-cli newton-gpu-bench [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]`
+//! - `fg-cli newton-gpu-full-bench [--n-worlds N] [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]`
+//! - `fg-cli newton-v4-check [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -23,36 +31,47 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fg_contact::{
-    decompose_mesh_into_convex_parts, detect_manifolds_batch, solve_ccd_batch, CcdToiQuery,
-    CollisionFilter, CollisionGroupMask, MeshDecompConfig, NpQueryPair, NpShape,
+    decompose_mesh_into_convex_parts, detect_manifolds_batch, segment_segment_distance,
+    solve_ccd_batch, CcdToiQuery, CollisionFilter, CollisionGroupMask, CollisionPipeline,
+    ContactsBuffer, MeshDecompConfig, NpQueryPair, NpShape, PipelineCollider, PipelineMaterial,
+    PipelineSdfCollider, PipelineSdfSpec,
 };
-use fg_math::{Quat, Se3, Vec3};
+use fg_math::{Mat3, Quat, Se3, Vec3};
 use fg_robots::{
     gltf_to_rigid_flex_graph, load_gltf_file, load_graph_from_path, load_usda_file,
     usda_to_rigid_flex_graph, GltfGraphOptions, SerpWormV2Topology, UsdaGraphOptions,
     V2_NUM_PLATES, V2_NUM_SEGMENTS,
 };
 use fg_solver::{
-    build_go2_tree_rs, compile_articulation_topology, compute_rnea, eval_mpm_stress_return,
-    eval_visuotactile_pad_mesh, identify_torque_dynamics, make_box_mesh, make_straight_rod,
-    muscle_fl, muscle_fp, muscle_fv, probe_nvrtc_cuda, sample_lidar_heightmap_batch,
-    ArticulationTreeRs, CompoundShapeRs, CosseratRodConfig, CosseratRodSolverRs,
+    build_go2_tree_rs, compile_articulation_topology, compute_newton_trajectory_grad,
+    compute_rnea, eval_mpm_stress_return, eval_visuotactile_pad_mesh, identify_torque_dynamics,
+    kamino_active_set_ift_grad, lame_from_e_nu, make_box_mesh, make_straight_rod, make_vec6,
+    muscle_fl, muscle_fp, muscle_fv, probe_nvrtc_cuda, rollout_newton, run_newton_gpu_benchmark,
+    run_serpworm_v2_hetero_batch, sample_lidar_heightmap_batch, vec6_lin_ang, ArticulationTreeRs,
+    CompoundShapeRs, CosseratRodConfig, CosseratRodSolverRs, CoupledMultiSolver,
     DeformableTerrainConfig, DeformableTerrainRs, DfsphConfig, DfsphFluidSolverRs,
     DfsphParticleState, DynamicRigidBodyRs, ElectroMechActuatorCfg, ElectroMechModel,
     ElectroMechState, FeatherstoneBatchPool, FeatherstoneConfig, FeatherstoneSolver,
-    GraphTopologyInput, LidarHeightmapCfg, MpmMaterialCfg, MuscleActuatorCfg, MuscleActuatorModel,
-    NvrtcCudaRuntime, RigidBuoyantBody, RigidShapeRs, RustCcdGpu, RustCosseratRodGpu,
-    RustDeformableTerrainGpu, RustFusedGpuCore, RustV2CoupledEngine, RustVbdTetGpu,
-    SceneColliderFilterRs, SceneMaterialRs, SceneModelRs, SimStateRs, TactileMotion,
-    TerramechContactBody, TopoActuatorInput, TopoBodyInput, TopoJointInput, TorqueSysIdConfig,
-    TorqueTrajectorySample, TriMeshBvh, UnifiedCpuBatchWorldRs, UnifiedCpuWorldRs,
-    UnifiedWorldConfigRs, V2CommandSource, V2PolicySource, V2RenderConfig, V2TerrainConfig,
-    V2TerrainKind, V2TerrainSummary, VbdTetConfig, VbdTetMesh, VbdTetSolverRs, VisuotactileCfg,
-    TERRAMECH_PRESETS,
+    GraphTopologyInput, ImplicitMpmConfig, ImplicitMpmSolverRs, KaminoConfig, KaminoSolverRs,
+    LidarHeightmapCfg, MpmMaterialCfg, MuscleActuatorCfg, MuscleActuatorModel, NewtonBodySpec,
+    NewtonCableSpec, NewtonControl, NewtonDiffParam, NewtonJointKind, NewtonJointSpec,
+    NewtonModel, NewtonModelBuilder, NewtonMpmCloudSpec, NewtonSerpWormV2Config,
+    NewtonSerpWormV2Rig, NewtonSolverSpec, NewtonState, NewtonSysIdConfig, NewtonSysIdOptimizer,
+    NewtonTrajectoryLoss, NewtonV2StepTelemetry, NewtonV2TerrainPreset, NvrtcCudaRuntime,
+    PhysicsSolver, RigidBuoyantBody, RigidShapeRs, RustCcdGpu, RustCosseratRodGpu,
+    RustDeformableTerrainGpu, RustFusedGpuCore, RustImplicitMpmGpu, RustV2CoupledEngine,
+    RustVbdCableGpu, RustVbdTetGpu, SceneColliderFilterRs, SceneMaterialRs, SceneModelRs,
+    SimStateRs, TactileMotion, TerramechContactBody, TopoActuatorInput, TopoBodyInput,
+    TopoJointInput, TorqueSysIdConfig, TorqueTrajectorySample, TriMeshBvh, UnifiedCpuBatchWorldRs,
+    UnifiedCpuWorldRs, UnifiedWorldConfigRs, V2CommandSource, V2PolicySource, V2RenderConfig,
+    V2TerrainConfig, V2TerrainKind, V2TerrainSummary, VbdCableConfig, VbdTetConfig, VbdTetMesh,
+    VbdTetSolverRs, VbdUnifiedSolverRs, VisuotactileCfg, TERRAMECH_PRESETS,
 };
+use fg_solver::newton_diff::{kamino_active_set_adjoint_vjp, NewtonSeriesLoss};
+use fg_solver::newton_gpu_coupled::run_newton_gpu_full_benchmark;
 use serde::Serialize;
 use serpworm_deploy_rs::{
-    simd_backend_name, MlpRuntime, ModelType, SerpWormRuntime, SwbArchive,
+    simd_backend_name, MlpRuntime, ModelType, SerpWormRuntime, SwbArchive, V2PolicyController,
 };
 
 fn usage() -> ! {
@@ -70,7 +89,15 @@ fn usage() -> ! {
            fg-cli v2-sim       --terrain <sand|soil|mud|gravel|grass|all> [--duration 5.0] [--fps 30] [--policy <path.swb>] [--cmd vx,wz] [--path scurve|straight|uturn|circle|figure8|z_path] [--assets-dir <dir>] [--out-dir <dir>] [--save-traj] [--render-mp4] [--render-keyframes] [--render-width 1280] [--render-height 720] [--json]\n\
            fg-cli load-scene   <path> [--json]\n\
            fg-cli core-check   [--json]\n\
-           fg-cli core-bench   [--iters N] [--json]\n"
+           fg-cli core-bench   [--iters N] [--json]\n\
+           fg-cli newton-check [--fp64] [--json]\n\
+           fg-cli newton-bench [--iters N] [--json]\n\
+           fg-cli newton-v2-check [--terrain sand|soil|mud|snow|rigid|ramp|all] [--steps N] [--json]\n\
+           fg-cli newton-sysid-check [--json]\n\
+           fg-cli newton-v3-check [--json]\n\
+           fg-cli newton-gpu-bench [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n\
+           fg-cli newton-gpu-full-bench [--n-worlds N] [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n\
+           fg-cli newton-v4-check [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n"
     );
     process::exit(2);
 }
@@ -474,6 +501,29 @@ fn cmd_deploy_bench(args: &[String]) -> Result<(), String> {
             act_dim: rt.model.act_dim,
             params: rt.total_params,
             file_bytes: rt.file_bytes,
+            simd: simd_backend_name().into(),
+            iters: st.iters,
+            min_us: st.min_us,
+            mean_us: st.mean_us,
+            p50_us: st.p50_us,
+            p95_us: st.p95_us,
+            p99_us: st.p99_us,
+            p99_9_us: st.p99_9_us,
+            max_us: st.max_us,
+            p50_hz: if st.p50_us > 0.0 { 1e6 / st.p50_us } else { 0.0 },
+        }
+    } else if archive.meta.action_size == 17 {
+        let total_params = archive.total_params();
+        let file_bytes = archive.file_bytes;
+        let mut ctrl = V2PolicyController::from_archive(archive)?;
+        let st = ctrl.bench_inference(iters, warmup);
+        DeployBenchReport {
+            model_type: ctrl.meta.model_type.as_str().into(),
+            robot_name: "integrated_head_v2".into(),
+            obs_dim: ctrl.meta.frame_size * ctrl.meta.history_len,
+            act_dim: ctrl.meta.action_size,
+            params: total_params,
+            file_bytes,
             simd: simd_backend_name().into(),
             iters: st.iters,
             min_us: st.min_us,
@@ -2099,6 +2149,3843 @@ fn cmd_core_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct NewtonCheckReport {
+    zero_python: bool,
+    fp64: bool,
+    all_ok: bool,
+    pipeline_ok: bool,
+    pipeline_pair_tests: usize,
+    pipeline_plane_pen_m: f64,
+    kamino_ok: bool,
+    kamino_loop_err_m: f64,
+    kamino_loop_swing_m: f64,
+    kamino_ang_mom_drift: f64,
+    kamino_ke_drift: f64,
+    implicit_mpm_ok: bool,
+    implicit_mpm_cfl: f64,
+    implicit_mpm_lin_mom_err: f64,
+    implicit_mpm_ang_mom_err: f64,
+    implicit_mpm_gpu_status: String,
+    vbd_cable_ok: bool,
+    vbd_cantilever_rel_err: f64,
+    vbd_self_col_min_ratio: f64,
+    vbd_cable_gpu_status: String,
+    coupled_hetero_ok: bool,
+    coupled_hetero_steps: u64,
+    coupled_hetero_time_err_s: f64,
+    gpu_error: Option<String>,
+}
+
+fn build_kamino_four_bar_model() -> Result<(NewtonModel, usize), String> {
+    let mut builder = NewtonModelBuilder::new();
+    let w = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+
+    let l1 = 0.30_f64;
+    let l2 = 0.40_f64;
+    let c = 60.0_f64.to_radians().cos();
+    let s = 60.0_f64.to_radians().sin();
+    let o2 = Vec3::new(0.0, 0.0, 0.0);
+    let a = Vec3::new(l1 * c, 0.0, -l1 * s);
+    let b = Vec3::new(l2 + l1 * c, 0.0, -l1 * s);
+    let o4 = Vec3::new(l2, 0.0, 0.0);
+
+    let ground = builder.add_body(NewtonBodySpec {
+        world_id: w,
+        name: "ground".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let crank = builder.add_body(NewtonBodySpec {
+        world_id: w,
+        name: "crank".to_string(),
+        mass: 1.0,
+        i_body: [0.01, 0.01, 0.01],
+        initial_pose: Se3::new((o2 + a) * 0.5, Quat::IDENTITY),
+        linear_damping: 0.01,
+        angular_damping: 0.01,
+        ..NewtonBodySpec::default()
+    });
+    let coupler = builder.add_body(NewtonBodySpec {
+        world_id: w,
+        name: "coupler".to_string(),
+        mass: 1.0,
+        i_body: [0.01, 0.01, 0.01],
+        initial_pose: Se3::new((a + b) * 0.5, Quat::IDENTITY),
+        linear_damping: 0.01,
+        angular_damping: 0.01,
+        ..NewtonBodySpec::default()
+    });
+    let rocker = builder.add_body(NewtonBodySpec {
+        world_id: w,
+        name: "rocker".to_string(),
+        mass: 1.0,
+        i_body: [0.01, 0.01, 0.01],
+        initial_pose: Se3::new((b + o4) * 0.5, Quat::IDENTITY),
+        linear_damping: 0.01,
+        angular_damping: 0.01,
+        ..NewtonBodySpec::default()
+    });
+
+    let half_crank = (a - o2) * 0.5;
+    let half_coupler = (b - a) * 0.5;
+    let half_rocker = (o4 - b) * 0.5;
+
+    builder.add_joint(NewtonJointSpec {
+        world_id: w,
+        name: "j_o2".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: ground,
+        body_b: Some(crank),
+        local_anchor_a: o2,
+        local_anchor_b: -half_crank,
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        ..NewtonJointSpec::default()
+    });
+    builder.add_joint(NewtonJointSpec {
+        world_id: w,
+        name: "j_a".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: crank,
+        body_b: Some(coupler),
+        local_anchor_a: half_crank,
+        local_anchor_b: -half_coupler,
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        ..NewtonJointSpec::default()
+    });
+    builder.add_joint(NewtonJointSpec {
+        world_id: w,
+        name: "j_b".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: coupler,
+        body_b: Some(rocker),
+        local_anchor_a: half_coupler,
+        local_anchor_b: -half_rocker,
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        ..NewtonJointSpec::default()
+    });
+    builder.add_joint(NewtonJointSpec {
+        world_id: w,
+        name: "j_o4".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: rocker,
+        body_b: Some(ground),
+        local_anchor_a: half_rocker,
+        local_anchor_b: o4,
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        ..NewtonJointSpec::default()
+    });
+
+    let model = builder.finalize()?;
+    Ok((model, coupler))
+}
+
+fn build_implicit_mpm_column_model(e: f64, nu: f64, rho: f64) -> Result<NewtonModel, String> {
+    let mut positions = Vec::with_capacity(3 * 3 * 8);
+    for ix in 0..3 {
+        for iy in 0..3 {
+            for iz in 0..8 {
+                positions.push(Vec3::new(
+                    0.02 + f64::from(ix) * 0.01,
+                    0.02 + f64::from(iy) * 0.01,
+                    0.02 + f64::from(iz) * 0.01,
+                ));
+            }
+        }
+    }
+    let n = positions.len();
+    let mut builder = NewtonModelBuilder::new();
+    let w = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+    builder.add_material(PipelineMaterial::default());
+    builder.add_mpm_cloud(NewtonMpmCloudSpec {
+        world_id: w,
+        name: "stiff_column".to_string(),
+        positions,
+        volumes: vec![0.01_f64.powi(3); n],
+        density: rho,
+        material: MpmMaterialCfg::drucker_prager(e, nu, 32.0, 0.005),
+    });
+    builder.finalize()
+}
+
+fn build_vbd_cantilever_model() -> Result<NewtonModel, String> {
+    let l_tot = 0.5_f64;
+    let n_seg = 16usize;
+    let h = l_tot / (n_seg as f64);
+    let r = 0.005_f64;
+    let e_mod = 2.0e9_f64;
+    let rho = 1200.0_f64;
+    let verts: Vec<Vec3> = (0..=n_seg)
+        .map(|i| Vec3::new((i as f64) * h, 0.0, 1.0))
+        .collect();
+    let mut builder = NewtonModelBuilder::new();
+    let w = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+    builder.add_cable(NewtonCableSpec {
+        world_id: w,
+        name: "cantilever".to_string(),
+        vertices: verts,
+        radius: r,
+        density: rho,
+        youngs_modulus: e_mod,
+        shear_modulus: e_mod / 2.6,
+        damping: 60.0,
+        pinned_vertices: vec![0, 1],
+        body_attachments: Vec::new(),
+        rest_curvature: false,
+        bending_stiffness_scale: None,
+    });
+    builder.finalize()
+}
+
+fn build_coupled_hetero_model() -> Result<NewtonModel, String> {
+    let mut builder = NewtonModelBuilder::new();
+    let w0 = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+    let w1 = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+    let mat0 = builder.add_material(PipelineMaterial::default());
+
+    // World 0: rigid pendulum with static ground plane and revolute joint.
+    let w0_ground = builder.add_body(NewtonBodySpec {
+        world_id: w0,
+        name: "w0_ground".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let w0_pend = builder.add_body(NewtonBodySpec {
+        world_id: w0,
+        name: "w0_pendulum".to_string(),
+        mass: 1.0,
+        i_body: [0.01, 0.01, 0.01],
+        initial_pose: Se3::new(Vec3::new(0.3, 0.0, 0.5), Quat::IDENTITY),
+        linear_damping: 0.05,
+        angular_damping: 0.05,
+        ..NewtonBodySpec::default()
+    });
+    builder.add_joint(NewtonJointSpec {
+        world_id: w0,
+        name: "w0_hinge".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: w0_ground,
+        body_b: Some(w0_pend),
+        local_anchor_a: Vec3::new(0.0, 0.0, 0.5),
+        local_anchor_b: Vec3::new(-0.3, 0.0, 0.0),
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        ..NewtonJointSpec::default()
+    });
+    builder.add_collider(PipelineCollider {
+        body_id: w0_ground,
+        world_id: w0,
+        shape: NpShape::plane(Vec3::EZ, 0.0),
+        material_id: mat0,
+        is_static: true,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+    builder.add_collider(PipelineCollider {
+        body_id: w0_pend,
+        world_id: w0,
+        shape: NpShape::sphere(0.05),
+        material_id: mat0,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+
+    // World 1: rigid sphere suspended by a VBD cable and interacting with an MPM cloud.
+    let w1_ground = builder.add_body(NewtonBodySpec {
+        world_id: w1,
+        name: "w1_ground".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let sph_mass = 1.0_f64;
+    let sph_r = 0.05_f64;
+    let sph_i = 0.4 * sph_mass * sph_r * sph_r;
+    let w1_sphere = builder.add_body(NewtonBodySpec {
+        world_id: w1,
+        name: "w1_sphere".to_string(),
+        mass: sph_mass,
+        i_body: [sph_i; 3],
+        initial_pose: Se3::new(Vec3::new(0.10, 0.0, 0.09), Quat::IDENTITY),
+        linear_damping: 4.0,
+        angular_damping: 2.0,
+        ..NewtonBodySpec::default()
+    });
+    builder.add_collider(PipelineCollider {
+        body_id: w1_ground,
+        world_id: w1,
+        shape: NpShape::plane(Vec3::EZ, 0.0),
+        material_id: mat0,
+        is_static: true,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+    builder.add_collider(PipelineCollider {
+        body_id: w1_sphere,
+        world_id: w1,
+        shape: NpShape::sphere(sph_r),
+        material_id: mat0,
+        is_static: false,
+        margin: 0.0,
+        ..PipelineCollider::default()
+    });
+
+    let cable_r = 0.005_f64;
+    let n_seg = 8usize;
+    let anchor_z = sph_r + cable_r;
+    let tip_z = 0.09 + anchor_z;
+    let verts: Vec<Vec3> = (0..=n_seg)
+        .map(|i| Vec3::new(0.10, 0.0, tip_z + ((n_seg - i) as f64) * 0.05))
+        .collect();
+    builder.add_cable(NewtonCableSpec {
+        world_id: w1,
+        name: "w1_tether".to_string(),
+        vertices: verts,
+        radius: cable_r,
+        density: 1200.0,
+        youngs_modulus: 2.0e7,
+        shear_modulus: 8.0e6,
+        damping: 4.0,
+        pinned_vertices: vec![0],
+        body_attachments: vec![(n_seg, w1_sphere, Vec3::new(0.0, 0.0, anchor_z))],
+        rest_curvature: false,
+        bending_stiffness_scale: None,
+    });
+
+    let mut positions = Vec::with_capacity(27);
+    for ix in 0..3 {
+        for iy in 0..3 {
+            for iz in 0..3 {
+                positions.push(Vec3::new(
+                    0.08 + f64::from(ix) * 0.02,
+                    -0.02 + f64::from(iy) * 0.02,
+                    0.02 + f64::from(iz) * 0.02,
+                ));
+            }
+        }
+    }
+    builder.add_mpm_cloud(NewtonMpmCloudSpec {
+        world_id: w1,
+        name: "w1_sand".to_string(),
+        positions,
+        volumes: vec![0.01_f64.powi(3); 27],
+        density: 1600.0,
+        material: MpmMaterialCfg::drucker_prager(2.0e5, 0.25, 32.0, 0.005),
+    });
+
+    builder.finalize()
+}
+
+fn build_coupled_hetero_solvers() -> Vec<Box<dyn PhysicsSolver>> {
+    vec![
+        Box::new(KaminoSolverRs::new(KaminoConfig::default())),
+        Box::new(VbdUnifiedSolverRs::new(VbdCableConfig {
+            substeps: 4,
+            vbd_iters: 20,
+            chebyshev_rho: 0.7,
+            self_collision: false,
+            enforce_ground: true,
+            ground_z: 0.0,
+            enable_twist: true,
+            attach_k: 5.0e5,
+            ..VbdCableConfig::default()
+        })),
+        Box::new(ImplicitMpmSolverRs::new(ImplicitMpmConfig {
+            dx: 0.02,
+            substeps: 1,
+            newton_iters: 2,
+            pcg_iters: 20,
+            pcg_tol: 1e-6,
+            damping: 0.5,
+            ground_z: 0.0,
+            ground_mu: 0.6,
+            rigid_mu: 0.5,
+            max_active_nodes: 500_000,
+            enforce_ground: true,
+            advance_rigid_poses: false,
+        })),
+    ]
+}
+
+fn check_pipeline() -> (bool, usize, f64) {
+    // 1. 2-world isolation check
+    let iso_colliders = vec![
+        PipelineCollider {
+            body_id: 0,
+            world_id: 0,
+            shape: NpShape::sphere(0.1),
+            ..PipelineCollider::default()
+        },
+        PipelineCollider {
+            body_id: 1,
+            world_id: 0,
+            shape: NpShape::sphere(0.1),
+            ..PipelineCollider::default()
+        },
+        PipelineCollider {
+            body_id: 2,
+            world_id: 1,
+            shape: NpShape::sphere(0.1),
+            ..PipelineCollider::default()
+        },
+        PipelineCollider {
+            body_id: 3,
+            world_id: 1,
+            shape: NpShape::sphere(0.1),
+            ..PipelineCollider::default()
+        },
+    ];
+    let iso_poses = [
+        Se3::new(Vec3::new(0.0, 0.0, 0.0), Quat::IDENTITY),
+        Se3::new(Vec3::new(0.15, 0.0, 0.0), Quat::IDENTITY),
+        Se3::new(Vec3::new(0.0, 0.0, 0.0), Quat::IDENTITY),
+        Se3::new(Vec3::new(0.12, 0.0, 0.0), Quat::IDENTITY),
+    ];
+    let mut iso_pipe = CollisionPipeline::new(
+        2,
+        0.25,
+        CollisionFilter::new(),
+        vec![PipelineMaterial::default()],
+        iso_colliders,
+    );
+    let mut iso_buf = ContactsBuffer::new();
+    iso_pipe.collide_into(&iso_poses, &mut iso_buf);
+    let w0 = iso_buf.for_world(0);
+    let w1 = iso_buf.for_world(1);
+    let iso_ok = iso_buf.world_ranges == [(0, 1), (1, 2)]
+        && iso_buf.pair_tests == 2
+        && iso_buf.for_world(2).is_empty()
+        && w0.len() == 1
+        && w0[0].world_id == 0
+        && (w0[0].collider_a, w0[0].collider_b) == (0, 1)
+        && (w0[0].penetration - 0.05).abs() < 1e-12
+        && w1.len() == 1
+        && w1[0].world_id == 1
+        && (w1[0].collider_a, w1[0].collider_b) == (2, 3)
+        && (w1[0].penetration - 0.08).abs() < 1e-12;
+
+    // 2. Plane/sphere contact check (second static plane must be skipped)
+    let ps_colliders = vec![
+        PipelineCollider {
+            body_id: 0,
+            world_id: 0,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            is_static: true,
+            ..PipelineCollider::default()
+        },
+        PipelineCollider {
+            body_id: 1,
+            world_id: 0,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            is_static: true,
+            ..PipelineCollider::default()
+        },
+        PipelineCollider {
+            body_id: 2,
+            world_id: 0,
+            shape: NpShape::sphere(0.05),
+            ..PipelineCollider::default()
+        },
+    ];
+    let ps_poses = [
+        Se3::IDENTITY,
+        Se3::IDENTITY,
+        Se3::new(Vec3::new(0.0, 0.0, 0.04), Quat::IDENTITY),
+    ];
+    let mut ps_pipe = CollisionPipeline::new(
+        1,
+        0.2,
+        CollisionFilter::new(),
+        vec![PipelineMaterial::default()],
+        ps_colliders,
+    );
+    let mut ps_buf = ContactsBuffer::new();
+    ps_pipe.collide_into(&ps_poses, &mut ps_buf);
+    let ps_cs = ps_buf.for_world(0);
+    let plane_pen = ps_cs.first().map_or(0.0, |c| c.penetration);
+    let plane_sphere_ok = ps_cs.len() == 2
+        && ps_buf.pair_tests == 2
+        && (ps_cs[0].collider_a, ps_cs[0].collider_b) == (0, 2)
+        && (ps_cs[1].collider_a, ps_cs[1].collider_b) == (1, 2)
+        && ps_cs[0].normal_a_to_b.z() > 0.99
+        && ps_cs[1].normal_a_to_b.z() > 0.99
+        && (plane_pen - 0.01).abs() < 1e-12;
+
+    (iso_ok && plane_sphere_ok, iso_buf.pair_tests, plane_pen)
+}
+
+fn check_kamino() -> Result<(bool, f64, f64, f64, f64), String> {
+    // 1. Closed 4-bar planar linkage loop closure
+    let (loop_model, coupler) = build_kamino_four_bar_model()?;
+    let mut s0 = NewtonState::allocate_for(&loop_model);
+    let mut s1 = NewtonState::allocate_for(&loop_model);
+    let ctrl = NewtonControl::zero_for(&loop_model);
+    let empty_contacts = ContactsBuffer::new();
+    let mut loop_solver = KaminoSolverRs::new(KaminoConfig::default());
+
+    let init_coupler_x = s0.body_pose[coupler].pos.x();
+    let mut max_anchor_err = 0.0_f64;
+    let mut max_swing_dx = 0.0_f64;
+    let mut loop_finite = true;
+    for _ in 0..400 {
+        let stats = loop_solver.step(&loop_model, &s0, &mut s1, &ctrl, &empty_contacts, 0.005)?;
+        loop_finite &= stats.kinetic_energy.is_finite();
+        s0.swap(&mut s1);
+        loop_finite &= s0.is_finite();
+        for j in &loop_model.joints {
+            if let Some(bb) = j.body_b {
+                let pa = s0.body_pose[j.body_a].transform_point(j.local_anchor_a);
+                let pb = s0.body_pose[bb].transform_point(j.local_anchor_b);
+                max_anchor_err = max_anchor_err.max((pb - pa).norm());
+            }
+        }
+        max_swing_dx = max_swing_dx.max((s0.body_pose[coupler].pos.x() - init_coupler_x).abs());
+    }
+    let loop_ok = loop_finite && max_swing_dx > 0.1 && max_anchor_err < 1e-4;
+
+    // 2. Torque-free asymmetric body angular momentum conservation
+    let mut gb = NewtonModelBuilder::new();
+    let gw = gb.add_world(Vec3::ZERO);
+    gb.add_body(NewtonBodySpec {
+        world_id: gw,
+        name: "asymmetric_top".to_string(),
+        mass: 1.0,
+        i_body: [1.0, 2.0, 3.0],
+        initial_pose: Se3::IDENTITY,
+        initial_vel: make_vec6(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.5)),
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        ..NewtonBodySpec::default()
+    });
+    let top_model = gb.finalize()?;
+    let mut t0 = NewtonState::allocate_for(&top_model);
+    let mut t1 = NewtonState::allocate_for(&top_model);
+    let top_ctrl = NewtonControl::zero_for(&top_model);
+    let mut gyro_solver = KaminoSolverRs::new(KaminoConfig {
+        use_gyroscopic: true,
+        ..KaminoConfig::default()
+    });
+
+    let (_, l0) = t0.total_rigid_momentum(&top_model);
+    let l0_norm = l0.norm();
+    let ke0 = t0.total_rigid_kinetic_energy(&top_model);
+    for _ in 0..200 {
+        gyro_solver.step(&top_model, &t0, &mut t1, &top_ctrl, &empty_contacts, 0.01)?;
+        t0.swap(&mut t1);
+    }
+    let (_, l_end) = t0.total_rigid_momentum(&top_model);
+    let ke_end = t0.total_rigid_kinetic_energy(&top_model);
+    let rel_l_err = if l0_norm > 0.0 {
+        (l_end.norm() - l0_norm).abs() / l0_norm
+    } else {
+        f64::INFINITY
+    };
+    let rel_ke_err = if ke0 > 0.0 {
+        (ke_end - ke0).abs() / ke0
+    } else {
+        f64::INFINITY
+    };
+    let rot_angle = t0.body_pose[0].rot.log().norm();
+    let gyro_ok = t0.is_finite() && rot_angle > 0.5 && rel_l_err < 1e-5 && rel_ke_err < 1e-5;
+
+    Ok((
+        loop_ok && gyro_ok,
+        max_anchor_err,
+        max_swing_dx,
+        rel_l_err,
+        rel_ke_err,
+    ))
+}
+
+fn check_implicit_mpm(
+    cuda_rt: Option<&Arc<NvrtcCudaRuntime>>,
+    fp64: bool,
+) -> Result<(bool, f64, f64, f64, &'static str, Option<String>), String> {
+    // 1. Stiff column CFL > 4 stability (20 steps)
+    let e = 5.0e5_f64;
+    let nu = 0.25_f64;
+    let rho = 1600.0_f64;
+    let dx = 0.02_f64;
+    let dt = 0.005_f64;
+    let (mu, lam) = lame_from_e_nu(e, nu);
+    let c_p = ((lam + 2.0 * mu) / rho).sqrt();
+    let cfl = c_p * dt / dx;
+
+    let col_model = build_implicit_mpm_column_model(e, nu, rho)?;
+    let mut s_in = NewtonState::allocate_for(&col_model);
+    let mut s_out = NewtonState::allocate_for(&col_model);
+    let ctrl = NewtonControl::zero_for(&col_model);
+    let contacts = ContactsBuffer::new();
+    let mut col_solver = ImplicitMpmSolverRs::new(ImplicitMpmConfig {
+        dx,
+        substeps: 1,
+        newton_iters: 3,
+        pcg_iters: 25,
+        pcg_tol: 1e-6,
+        damping: 0.5,
+        ground_z: 0.0,
+        ground_mu: 0.6,
+        rigid_mu: 0.5,
+        max_active_nodes: 500_000,
+        enforce_ground: true,
+        advance_rigid_poses: false,
+    });
+    let mut col_res_finite = true;
+    for _ in 0..20 {
+        let stats = col_solver.step(&col_model, &s_in, &mut s_out, &ctrl, &contacts, dt)?;
+        col_res_finite &= stats.primal_residual.is_finite();
+        s_in.swap(&mut s_out);
+    }
+    let min_z = s_in
+        .particle_pos
+        .iter()
+        .map(|p| p.z())
+        .fold(f64::INFINITY, f64::min);
+    let max_z = s_in
+        .particle_pos
+        .iter()
+        .map(|p| p.z())
+        .fold(f64::NEG_INFINITY, f64::max);
+    let col_ok =
+        cfl > 4.0 && col_res_finite && s_in.is_finite() && min_z >= -1e-9 && max_z > 0.02 && max_z < 0.25;
+
+    // 2. Zero-G rigid-sphere / MPM 2-way momentum conservation
+    let m_body = 2.0_f64;
+    let radius = 0.06_f64;
+    let inertia = 0.4 * m_body * radius * radius;
+    let mut mb = NewtonModelBuilder::new();
+    let mw = mb.add_world(Vec3::ZERO);
+    let mat_id = mb.add_material(PipelineMaterial::default());
+    let body_id = mb.add_body(NewtonBodySpec {
+        world_id: mw,
+        name: "sphere".to_string(),
+        mass: m_body,
+        i_body: [inertia; 3],
+        initial_pose: Se3::new(Vec3::ZERO, Quat::IDENTITY),
+        initial_vel: make_vec6(Vec3::ZERO, Vec3::ZERO),
+        is_static: false,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+    });
+    mb.add_collider(PipelineCollider {
+        body_id,
+        world_id: mw,
+        shape: NpShape::sphere(radius),
+        local_pose: Se3::IDENTITY,
+        filter: CollisionGroupMask::default(),
+        material_id: mat_id,
+        is_static: false,
+        margin: 0.0,
+        friction_axis_local: None,
+    });
+    let mut positions = Vec::with_capacity(27);
+    for ix in 0..3 {
+        for iy in 0..3 {
+            for iz in 0..3 {
+                positions.push(Vec3::new(
+                    0.025 + f64::from(ix) * 0.01,
+                    0.020 + f64::from(iy) * 0.008,
+                    -0.010 + f64::from(iz) * 0.008,
+                ));
+            }
+        }
+    }
+    mb.add_mpm_cloud(NewtonMpmCloudSpec {
+        world_id: mw,
+        name: "cluster".to_string(),
+        positions,
+        volumes: vec![0.01_f64.powi(3); 27],
+        density: 1200.0,
+        material: MpmMaterialCfg::corotated(5.0e4, 0.30),
+    });
+    let mom_model = mb.finalize()?;
+    let mut ms_in = NewtonState::allocate_for(&mom_model);
+    let mut ms_out = NewtonState::allocate_for(&mom_model);
+    for v in &mut ms_in.particle_vel {
+        *v = Vec3::new(-2.0, 0.35, -0.15);
+    }
+    let m_ctrl = NewtonControl::zero_for(&mom_model);
+    let mut mom_solver = ImplicitMpmSolverRs::new(ImplicitMpmConfig {
+        dx: 0.02,
+        substeps: 1,
+        newton_iters: 2,
+        pcg_iters: 25,
+        pcg_tol: 1e-8,
+        damping: 0.0,
+        ground_z: -10.0,
+        ground_mu: 0.0,
+        rigid_mu: 0.5,
+        max_active_nodes: 500_000,
+        enforce_ground: false,
+        advance_rigid_poses: false,
+    });
+    let (p_before, l_before) = mom_solver.total_momentum(&mom_model, &ms_in);
+    let mom_stats = mom_solver.step(&mom_model, &ms_in, &mut ms_out, &m_ctrl, &contacts, 0.002)?;
+    let (p_after, l_after) = mom_solver.total_momentum(&mom_model, &ms_out);
+    let (vb_out, wb_out) = vec6_lin_ang(ms_out.body_vel[0]);
+    let lin_mom_err = (p_after - p_before).norm();
+    let ang_mom_err = (l_after - l_before).norm();
+    let mom_ok = mom_stats.n_contacts > 0
+        && vb_out.norm() > 1e-4
+        && wb_out.norm() > 1e-4
+        && lin_mom_err < 1e-10
+        && ang_mom_err < 1e-10;
+
+    // 3. Optional GPU RustImplicitMpmGpu compile/step check
+    let (gpu_ok, gpu_status, gpu_err) = match cuda_rt {
+        None => (true, "skipped", None),
+        Some(rt) => {
+            let res = (|| -> Result<(), String> {
+                let mut pos = Vec::with_capacity(64);
+                for ix in 0..4 {
+                    for iy in 0..4 {
+                        for iz in 0..4 {
+                            pos.push(Vec3::new(
+                                0.08 + f64::from(ix) * 0.015,
+                                0.08 + f64::from(iy) * 0.015,
+                                0.04 + f64::from(iz) * 0.015,
+                            ));
+                        }
+                    }
+                }
+                let n = pos.len();
+                let vel = vec![Vec3::ZERO; n];
+                let f = vec![Mat3::IDENTITY; n];
+                let c = vec![Mat3::ZERO; n];
+                let vc = vec![0.0_f64; n];
+                let mass = vec![1600.0 * 0.015_f64.powi(3); n];
+                let vol = vec![0.015_f64.powi(3); n];
+
+                let gpu = RustImplicitMpmGpu::new(Arc::clone(rt), fp64, n, [16, 16, 16], dx)?;
+                gpu.upload_particles(&pos, &vel, &f, &c, &vc, &mass, &vol)?;
+                let gpu_cfg = ImplicitMpmConfig {
+                    dx,
+                    substeps: 1,
+                    newton_iters: 2,
+                    pcg_iters: 20,
+                    pcg_tol: 1e-6,
+                    damping: 0.5,
+                    ground_z: 0.0,
+                    ground_mu: 0.6,
+                    rigid_mu: 0.5,
+                    max_active_nodes: 500_000,
+                    enforce_ground: true,
+                    advance_rigid_poses: false,
+                };
+                let mat = MpmMaterialCfg::drucker_prager(e, nu, 32.0, 0.005);
+                for _ in 0..5 {
+                    let _ = gpu.step(&gpu_cfg, &mat, Vec3::new(0.0, 0.0, -9.81), 0.005)?;
+                }
+                let mut out_pos = vec![Vec3::ZERO; n];
+                let mut out_vel = vec![Vec3::ZERO; n];
+                let mut out_f = vec![Mat3::IDENTITY; n];
+                let mut out_c = vec![Mat3::ZERO; n];
+                let mut out_vc = vec![0.0_f64; n];
+                let mut out_jp = vec![1.0_f64; n];
+                gpu.download_particles(
+                    &mut out_pos,
+                    &mut out_vel,
+                    &mut out_f,
+                    &mut out_c,
+                    &mut out_vc,
+                    &mut out_jp,
+                )?;
+                let z_tol = if fp64 { -1e-9 } else { -1e-6 };
+                for idx in 0..n {
+                    if !out_pos[idx].x().is_finite()
+                        || !out_pos[idx].y().is_finite()
+                        || !out_pos[idx].z().is_finite()
+                        || out_pos[idx].z() < z_tol
+                        || !out_vel[idx].x().is_finite()
+                        || !out_vel[idx].y().is_finite()
+                        || !out_vel[idx].z().is_finite()
+                        || !out_jp[idx].is_finite()
+                        || out_jp[idx] <= 0.0
+                    {
+                        return Err(format!("implicit_mpm GPU non-finite/invalid particle {idx}"));
+                    }
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => (true, "ok", None),
+                Err(err) => (false, "fail", Some(format!("implicit_mpm_gpu: {err}"))),
+            }
+        }
+    };
+
+    Ok((
+        col_ok && mom_ok && gpu_ok,
+        cfl,
+        lin_mom_err,
+        ang_mom_err,
+        gpu_status,
+        gpu_err,
+    ))
+}
+
+fn check_vbd_cable(
+    cuda_rt: Option<&Arc<NvrtcCudaRuntime>>,
+    fp64: bool,
+) -> Result<(bool, f64, f64, &'static str, Option<String>), String> {
+    // 1. Euler-Bernoulli cantilever tip deflection (E = 2e9 Pa, < 5% error)
+    let l_tot = 0.5_f64;
+    let n_seg = 16usize;
+    let h = l_tot / (n_seg as f64);
+    let r = 0.005_f64;
+    let e_mod = 2.0e9_f64;
+    let rho = 1200.0_f64;
+    let g = 9.81_f64;
+    let cant_model = build_vbd_cantilever_model()?;
+    let mut s_in = NewtonState::allocate_for(&cant_model);
+    let mut s_out = NewtonState::allocate_for(&cant_model);
+    let ctrl = NewtonControl::zero_for(&cant_model);
+    let contacts = ContactsBuffer::new();
+    let mut cant_solver = VbdUnifiedSolverRs::new(VbdCableConfig {
+        substeps: 4,
+        vbd_iters: 40,
+        chebyshev_rho: 0.8,
+        self_collision: false,
+        enforce_ground: false,
+        enable_twist: false,
+        ..VbdCableConfig::default()
+    });
+    let mut cant_conv = true;
+    for _ in 0..150 {
+        let stats = cant_solver.step(&cant_model, &s_in, &mut s_out, &ctrl, &contacts, 0.002)?;
+        cant_conv &= stats.converged;
+        s_in.swap(&mut s_out);
+    }
+    let area = std::f64::consts::PI * r * r;
+    let i_area = std::f64::consts::PI * r * r * r * r * 0.25;
+    let q = rho * area * g;
+    let l_eff = ((n_seg as f64) - 0.5) * h;
+    let w_ana = q * l_eff.powi(4) / (8.0 * e_mod * i_area);
+    let w_sim = 1.0 - s_in.cable_pos[n_seg].z();
+    let cant_rel_err = (w_sim - w_ana).abs() / w_ana;
+    let cant_ok = cant_conv && cant_rel_err < 0.05;
+
+    // 2. Cable-cable self-collision separation (>= 0.85 * (r_a + r_b))
+    let sc_r = 0.01_f64;
+    let sc_n = 6usize;
+    let cable_a_verts: Vec<Vec3> = (0..=sc_n)
+        .map(|k| Vec3::new(-0.3 + 0.6 * (k as f64) / (sc_n as f64), 0.0, 0.515))
+        .collect();
+    let cable_b_verts: Vec<Vec3> = (0..=sc_n)
+        .map(|k| Vec3::new(0.0, -0.3 + 0.6 * (k as f64) / (sc_n as f64), 0.485))
+        .collect();
+    let mut sb = NewtonModelBuilder::new();
+    let sw = sb.add_world(Vec3::new(0.0, 0.0, -25.0));
+    sb.add_cable(NewtonCableSpec {
+        world_id: sw,
+        name: "cable_x".to_string(),
+        vertices: cable_a_verts,
+        radius: sc_r,
+        density: 1200.0,
+        youngs_modulus: 2.0e7,
+        shear_modulus: 8.0e6,
+        damping: 6.0,
+        pinned_vertices: Vec::new(),
+        body_attachments: Vec::new(),
+        rest_curvature: false,
+        bending_stiffness_scale: None,
+    });
+    sb.add_cable(NewtonCableSpec {
+        world_id: sw,
+        name: "cable_y".to_string(),
+        vertices: cable_b_verts,
+        radius: sc_r,
+        density: 1200.0,
+        youngs_modulus: 2.0e7,
+        shear_modulus: 8.0e6,
+        damping: 6.0,
+        pinned_vertices: vec![0, sc_n],
+        body_attachments: Vec::new(),
+        rest_curvature: false,
+        bending_stiffness_scale: None,
+    });
+    let sc_model = sb.finalize()?;
+    let mut sc_in = NewtonState::allocate_for(&sc_model);
+    let mut sc_out = NewtonState::allocate_for(&sc_model);
+    let sc_ctrl = NewtonControl::zero_for(&sc_model);
+    let mut sc_solver = VbdUnifiedSolverRs::new(VbdCableConfig {
+        substeps: 8,
+        vbd_iters: 25,
+        chebyshev_rho: 0.7,
+        contact_k: 2.0e4,
+        contact_c: 40.0,
+        contact_mu: 0.4,
+        self_collision: true,
+        enforce_ground: false,
+        enable_twist: true,
+        ..VbdCableConfig::default()
+    });
+    let r_sum = 2.0 * sc_r;
+    let mut min_dist_seen = f64::INFINITY;
+    let mut sc_conv = true;
+    for _ in 0..120 {
+        let stats = sc_solver.step(&sc_model, &sc_in, &mut sc_out, &sc_ctrl, &contacts, 0.002)?;
+        sc_conv &= stats.converged;
+        sc_in.swap(&mut sc_out);
+        for ea in 0..sc_n {
+            let (a0, a1) = sc_model.cable_edge_pairs[ea];
+            for eb in sc_n..(2 * sc_n) {
+                let (b0, b1) = sc_model.cable_edge_pairs[eb];
+                let d = segment_segment_distance(
+                    sc_in.cable_pos[a0],
+                    sc_in.cable_pos[a1],
+                    sc_in.cable_pos[b0],
+                    sc_in.cable_pos[b1],
+                )
+                .dist;
+                if d < min_dist_seen {
+                    min_dist_seen = d;
+                }
+            }
+        }
+    }
+    let sep_ratio = min_dist_seen / r_sum;
+    let sc_ok = sc_conv
+        && min_dist_seen < 1.15 * r_sum
+        && min_dist_seen >= 0.85 * r_sum
+        && sc_in.cable_pos[sc_n / 2].z() > sc_in.cable_pos[sc_n + 1 + sc_n / 2].z();
+
+    // 3. Optional GPU RustVbdCableGpu compile/step check
+    let (gpu_ok, gpu_status, gpu_err) = match cuda_rt {
+        None => (true, "skipped", None),
+        Some(rt) => {
+            let res = (|| -> Result<(), String> {
+                let gn = 12usize;
+                let gh = 0.5 / (gn as f64);
+                let gverts: Vec<Vec3> = (0..=gn)
+                    .map(|k| Vec3::new((k as f64) * gh, 0.0, 0.5))
+                    .collect();
+                let mut gb = NewtonModelBuilder::new();
+                let gw = gb.add_world(Vec3::new(0.0, 0.0, -9.81));
+                gb.add_cable(NewtonCableSpec {
+                    world_id: gw,
+                    name: "gpu_cable".to_string(),
+                    vertices: gverts,
+                    radius: 0.005,
+                    density: 1200.0,
+                    youngs_modulus: 2.0e7,
+                    shear_modulus: 8.0e6,
+                    damping: 2.0,
+                    pinned_vertices: vec![0, 1],
+                    body_attachments: Vec::new(),
+                    rest_curvature: false,
+                    bending_stiffness_scale: None,
+                });
+                let g_model = gb.finalize()?;
+                let mut g_state = NewtonState::allocate_for(&g_model);
+                let gpu_cfg = VbdCableConfig {
+                    substeps: 4,
+                    vbd_iters: 16,
+                    chebyshev_rho: 0.7,
+                    enforce_ground: true,
+                    ground_z: 0.0,
+                    ..VbdCableConfig::default()
+                };
+                let mut gpu = RustVbdCableGpu::new(Arc::clone(rt), gpu_cfg, fp64)?;
+                gpu.upload_model(&g_model, &g_state)?;
+                for _ in 0..5 {
+                    gpu.step_gpu(Vec3::new(0.0, 0.0, -9.81), 0.002, 2.0)?;
+                }
+                gpu.download_state(&mut g_state)?;
+                let pin_tol = if fp64 { 1e-12 } else { 1e-6 };
+                for (idx, p) in g_state.cable_pos.iter().enumerate() {
+                    if !p.x().is_finite() || !p.y().is_finite() || !p.z().is_finite() {
+                        return Err(format!("vbd_cable GPU non-finite vertex {idx}"));
+                    }
+                }
+                if g_state.cable_pos[gn].z() >= 0.5 {
+                    return Err("vbd_cable GPU free tip did not sag under gravity".to_string());
+                }
+                if (g_state.cable_pos[0] - g_model.cable_init_pos[0]).norm() >= pin_tol {
+                    return Err("vbd_cable GPU pinned root drifted".to_string());
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => (true, "ok", None),
+                Err(err) => (false, "fail", Some(format!("vbd_cable_gpu: {err}"))),
+            }
+        }
+    };
+
+    Ok((
+        cant_ok && sc_ok && gpu_ok,
+        cant_rel_err,
+        sep_ratio,
+        gpu_status,
+        gpu_err,
+    ))
+}
+
+fn check_coupled_hetero() -> Result<(bool, u64, f64), String> {
+    let model = build_coupled_hetero_model()?;
+    let mut s0 = NewtonState::allocate_for(&model);
+    let mut s1 = NewtonState::allocate_for(&model);
+    let ctrl = NewtonControl::zero_for(&model);
+    let mut coupled = CoupledMultiSolver::new(
+        model.build_collision_pipeline(0.25),
+        build_coupled_hetero_solvers(),
+    );
+    let dt = 0.002_f64;
+    let n_steps = 10u64;
+    let mut stats_ok = true;
+    for _ in 0..n_steps {
+        let stats = coupled.step_coupled(&model, &mut s0, &mut s1, &ctrl, dt)?;
+        stats_ok &= stats.len() == 3;
+    }
+    let expected_t = (n_steps as f64) * dt;
+    let time_err = (s0.time - expected_t).abs();
+    let ok = stats_ok && s0.is_finite() && s0.step_count == n_steps && time_err < 1e-12;
+    Ok((ok, s0.step_count, time_err))
+}
+
+fn cmd_newton_check(args: &[String]) -> Result<(), String> {
+    let mut json_out = false;
+    let mut fp64 = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            "--fp64" => fp64 = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    let cuda_init = NvrtcCudaRuntime::init(0, &[]).map(Arc::new);
+    let (cuda_opt, mut gpu_notes): (Option<Arc<NvrtcCudaRuntime>>, Vec<String>) = match cuda_init {
+        Ok(rt) => (Some(rt), Vec::new()),
+        Err(e) => (None, vec![format!("CUDA unavailable (skipped GPU checks): {e}")]),
+    };
+
+    let (pipeline_ok, pipeline_pair_tests, pipeline_plane_pen_m) = check_pipeline();
+    let (kamino_ok, kamino_loop_err_m, kamino_loop_swing_m, kamino_ang_mom_drift, kamino_ke_drift) =
+        check_kamino()?;
+    let (
+        implicit_mpm_ok,
+        implicit_mpm_cfl,
+        implicit_mpm_lin_mom_err,
+        implicit_mpm_ang_mom_err,
+        implicit_mpm_gpu_status,
+        mpm_gpu_err,
+    ) = check_implicit_mpm(cuda_opt.as_ref(), fp64)?;
+    if let Some(err) = mpm_gpu_err {
+        gpu_notes.push(err);
+    }
+    let (
+        vbd_cable_ok,
+        vbd_cantilever_rel_err,
+        vbd_self_col_min_ratio,
+        vbd_cable_gpu_status,
+        vbd_gpu_err,
+    ) = check_vbd_cable(cuda_opt.as_ref(), fp64)?;
+    if let Some(err) = vbd_gpu_err {
+        gpu_notes.push(err);
+    }
+    let (coupled_hetero_ok, coupled_hetero_steps, coupled_hetero_time_err_s) =
+        check_coupled_hetero()?;
+
+    let all_ok = pipeline_ok && kamino_ok && implicit_mpm_ok && vbd_cable_ok && coupled_hetero_ok;
+    let gpu_error = if gpu_notes.is_empty() {
+        None
+    } else {
+        Some(gpu_notes.join("; "))
+    };
+
+    let report = NewtonCheckReport {
+        zero_python: true,
+        fp64,
+        all_ok,
+        pipeline_ok,
+        pipeline_pair_tests,
+        pipeline_plane_pen_m,
+        kamino_ok,
+        kamino_loop_err_m,
+        kamino_loop_swing_m,
+        kamino_ang_mom_drift,
+        kamino_ke_drift,
+        implicit_mpm_ok,
+        implicit_mpm_cfl,
+        implicit_mpm_lin_mom_err,
+        implicit_mpm_ang_mom_err,
+        implicit_mpm_gpu_status: implicit_mpm_gpu_status.to_string(),
+        vbd_cable_ok,
+        vbd_cantilever_rel_err,
+        vbd_self_col_min_ratio,
+        vbd_cable_gpu_status: vbd_cable_gpu_status.to_string(),
+        coupled_hetero_ok,
+        coupled_hetero_steps,
+        coupled_hetero_time_err_s,
+        gpu_error,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fg-cli newton-check | all_ok={} (fp64={}) | pipeline={} (pairs={} pen={:.4}m) | kamino={} (loop={:.2e}m swing={:.3}m L_drift={:.2e} KE_drift={:.2e}) | implicit_mpm={} (cfl={:.2} p_err={:.2e} L_err={:.2e} gpu={}) | vbd_cable={} (cant_err={:.2}% sep_ratio={:.3} gpu={}) | coupled_hetero={} (steps={} t_err={:.2e})",
+            report.all_ok,
+            report.fp64,
+            report.pipeline_ok,
+            report.pipeline_pair_tests,
+            report.pipeline_plane_pen_m,
+            report.kamino_ok,
+            report.kamino_loop_err_m,
+            report.kamino_loop_swing_m,
+            report.kamino_ang_mom_drift,
+            report.kamino_ke_drift,
+            report.implicit_mpm_ok,
+            report.implicit_mpm_cfl,
+            report.implicit_mpm_lin_mom_err,
+            report.implicit_mpm_ang_mom_err,
+            report.implicit_mpm_gpu_status,
+            report.vbd_cable_ok,
+            report.vbd_cantilever_rel_err * 100.0,
+            report.vbd_self_col_min_ratio,
+            report.vbd_cable_gpu_status,
+            report.coupled_hetero_ok,
+            report.coupled_hetero_steps,
+            report.coupled_hetero_time_err_s,
+        );
+        if let Some(err) = &report.gpu_error {
+            println!("  gpu_note: {err}");
+        }
+    }
+    if !all_ok {
+        return Err("one or more newton-check validations failed".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct NewtonBenchEntry {
+    mode: String,
+    iters: usize,
+    elapsed_ms: f64,
+    steps_per_s: f64,
+    us_per_iter: f64,
+    note: String,
+}
+
+fn newton_bench_pipeline(iters: usize) -> NewtonBenchEntry {
+    let n_worlds = 2usize;
+    let spheres_per_world = 64usize;
+    let mut colliders = Vec::with_capacity(n_worlds * (1 + spheres_per_world));
+    let mut poses = Vec::with_capacity(n_worlds * (1 + spheres_per_world));
+    let mut next_body = 0usize;
+    for w in 0..n_worlds {
+        colliders.push(PipelineCollider {
+            body_id: next_body,
+            world_id: w,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            is_static: true,
+            ..PipelineCollider::default()
+        });
+        poses.push(Se3::IDENTITY);
+        next_body += 1;
+        for ix in 0..4 {
+            for iy in 0..4 {
+                for iz in 0..4 {
+                    colliders.push(PipelineCollider {
+                        body_id: next_body,
+                        world_id: w,
+                        shape: NpShape::sphere(0.06),
+                        ..PipelineCollider::default()
+                    });
+                    poses.push(Se3::new(
+                        Vec3::new(
+                            f64::from(ix) * 0.11,
+                            f64::from(iy) * 0.11,
+                            0.05 + f64::from(iz) * 0.11,
+                        ),
+                        Quat::IDENTITY,
+                    ));
+                    next_body += 1;
+                }
+            }
+        }
+    }
+    let mut pipe = CollisionPipeline::new(
+        n_worlds,
+        0.25,
+        CollisionFilter::new(),
+        vec![PipelineMaterial::default()],
+        colliders,
+    );
+    let mut buf = ContactsBuffer::new();
+    pipe.collide_into(&poses, &mut buf);
+    let t0 = Instant::now();
+    let mut contacts_acc = 0usize;
+    for _ in 0..iters {
+        pipe.collide_into(&poses, &mut buf);
+        contacts_acc += buf.contacts.len();
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    NewtonBenchEntry {
+        mode: "pipeline".into(),
+        iters,
+        elapsed_ms: elapsed_s * 1e3,
+        steps_per_s: (iters as f64) / elapsed_s,
+        us_per_iter: elapsed_s * 1e6 / (iters as f64),
+        note: format!(
+            "2 worlds x (plane + 64 spheres), avg_contacts={:.1}",
+            (contacts_acc as f64) / (iters as f64)
+        ),
+    }
+}
+
+fn newton_bench_kamino(iters: usize) -> Result<NewtonBenchEntry, String> {
+    let (model, _) = build_kamino_four_bar_model()?;
+    let mut s0 = NewtonState::allocate_for(&model);
+    let mut s1 = NewtonState::allocate_for(&model);
+    let ctrl = NewtonControl::zero_for(&model);
+    let contacts = ContactsBuffer::new();
+    let mut solver = KaminoSolverRs::new(KaminoConfig::default());
+    let _ = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+    s0.swap(&mut s1);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+        s0.swap(&mut s1);
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    Ok(NewtonBenchEntry {
+        mode: "kamino".into(),
+        iters,
+        elapsed_ms: elapsed_s * 1e3,
+        steps_per_s: (iters as f64) / elapsed_s,
+        us_per_iter: elapsed_s * 1e6 / (iters as f64),
+        note: format!("4-bar closed-loop (4 bodies, 4 rev joints), t={:.3}s", s0.time),
+    })
+}
+
+fn newton_bench_implicit_mpm(iters: usize) -> Result<NewtonBenchEntry, String> {
+    let model = build_implicit_mpm_column_model(5.0e5, 0.25, 1600.0)?;
+    let mut s0 = NewtonState::allocate_for(&model);
+    let mut s1 = NewtonState::allocate_for(&model);
+    let ctrl = NewtonControl::zero_for(&model);
+    let contacts = ContactsBuffer::new();
+    let mut solver = ImplicitMpmSolverRs::new(ImplicitMpmConfig {
+        dx: 0.02,
+        substeps: 1,
+        newton_iters: 3,
+        pcg_iters: 25,
+        pcg_tol: 1e-6,
+        damping: 0.5,
+        ground_z: 0.0,
+        ground_mu: 0.6,
+        rigid_mu: 0.5,
+        max_active_nodes: 500_000,
+        enforce_ground: true,
+        advance_rigid_poses: false,
+    });
+    let _ = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+    s0.swap(&mut s1);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+        s0.swap(&mut s1);
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    Ok(NewtonBenchEntry {
+        mode: "implicit_mpm".into(),
+        iters,
+        elapsed_ms: elapsed_s * 1e3,
+        steps_per_s: (iters as f64) / elapsed_s,
+        us_per_iter: elapsed_s * 1e6 / (iters as f64),
+        note: format!("72-particle stiff column (CFL>4), t={:.3}s", s0.time),
+    })
+}
+
+fn newton_bench_vbd_cable(iters: usize) -> Result<NewtonBenchEntry, String> {
+    let model = build_vbd_cantilever_model()?;
+    let mut s0 = NewtonState::allocate_for(&model);
+    let mut s1 = NewtonState::allocate_for(&model);
+    let ctrl = NewtonControl::zero_for(&model);
+    let contacts = ContactsBuffer::new();
+    let mut solver = VbdUnifiedSolverRs::new(VbdCableConfig {
+        substeps: 4,
+        vbd_iters: 40,
+        chebyshev_rho: 0.8,
+        self_collision: false,
+        enforce_ground: false,
+        enable_twist: false,
+        ..VbdCableConfig::default()
+    });
+    let _ = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.002)?;
+    s0.swap(&mut s1);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.002)?;
+        s0.swap(&mut s1);
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    Ok(NewtonBenchEntry {
+        mode: "vbd_cable".into(),
+        iters,
+        elapsed_ms: elapsed_s * 1e3,
+        steps_per_s: (iters as f64) / elapsed_s,
+        us_per_iter: elapsed_s * 1e6 / (iters as f64),
+        note: format!(
+            "16-seg cantilever sub=4 iters=40, tip_z={:.4}m",
+            s0.cable_pos[16].z()
+        ),
+    })
+}
+
+fn newton_bench_coupled_hetero(iters: usize) -> Result<NewtonBenchEntry, String> {
+    let model = build_coupled_hetero_model()?;
+    let mut s0 = NewtonState::allocate_for(&model);
+    let mut s1 = NewtonState::allocate_for(&model);
+    let ctrl = NewtonControl::zero_for(&model);
+    let mut coupled = CoupledMultiSolver::new(
+        model.build_collision_pipeline(0.25),
+        build_coupled_hetero_solvers(),
+    );
+    let _ = coupled.step_coupled(&model, &mut s0, &mut s1, &ctrl, 0.002)?;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let _ = coupled.step_coupled(&model, &mut s0, &mut s1, &ctrl, 0.002)?;
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64().max(1e-9);
+    Ok(NewtonBenchEntry {
+        mode: "coupled_hetero".into(),
+        iters,
+        elapsed_ms: elapsed_s * 1e3,
+        steps_per_s: (iters as f64) / elapsed_s,
+        us_per_iter: elapsed_s * 1e6 / (iters as f64),
+        note: format!(
+            "2-world Kamino+VBD+ImplicitMPM, t={:.3}s steps={}",
+            s0.time, s0.step_count
+        ),
+    })
+}
+
+fn cmd_newton_bench(args: &[String]) -> Result<(), String> {
+    let mut iters: usize = 20;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iters" => {
+                i += 1;
+                iters = args
+                    .get(i)
+                    .ok_or("missing --iters value")?
+                    .parse()
+                    .map_err(|_| "invalid --iters")?;
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    if iters == 0 {
+        return Err("--iters must be >= 1".to_string());
+    }
+
+    let entries = vec![
+        newton_bench_pipeline(iters),
+        newton_bench_kamino(iters)?,
+        newton_bench_implicit_mpm(iters)?,
+        newton_bench_vbd_cable(iters)?,
+        newton_bench_coupled_hetero(iters)?,
+    ];
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?
+        );
+    } else {
+        for e in &entries {
+            println!(
+                "fg-cli newton-bench [{}] iters={} | {:.2} ms | {:.1} steps/s ({:.1} us/iter) | {}",
+                e.mode, e.iters, e.elapsed_ms, e.steps_per_s, e.us_per_iter, e.note
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct NewtonV2TerrainCheck {
+    terrain: String,
+    ok: bool,
+    steps: usize,
+    time_s: f64,
+    elapsed_ms: f64,
+    forward_disp_m: f64,
+    forward_speed_mps: f64,
+    cot: f64,
+    live_weight_n: f64,
+    min_plate_z: f64,
+    max_penetration_m: f64,
+    max_tendon_tension_n: f64,
+    cum_tendon_work_j: f64,
+    n_contacts: usize,
+    n_cable_verts: usize,
+    n_mpm_particles: usize,
+    is_finite: bool,
+}
+
+#[derive(Serialize)]
+struct NewtonV2NeutralCheck {
+    ok: bool,
+    max_tendon_tension_n: f64,
+    min_plate_z: f64,
+    live_weight_n: f64,
+    is_finite: bool,
+}
+
+#[derive(Serialize)]
+struct NewtonV2HeteroBatchCheck {
+    ok: bool,
+    terrains: Vec<String>,
+    elapsed_ms: f64,
+    all_finite: bool,
+    min_plate_z: f64,
+}
+
+#[derive(Serialize)]
+struct NewtonV2CheckReport {
+    zero_python: bool,
+    steps: usize,
+    all_ok: bool,
+    neutral_check: NewtonV2NeutralCheck,
+    terrains: Vec<NewtonV2TerrainCheck>,
+    hetero_batch: Option<NewtonV2HeteroBatchCheck>,
+}
+
+fn format_v2_terrain_label(preset: NewtonV2TerrainPreset) -> String {
+    match preset {
+        NewtonV2TerrainPreset::InclinedRamp { slope_deg } => {
+            format!("inclined_ramp:{slope_deg:.1}")
+        }
+        other => other.name().to_string(),
+    }
+}
+
+fn v2_tele_is_ok(tele: &NewtonV2StepTelemetry) -> bool {
+    tele.is_finite
+        && tele.min_plate_z.is_finite()
+        && tele.min_plate_z > -0.06
+        && tele.cot.is_finite()
+        && tele.cot >= 0.0
+        && tele.cot < 1e4
+}
+
+fn cmd_newton_v2_check(args: &[String]) -> Result<(), String> {
+    let mut terrain_arg = "all".to_string();
+    let mut steps: usize = 20;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--terrain" => {
+                i += 1;
+                terrain_arg = args.get(i).ok_or("missing --terrain value")?.clone();
+            }
+            "--steps" => {
+                i += 1;
+                steps = args
+                    .get(i)
+                    .ok_or("missing --steps value")?
+                    .parse()
+                    .map_err(|_| "invalid --steps")?;
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    if steps == 0 {
+        return Err("--steps must be >= 1".to_string());
+    }
+
+    let is_all = terrain_arg.trim().eq_ignore_ascii_case("all");
+    let presets = if is_all {
+        vec![
+            NewtonV2TerrainPreset::RigidFloor,
+            NewtonV2TerrainPreset::DrySand,
+            NewtonV2TerrainPreset::WetSoil,
+            NewtonV2TerrainPreset::SoftMud,
+            NewtonV2TerrainPreset::SnowPack,
+        ]
+    } else {
+        vec![NewtonV2TerrainPreset::from_name(&terrain_arg)?]
+    };
+
+    let dt = NewtonSerpWormV2Config::default().dt;
+
+    let neutral_cfg = NewtonSerpWormV2Config {
+        terrain: NewtonV2TerrainPreset::RigidFloor,
+        rope_amp_deg: 0.0,
+        yaw_amp_deg: 0.0,
+        ..NewtonSerpWormV2Config::default()
+    };
+    let mut neutral_rig = NewtonSerpWormV2Rig::new(neutral_cfg)?;
+    let neutral_tele = neutral_rig.run_steps(steps, dt)?;
+    let neutral_check = NewtonV2NeutralCheck {
+        ok: v2_tele_is_ok(&neutral_tele) && neutral_tele.max_tendon_tension_n == 0.0,
+        max_tendon_tension_n: neutral_tele.max_tendon_tension_n,
+        min_plate_z: neutral_tele.min_plate_z,
+        live_weight_n: neutral_tele.live_weight_n,
+        is_finite: neutral_tele.is_finite,
+    };
+
+    let mut terrain_checks = Vec::with_capacity(presets.len());
+    for preset in presets {
+        let cfg = NewtonSerpWormV2Config {
+            terrain: preset,
+            ..NewtonSerpWormV2Config::default()
+        };
+        let t0 = Instant::now();
+        let mut rig = NewtonSerpWormV2Rig::new(cfg)?;
+        let tele = rig.run_steps(steps, dt)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        terrain_checks.push(NewtonV2TerrainCheck {
+            terrain: format_v2_terrain_label(preset),
+            ok: v2_tele_is_ok(&tele),
+            steps,
+            time_s: tele.time,
+            elapsed_ms,
+            forward_disp_m: tele.forward_disp_m,
+            forward_speed_mps: tele.forward_speed_mps,
+            cot: tele.cot,
+            live_weight_n: tele.live_weight_n,
+            min_plate_z: tele.min_plate_z,
+            max_penetration_m: tele.max_penetration_m,
+            max_tendon_tension_n: tele.max_tendon_tension_n,
+            cum_tendon_work_j: tele.cum_tendon_work_j,
+            n_contacts: tele.n_contacts,
+            n_cable_verts: tele.n_cable_verts,
+            n_mpm_particles: tele.n_mpm_particles,
+            is_finite: tele.is_finite,
+        });
+    }
+
+    let hetero_batch = if is_all {
+        let hetero_presets = [
+            NewtonV2TerrainPreset::RigidFloor,
+            NewtonV2TerrainPreset::DrySand,
+            NewtonV2TerrainPreset::SoftMud,
+        ];
+        let hetero_cfgs: Vec<NewtonSerpWormV2Config> = hetero_presets
+            .iter()
+            .map(|&terrain| NewtonSerpWormV2Config {
+                terrain,
+                ..NewtonSerpWormV2Config::default()
+            })
+            .collect();
+        let t0 = Instant::now();
+        let res = run_serpworm_v2_hetero_batch(&hetero_cfgs, steps, dt)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let all_finite = res.iter().all(|t| t.is_finite);
+        let min_plate_z = res
+            .iter()
+            .map(|t| t.min_plate_z)
+            .fold(f64::INFINITY, f64::min);
+        let mpm_split_ok = res.len() == 3
+            && res[0].n_mpm_particles == 0
+            && res[1].n_mpm_particles > 0
+            && res[2].n_mpm_particles > 0;
+        let ok = mpm_split_ok && res.iter().all(v2_tele_is_ok);
+        Some(NewtonV2HeteroBatchCheck {
+            ok,
+            terrains: hetero_presets
+                .iter()
+                .map(|&p| format_v2_terrain_label(p))
+                .collect(),
+            elapsed_ms,
+            all_finite,
+            min_plate_z,
+        })
+    } else {
+        None
+    };
+
+    let all_ok = neutral_check.ok
+        && terrain_checks.iter().all(|c| c.ok)
+        && hetero_batch.as_ref().map_or(true, |h| h.ok);
+
+    let report = NewtonV2CheckReport {
+        zero_python: true,
+        steps,
+        all_ok,
+        neutral_check,
+        terrains: terrain_checks,
+        hetero_batch,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fg-cli newton-v2-check | steps={} | all_ok={}",
+            report.steps, report.all_ok
+        );
+        println!(
+            "  [neutral_90deg] ok={} tension={:.4}N min_z={:.4}m weight={:.2}N finite={}",
+            report.neutral_check.ok,
+            report.neutral_check.max_tendon_tension_n,
+            report.neutral_check.min_plate_z,
+            report.neutral_check.live_weight_n,
+            report.neutral_check.is_finite
+        );
+        for t in &report.terrains {
+            println!(
+                "  [{}] ok={} t={:.3}s disp={:.4}m spd={:.4}m/s cot={:.3} min_z={:.4}m pen={:.4}m tension={:.2}N mpm={} cables={} ({:.1}ms)",
+                t.terrain,
+                t.ok,
+                t.time_s,
+                t.forward_disp_m,
+                t.forward_speed_mps,
+                t.cot,
+                t.min_plate_z,
+                t.max_penetration_m,
+                t.max_tendon_tension_n,
+                t.n_mpm_particles,
+                t.n_cable_verts,
+                t.elapsed_ms
+            );
+        }
+        if let Some(h) = &report.hetero_batch {
+            println!(
+                "  [hetero_batch] ok={} terrains={} all_finite={} min_z={:.4}m ({:.1}ms)",
+                h.ok,
+                h.terrains.join(","),
+                h.all_finite,
+                h.min_plate_z,
+                h.elapsed_ms
+            );
+        }
+    }
+    if !all_ok {
+        return Err("one or more newton-v2-check validations failed".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct NewtonIftCheckResult {
+    ok: bool,
+    ramp_max_rel_err: f64,
+    hinge_max_rel_err: f64,
+    max_rel_err: f64,
+    active_contacts: usize,
+    active_motors: usize,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct NewtonParamSysIdCheck {
+    name: String,
+    ok: bool,
+    true_value: f64,
+    init_value: f64,
+    recovered_value: f64,
+    rel_err: f64,
+    initial_loss: f64,
+    final_loss: f64,
+    loss_drop_pct: f64,
+    iters_run: usize,
+    converged: bool,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct NewtonSysIdCheckReport {
+    zero_python: bool,
+    all_ok: bool,
+    kamino_ift: NewtonIftCheckResult,
+    vbd_cable_e: NewtonParamSysIdCheck,
+    mpm_sand_e: NewtonParamSysIdCheck,
+}
+
+fn sysid_box_inertia(mass: f64, half_extents: Vec3) -> [f64; 3] {
+    let (hx, hy, hz) = (half_extents.x(), half_extents.y(), half_extents.z());
+    [
+        mass * (hy * hy + hz * hz) / 3.0,
+        mass * (hx * hx + hz * hz) / 3.0,
+        mass * (hx * hx + hy * hy) / 3.0,
+    ]
+}
+
+fn sysid_mpm_com(state: &NewtonState, model: &NewtonModel) -> Option<Vec3> {
+    let n = model.total_mpm_particles.min(state.particle_pos.len());
+    if n == 0 {
+        return None;
+    }
+    let mut sum_pos = Vec3::ZERO;
+    let mut sum_mass = 0.0_f64;
+    for p in 0..n {
+        let mp = model.particle_mass.get(p).copied().unwrap_or(0.0);
+        if mp.is_finite() && mp > 0.0 {
+            sum_pos += state.particle_pos[p] * mp;
+            sum_mass += mp;
+        }
+    }
+    if sum_mass > 0.0 {
+        Some(sum_pos / sum_mass)
+    } else {
+        let mean = state.particle_pos[..n]
+            .iter()
+            .fold(Vec3::ZERO, |acc, &p| acc + p)
+            / (n as f64);
+        Some(mean)
+    }
+}
+
+fn check_kamino_ift_vs_fd() -> Result<NewtonIftCheckResult, String> {
+    let t0 = Instant::now();
+    let g = 9.81_f64;
+    let slope_rad = 25.0_f64.to_radians();
+    let q_slope = Quat::from_axis_angle(Vec3::EX, -slope_rad);
+    let normal = q_slope.rotate(Vec3::EZ);
+    let downhill = q_slope.rotate(Vec3::EY);
+    let half_extents = Vec3::new(0.30, 0.20, 0.10);
+    let mass = 2.0_f64;
+
+    let mut b_ramp = NewtonModelBuilder::new();
+    let w = b_ramp.add_world(Vec3::new(0.0, 0.0, -g));
+    let mat = b_ramp.add_material(PipelineMaterial {
+        mu_fwd: 0.15,
+        mu_lat: 0.25,
+        restitution: 0.0,
+        ..PipelineMaterial::default()
+    });
+    let plane = b_ramp.add_body(NewtonBodySpec {
+        world_id: w,
+        name: "ramp".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        initial_pose: Se3::new(Vec3::ZERO, q_slope),
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let slider = b_ramp.add_body(NewtonBodySpec {
+        world_id: w,
+        name: "slider".to_string(),
+        mass,
+        i_body: sysid_box_inertia(mass, half_extents),
+        initial_pose: Se3::new(normal * (half_extents.z() - 0.0005), q_slope),
+        initial_vel: make_vec6(downhill * 0.25 + Vec3::EX * 0.05, Vec3::ZERO),
+        ..NewtonBodySpec::default()
+    });
+    b_ramp.add_collider(PipelineCollider {
+        body_id: plane,
+        world_id: w,
+        shape: NpShape::plane(Vec3::EZ, 0.0),
+        material_id: mat,
+        is_static: true,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+    b_ramp.add_collider(PipelineCollider {
+        body_id: slider,
+        world_id: w,
+        shape: NpShape::box_shape(half_extents),
+        material_id: mat,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+    let ramp_model = b_ramp.finalize()?;
+    let ramp_state = NewtonState::allocate_for(&ramp_model);
+    let ramp_ctrl = NewtonControl::zero_for(&ramp_model);
+    let mut ramp_pipeline = ramp_model.build_collision_pipeline(0.5);
+    let mut ramp_contacts = ContactsBuffer::new();
+    ramp_pipeline.collide_into(&ramp_state.body_pose, &mut ramp_contacts);
+
+    let kamino_cfg = KaminoConfig {
+        substeps: 2,
+        max_iters: 300,
+        tol_primal: 1e-11,
+        tol_dual: 1e-11,
+        adaptive_rho: true,
+        erp: 0.2,
+        cfm: 1e-8,
+        use_gyroscopic: true,
+        ..KaminoConfig::default()
+    };
+    let ramp_loss = NewtonTrajectoryLoss {
+        body_pos_targets: vec![(slider, Vec3::ZERO)],
+        body_vel_targets: vec![(slider, Vec3::ZERO)],
+        w_body_pos: 1.0,
+        w_body_vel: 1.0,
+        ..NewtonTrajectoryLoss::default()
+    };
+    let ramp_params = vec![
+        NewtonDiffParam::MaterialMuFwd { material_id: mat },
+        NewtonDiffParam::MaterialMuLat { material_id: mat },
+        NewtonDiffParam::BodyMass { body_id: slider },
+    ];
+    let dt_ramp = 0.01_f64;
+
+    let ift_ramp = kamino_active_set_ift_grad(
+        &ramp_model,
+        &ramp_state,
+        &ramp_ctrl,
+        &ramp_contacts,
+        &kamino_cfg,
+        &ramp_params,
+        &ramp_loss,
+        dt_ramp,
+    )?;
+    let ramp_spec = NewtonSolverSpec {
+        cell_size: 0.5,
+        kamino: Some(kamino_cfg.clone()),
+        ..NewtonSolverSpec::default()
+    };
+    let (fd_ramp_loss, fd_ramp_grads) = compute_newton_trajectory_grad(
+        &ramp_model,
+        &ramp_state,
+        &[ramp_ctrl],
+        &ramp_spec,
+        &ramp_params,
+        &ramp_loss,
+        dt_ramp,
+        1,
+        1e-4,
+    )?;
+    let mut ramp_max_rel_err = 0.0_f64;
+    let mut ramp_grads_ok = ift_ramp.active_contacts >= 1
+        && (ift_ramp.loss - fd_ramp_loss).abs() < 1e-10
+        && ift_ramp.grads.len() == fd_ramp_grads.len();
+    for ((param, &g_ift), &g_fd) in ramp_params
+        .iter()
+        .zip(ift_ramp.grads.iter())
+        .zip(fd_ramp_grads.iter())
+    {
+        if !g_ift.is_finite() || !g_fd.is_finite() {
+            ramp_grads_ok = false;
+            continue;
+        }
+        if matches!(param, NewtonDiffParam::BodyMass { .. }) && g_fd.abs() <= 1e-6 {
+            // Galileo equivalence: flat sliding under uniform gravity has dL/dm ≈ 0.
+            if (g_ift - g_fd).abs() >= 1e-6 {
+                ramp_grads_ok = false;
+            }
+            continue;
+        }
+        if g_fd.abs() <= 1e-6 {
+            ramp_grads_ok = false;
+            continue;
+        }
+        let rel = (g_ift - g_fd).abs() / g_fd.abs().max(1e-12);
+        ramp_max_rel_err = ramp_max_rel_err.max(rel);
+    }
+
+    let mut b_hinge = NewtonModelBuilder::new();
+    let wh = b_hinge.add_world(Vec3::new(0.0, 0.0, -g));
+    let ground = b_hinge.add_body(NewtonBodySpec {
+        world_id: wh,
+        name: "ground".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let arm = b_hinge.add_body(NewtonBodySpec {
+        world_id: wh,
+        name: "arm".to_string(),
+        mass: 1.0,
+        i_body: [0.05, 0.05, 0.05],
+        initial_pose: Se3::new(Vec3::new(0.25, 0.0, 0.0), Quat::IDENTITY),
+        ..NewtonBodySpec::default()
+    });
+    let hinge = b_hinge.add_joint(NewtonJointSpec {
+        world_id: wh,
+        name: "motor_hinge".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: ground,
+        body_b: Some(arm),
+        local_anchor_a: Vec3::ZERO,
+        local_anchor_b: Vec3::new(-0.25, 0.0, 0.0),
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        motor_kp: 20.0,
+        motor_kd: 2.0,
+        motor_max_force: 50.0,
+        ..NewtonJointSpec::default()
+    });
+    let hinge_model = b_hinge.finalize()?;
+    let hinge_state = NewtonState::allocate_for(&hinge_model);
+    let mut hinge_ctrl = NewtonControl::zero_for(&hinge_model);
+    hinge_ctrl.joint_target_pos[hinge] = 0.6;
+    let empty_contacts = ContactsBuffer::new();
+    let hinge_loss = NewtonTrajectoryLoss {
+        body_pos_targets: vec![(arm, Vec3::new(0.0, 0.0, -0.25))],
+        body_vel_targets: vec![(arm, Vec3::ZERO)],
+        w_body_pos: 1.0,
+        w_body_vel: 1.0,
+        ..NewtonTrajectoryLoss::default()
+    };
+    let hinge_params = vec![
+        NewtonDiffParam::JointMotorKp { joint_id: hinge },
+        NewtonDiffParam::JointMotorKd { joint_id: hinge },
+        NewtonDiffParam::BodyMass { body_id: arm },
+    ];
+    let dt_hinge = 0.01_f64;
+
+    let ift_hinge = kamino_active_set_ift_grad(
+        &hinge_model,
+        &hinge_state,
+        &hinge_ctrl,
+        &empty_contacts,
+        &kamino_cfg,
+        &hinge_params,
+        &hinge_loss,
+        dt_hinge,
+    )?;
+    let hinge_spec = NewtonSolverSpec {
+        cell_size: 0.5,
+        kamino: Some(kamino_cfg),
+        ..NewtonSolverSpec::default()
+    };
+    let (fd_hinge_loss, fd_hinge_grads) = compute_newton_trajectory_grad(
+        &hinge_model,
+        &hinge_state,
+        &[hinge_ctrl],
+        &hinge_spec,
+        &hinge_params,
+        &hinge_loss,
+        dt_hinge,
+        1,
+        1e-4,
+    )?;
+    let mut hinge_max_rel_err = 0.0_f64;
+    let mut hinge_grads_ok = ift_hinge.active_motors == 1
+        && (ift_hinge.loss - fd_hinge_loss).abs() < 1e-10
+        && ift_hinge.grads.len() == fd_hinge_grads.len();
+    for (&g_ift, &g_fd) in ift_hinge.grads.iter().zip(fd_hinge_grads.iter()) {
+        if !g_ift.is_finite() || !g_fd.is_finite() || g_fd.abs() <= 1e-6 {
+            hinge_grads_ok = false;
+            continue;
+        }
+        let rel = (g_ift - g_fd).abs() / g_fd.abs().max(1e-12);
+        hinge_max_rel_err = hinge_max_rel_err.max(rel);
+    }
+
+    let max_rel_err = ramp_max_rel_err.max(hinge_max_rel_err);
+    let ok = ramp_grads_ok && hinge_grads_ok && max_rel_err.is_finite() && max_rel_err < 1e-4;
+    Ok(NewtonIftCheckResult {
+        ok,
+        ramp_max_rel_err,
+        hinge_max_rel_err,
+        max_rel_err,
+        active_contacts: ift_ramp.active_contacts,
+        active_motors: ift_hinge.active_motors,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn check_vbd_cable_sysid() -> Result<NewtonParamSysIdCheck, String> {
+    let t0 = Instant::now();
+    let l_tot = 0.5_f64;
+    let n_seg = 10usize;
+    let h = l_tot / (n_seg as f64);
+    let e_true = 2.0e9_f64;
+    let e_init = 1.0e9_f64;
+    let verts: Vec<Vec3> = (0..=n_seg)
+        .map(|i| Vec3::new((i as f64) * h, 0.0, 1.0))
+        .collect();
+
+    let build_model = |e_mod: f64| -> Result<NewtonModel, String> {
+        let mut b = NewtonModelBuilder::new();
+        let w = b.add_world(Vec3::new(0.0, 0.0, -9.81));
+        b.add_cable(NewtonCableSpec {
+            world_id: w,
+            name: "cantilever".to_string(),
+            vertices: verts.clone(),
+            radius: 0.005,
+            density: 1200.0,
+            youngs_modulus: e_mod,
+            shear_modulus: e_true / 2.6,
+            damping: 40.0,
+            pinned_vertices: vec![0, 1],
+            body_attachments: Vec::new(),
+            rest_curvature: false,
+            bending_stiffness_scale: None,
+        });
+        b.finalize()
+    };
+
+    let solver_spec = NewtonSolverSpec {
+        cell_size: 0.25,
+        vbd_cable: Some(VbdCableConfig {
+            substeps: 4,
+            vbd_iters: 40,
+            chebyshev_rho: 0.8,
+            self_collision: false,
+            enforce_ground: false,
+            enable_twist: false,
+            ..VbdCableConfig::default()
+        }),
+        ..NewtonSolverSpec::default()
+    };
+    let dt = 0.002_f64;
+    let steps = 40usize;
+
+    let true_model = build_model(e_true)?;
+    let init_state = NewtonState::allocate_for(&true_model);
+    let true_final = rollout_newton(&true_model, &init_state, &[], &solver_spec, dt, steps)?;
+    let tip_ref = true_final.cable_pos[n_seg];
+
+    let base_model = build_model(e_init)?;
+    let params = vec![NewtonDiffParam::CableYoungsModulus { cable_id: 0 }];
+    let targets = NewtonTrajectoryLoss {
+        cable_pos_targets: vec![(n_seg, tip_ref)],
+        w_cable_pos: 1.0e4,
+        ..NewtonTrajectoryLoss::default()
+    };
+    let fit_cfg = NewtonSysIdConfig {
+        lr: 0.15,
+        max_iters: 30,
+        fd_eps: 1e-3,
+        param_bounds: vec![(1.0e8, 2.0e10)],
+        use_log_space: true,
+        tol_loss: 1e-10,
+        ..NewtonSysIdConfig::default()
+    };
+
+    let res = NewtonSysIdOptimizer::fit(
+        &base_model,
+        &init_state,
+        &[],
+        &solver_spec,
+        &params,
+        &targets,
+        dt,
+        steps,
+        &fit_cfg,
+    )?;
+    let recovered = res.recovered_params[0];
+    let rel_err = (recovered - e_true).abs() / e_true;
+    let loss_drop_pct = if res.initial_loss > 0.0 {
+        (1.0 - res.final_loss / res.initial_loss) * 100.0
+    } else {
+        0.0
+    };
+    let ok = res.initial_loss > 0.0
+        && res.final_loss < 0.01 * res.initial_loss
+        && rel_err.is_finite()
+        && rel_err < 0.02;
+
+    Ok(NewtonParamSysIdCheck {
+        name: "vbd_cable_E".to_string(),
+        ok,
+        true_value: e_true,
+        init_value: e_init,
+        recovered_value: recovered,
+        rel_err,
+        initial_loss: res.initial_loss,
+        final_loss: res.final_loss,
+        loss_drop_pct,
+        iters_run: res.iters_run,
+        converged: res.converged,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn check_mpm_sand_sysid() -> Result<NewtonParamSysIdCheck, String> {
+    let t0 = Instant::now();
+    let e_true = 4.0e5_f64;
+    let e_init = 2.0e5_f64;
+    let nu = 0.25_f64;
+    let rho = 1800.0_f64;
+    let dx = 0.04_f64;
+    let spacing = 0.02_f64;
+
+    let mut positions = Vec::with_capacity(24);
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..6 {
+                positions.push(Vec3::new(
+                    0.03 + f64::from(ix) * spacing,
+                    0.03 + f64::from(iy) * spacing,
+                    0.01 + f64::from(iz) * spacing,
+                ));
+            }
+        }
+    }
+    let vol_each = spacing.powi(3);
+
+    let build_model = |e_mod: f64| -> Result<NewtonModel, String> {
+        let mut b = NewtonModelBuilder::new();
+        let w = b.add_world(Vec3::new(0.0, 0.0, -9.81));
+        b.add_mpm_cloud(NewtonMpmCloudSpec {
+            world_id: w,
+            name: "sand_bed".to_string(),
+            positions: positions.clone(),
+            volumes: vec![vol_each; positions.len()],
+            density: rho,
+            material: MpmMaterialCfg::drucker_prager(e_mod, nu, 32.0, 0.005),
+        });
+        b.finalize()
+    };
+
+    let solver_spec = NewtonSolverSpec {
+        cell_size: 0.25,
+        implicit_mpm: Some(ImplicitMpmConfig {
+            dx,
+            substeps: 1,
+            newton_iters: 4,
+            pcg_iters: 40,
+            pcg_tol: 1e-10,
+            damping: 140.0,
+            ground_z: 0.0,
+            ground_mu: 0.6,
+            enforce_ground: true,
+            advance_rigid_poses: false,
+            ..ImplicitMpmConfig::default()
+        }),
+        ..NewtonSolverSpec::default()
+    };
+    let dt = 0.004_f64;
+    let steps = 12usize;
+
+    let true_model = build_model(e_true)?;
+    let init_state = NewtonState::allocate_for(&true_model);
+    let true_final = rollout_newton(&true_model, &init_state, &[], &solver_spec, dt, steps)?;
+    let com_ref =
+        sysid_mpm_com(&true_final, &true_model).ok_or("empty MPM sand cloud in sysid check")?;
+
+    let base_model = build_model(e_init)?;
+    let params = vec![NewtonDiffParam::MpmYoungsModulus { cloud_id: 0 }];
+    let targets = NewtonTrajectoryLoss {
+        mpm_com_target: Some(com_ref),
+        w_mpm_com: 1.0e8,
+        ..NewtonTrajectoryLoss::default()
+    };
+    let fit_cfg = NewtonSysIdConfig {
+        lr: 0.15,
+        max_iters: 30,
+        fd_eps: 1e-3,
+        param_bounds: vec![(5.0e4, 2.0e6)],
+        use_log_space: true,
+        tol_loss: 1e-10,
+        ..NewtonSysIdConfig::default()
+    };
+
+    let res = NewtonSysIdOptimizer::fit(
+        &base_model,
+        &init_state,
+        &[],
+        &solver_spec,
+        &params,
+        &targets,
+        dt,
+        steps,
+        &fit_cfg,
+    )?;
+    let recovered = res.recovered_params[0];
+    let rel_err = (recovered - e_true).abs() / e_true;
+    let loss_drop_pct = if res.initial_loss > 0.0 {
+        (1.0 - res.final_loss / res.initial_loss) * 100.0
+    } else {
+        0.0
+    };
+    let ok = res.initial_loss > 0.0
+        && res.final_loss < 0.05 * res.initial_loss
+        && rel_err.is_finite()
+        && rel_err < 0.05;
+
+    Ok(NewtonParamSysIdCheck {
+        name: "mpm_sand_E".to_string(),
+        ok,
+        true_value: e_true,
+        init_value: e_init,
+        recovered_value: recovered,
+        rel_err,
+        initial_loss: res.initial_loss,
+        final_loss: res.final_loss,
+        loss_drop_pct,
+        iters_run: res.iters_run,
+        converged: res.converged,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn cmd_newton_sysid_check(args: &[String]) -> Result<(), String> {
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    let kamino_ift = check_kamino_ift_vs_fd()?;
+    let vbd_cable_e = check_vbd_cable_sysid()?;
+    let mpm_sand_e = check_mpm_sand_sysid()?;
+    let all_ok = kamino_ift.ok && vbd_cable_e.ok && mpm_sand_e.ok;
+
+    let report = NewtonSysIdCheckReport {
+        zero_python: true,
+        all_ok,
+        kamino_ift,
+        vbd_cable_e,
+        mpm_sand_e,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("fg-cli newton-sysid-check | all_ok={}", report.all_ok);
+        println!(
+            "  [kamino_ift]  ok={} max_rel_err={:.3e} (ramp={:.3e} contacts={} | hinge={:.3e} motors={}) ({:.1}ms)",
+            report.kamino_ift.ok,
+            report.kamino_ift.max_rel_err,
+            report.kamino_ift.ramp_max_rel_err,
+            report.kamino_ift.active_contacts,
+            report.kamino_ift.hinge_max_rel_err,
+            report.kamino_ift.active_motors,
+            report.kamino_ift.elapsed_ms
+        );
+        for c in [&report.vbd_cable_e, &report.mpm_sand_e] {
+            println!(
+                "  [{}] ok={} init={:.3e} -> rec={:.4e} (true={:.3e} rel_err={:.3}%) loss_drop={:.2}% iters={} ({:.1}ms)",
+                c.name,
+                c.ok,
+                c.init_value,
+                c.recovered_value,
+                c.true_value,
+                c.rel_err * 100.0,
+                c.loss_drop_pct,
+                c.iters_run,
+                c.elapsed_ms
+            );
+        }
+    }
+    if !all_ok {
+        return Err("one or more newton-sysid-check validations failed".to_string());
+    }
+    Ok(())
+}
+
+fn cmd_newton_gpu_bench(args: &[String]) -> Result<(), String> {
+    let mut n_particles: usize = 512;
+    let mut n_cables: usize = 32;
+    let mut iters: usize = 20;
+    let mut fp64 = true;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--n-particles" => {
+                i += 1;
+                n_particles = args
+                    .get(i)
+                    .ok_or("missing --n-particles value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-particles")?;
+            }
+            "--n-cables" => {
+                i += 1;
+                n_cables = args
+                    .get(i)
+                    .ok_or("missing --n-cables value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-cables")?;
+            }
+            "--iters" => {
+                i += 1;
+                iters = args
+                    .get(i)
+                    .ok_or("missing --iters value")?
+                    .parse()
+                    .map_err(|_| "invalid --iters")?;
+            }
+            "--fp64" => fp64 = true,
+            "--fp32" => fp64 = false,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    if n_particles == 0 {
+        return Err("--n-particles must be >= 1".to_string());
+    }
+    if n_cables == 0 {
+        return Err("--n-cables must be >= 1".to_string());
+    }
+    if iters == 0 {
+        return Err("--iters must be >= 1".to_string());
+    }
+
+    let report = run_newton_gpu_benchmark(n_particles, n_cables, iters, fp64)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fg-cli newton-gpu-bench | gpu_available={} fp64={} all_ok={}",
+            report.gpu_available, report.fp64, report.all_ok
+        );
+        println!(
+            "  mpm: n={} steps/s={:.1} lin_err={:.3e} ang_err={:.3e} graph_speedup={:.2}x",
+            report.mpm_particles,
+            report.mpm_steps_per_s,
+            report.mpm_momentum_lin_err,
+            report.mpm_momentum_ang_err,
+            report.mpm_graph_speedup
+        );
+        println!(
+            "  vbd: cables={} verts={} eager={:.1}/s graph={:.1}/s speedup={:.2}x max_diff={:.3e}",
+            report.vbd_cables,
+            report.vbd_verts,
+            report.vbd_eager_steps_per_s,
+            report.vbd_graph_steps_per_s,
+            report.vbd_graph_speedup,
+            report.vbd_graph_max_diff
+        );
+        if !report.note.is_empty() {
+            println!("  note: {}", report.note);
+        }
+    }
+    if !report.all_ok {
+        return Err("newton-gpu-bench validation failed".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct V3RatchetCheck {
+    ok: bool,
+    min_fwd_bwd_ratio: f64,
+    min_fwd_lat_ratio: f64,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct V3SolrefWsCheck {
+    ok: bool,
+    wz_off: f64,
+    wz_on: f64,
+    pen_stiff_m: f64,
+    pen_soft_m: f64,
+    iters_cold: usize,
+    iters_warm: usize,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct V3SdfPipeCheck {
+    ok: bool,
+    hf_contacts: usize,
+    hf_max_pen_m: f64,
+    pipe_contacts: usize,
+    pipe_inward_dot: f64,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct V3V2ClosedCheck {
+    ok: bool,
+    neutral_tension_n: f64,
+    max_vbd_reaction_n: f64,
+    obs_finite: bool,
+    gravel_lidar_span_m: f64,
+    pipe_max_radial_m: f64,
+    pipe_limit_m: f64,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct V3AdjointVjpCheck {
+    ok: bool,
+    max_ift_rel_err: f64,
+    max_fd_rel_err: f64,
+    max_ctrl_rel_err: f64,
+    active_contacts: usize,
+    active_motors: usize,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct NewtonV3CheckReport {
+    zero_python: bool,
+    all_ok: bool,
+    ratchet: V3RatchetCheck,
+    solref_ws: V3SolrefWsCheck,
+    sdf_pipe: V3SdfPipeCheck,
+    v2_closed: V3V2ClosedCheck,
+    adjoint_vjp: V3AdjointVjpCheck,
+}
+
+fn check_v3_ratchet() -> Result<V3RatchetCheck, String> {
+    let t0 = Instant::now();
+    let g = 9.81_f64;
+    let half_extents = Vec3::new(0.20, 0.15, 0.08);
+    let mass = 1.5_f64;
+    let axis_local = Vec3::new(-1.0, 0.0, 0.0);
+
+    let run_push = |yaw: f64, dir_world: Vec3| -> Result<Vec3, String> {
+        let mut builder = NewtonModelBuilder::new();
+        let w = builder.add_world(Vec3::new(0.0, 0.0, -g));
+        let mat = builder.add_material(PipelineMaterial {
+            mu_fwd: 0.08,
+            mu_bwd: Some(0.90),
+            mu_lat: 1.0,
+            restitution: 0.0,
+            ..PipelineMaterial::default()
+        });
+        let q_yaw = Quat::from_axis_angle(Vec3::EZ, yaw);
+        let start_pos = Vec3::new(0.0, 0.0, half_extents.z());
+
+        let ground = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "ground".to_string(),
+            mass: 0.0,
+            i_body: [0.0; 3],
+            is_static: true,
+            ..NewtonBodySpec::default()
+        });
+        let slider = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "slider".to_string(),
+            mass,
+            i_body: sysid_box_inertia(mass, half_extents),
+            initial_pose: Se3::new(start_pos, q_yaw),
+            initial_vel: make_vec6(dir_world * 2.0, Vec3::ZERO),
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            ..NewtonBodySpec::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: ground,
+            world_id: w,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            material_id: mat,
+            is_static: true,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: slider,
+            world_id: w,
+            shape: NpShape::box_shape(half_extents),
+            material_id: mat,
+            margin: 0.005,
+            friction_axis_local: Some(axis_local),
+            ..PipelineCollider::default()
+        });
+
+        let model = builder.finalize()?;
+        let mut pipeline = model.build_collision_pipeline(0.5);
+        let mut contacts = ContactsBuffer::new();
+        let mut s0 = NewtonState::allocate_for(&model);
+        let mut s1 = NewtonState::allocate_for(&model);
+        let ctrl = NewtonControl::zero_for(&model);
+        let mut solver = KaminoSolverRs::new(KaminoConfig::default());
+
+        for _ in 0..120 {
+            pipeline.collide_into(&s0.body_pose, &mut contacts);
+            solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+            s0.swap(&mut s1);
+        }
+        Ok(s0.body_pose[slider].pos - start_pos)
+    };
+
+    let mut min_fwd_bwd = f64::INFINITY;
+    let mut min_fwd_lat = f64::INFINITY;
+    let mut ok = true;
+    for yaw in [0.0_f64, std::f64::consts::FRAC_PI_2] {
+        let q = Quat::from_axis_angle(Vec3::EZ, yaw);
+        let fwd_world = q.rotate(axis_local).normalized();
+        let bwd_world = Vec3::new(-fwd_world.x(), -fwd_world.y(), -fwd_world.z());
+        let lat_world = Vec3::EZ.cross(fwd_world).normalized();
+        let d_fwd = run_push(yaw, fwd_world)?.dot(fwd_world);
+        let d_bwd = run_push(yaw, bwd_world)?.dot(bwd_world);
+        let d_lat = run_push(yaw, lat_world)?.dot(lat_world);
+        if !d_fwd.is_finite()
+            || !d_bwd.is_finite()
+            || !d_lat.is_finite()
+            || d_fwd <= 0.0
+            || d_bwd <= 0.0
+            || d_lat <= 0.0
+        {
+            ok = false;
+            continue;
+        }
+        let r_bwd = d_fwd / d_bwd;
+        let r_lat = d_fwd / d_lat;
+        min_fwd_bwd = min_fwd_bwd.min(r_bwd);
+        min_fwd_lat = min_fwd_lat.min(r_lat);
+        ok &= r_bwd > 1.5 && r_lat > 1.5;
+    }
+
+    Ok(V3RatchetCheck {
+        ok: ok && min_fwd_bwd.is_finite() && min_fwd_lat.is_finite(),
+        min_fwd_bwd_ratio: if min_fwd_bwd.is_finite() {
+            min_fwd_bwd
+        } else {
+            0.0
+        },
+        min_fwd_lat_ratio: if min_fwd_lat.is_finite() {
+            min_fwd_lat
+        } else {
+            0.0
+        },
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn check_v3_solref_ws() -> Result<V3SolrefWsCheck, String> {
+    let t0 = Instant::now();
+
+    let run_spin = |enable_torsion: bool| -> Result<f64, String> {
+        let mut builder = NewtonModelBuilder::new();
+        let w = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+        let mat = builder.add_material(PipelineMaterial {
+            mu_fwd: 0.5,
+            mu_lat: 0.5,
+            mu_torsion: 0.2,
+            restitution: 0.0,
+            ..PipelineMaterial::default()
+        });
+        let r = 0.1_f64;
+        let mass = 1.0_f64;
+        let i_sph = 0.4 * mass * r * r;
+        let ground = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "ground".to_string(),
+            mass: 0.0,
+            i_body: [0.0; 3],
+            is_static: true,
+            ..NewtonBodySpec::default()
+        });
+        let sphere = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "spinner".to_string(),
+            mass,
+            i_body: [i_sph; 3],
+            initial_pose: Se3::new(Vec3::new(0.0, 0.0, r), Quat::IDENTITY),
+            initial_vel: make_vec6(Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0)),
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            ..NewtonBodySpec::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: ground,
+            world_id: w,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            material_id: mat,
+            is_static: true,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: sphere,
+            world_id: w,
+            shape: NpShape::sphere(r),
+            material_id: mat,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+
+        let model = builder.finalize()?;
+        let mut pipeline = model.build_collision_pipeline(0.5);
+        let mut contacts = ContactsBuffer::new();
+        let mut s0 = NewtonState::allocate_for(&model);
+        let mut s1 = NewtonState::allocate_for(&model);
+        let ctrl = NewtonControl::zero_for(&model);
+        let mut solver = KaminoSolverRs::new(KaminoConfig {
+            enable_torsional_friction: enable_torsion,
+            ..KaminoConfig::default()
+        });
+        for _ in 0..40 {
+            pipeline.collide_into(&s0.body_pose, &mut contacts);
+            solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+            s0.swap(&mut s1);
+        }
+        Ok(s0.body_vel[sphere].ang().z())
+    };
+    let wz_off = run_spin(false)?;
+    let wz_on = run_spin(true)?;
+
+    let run_settle = |solref: [f64; 2]| -> Result<f64, String> {
+        let mut builder = NewtonModelBuilder::new();
+        let w = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+        let mat = builder.add_material(PipelineMaterial {
+            mu_fwd: 0.6,
+            mu_lat: 0.6,
+            restitution: 0.0,
+            solref,
+            solimp: [0.9, 0.95, 0.001, 0.5, 2.0],
+            ..PipelineMaterial::default()
+        });
+        let he = Vec3::new(0.15, 0.15, 0.10);
+        let mass = 1.0_f64;
+        let ground = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "ground".to_string(),
+            mass: 0.0,
+            i_body: [0.0; 3],
+            is_static: true,
+            ..NewtonBodySpec::default()
+        });
+        let blk = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "block".to_string(),
+            mass,
+            i_body: sysid_box_inertia(mass, he),
+            initial_pose: Se3::new(Vec3::new(0.0, 0.0, he.z()), Quat::IDENTITY),
+            ..NewtonBodySpec::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: ground,
+            world_id: w,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            material_id: mat,
+            is_static: true,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: blk,
+            world_id: w,
+            shape: NpShape::box_shape(he),
+            material_id: mat,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+
+        let model = builder.finalize()?;
+        let mut pipeline = model.build_collision_pipeline(0.5);
+        let mut contacts = ContactsBuffer::new();
+        let mut s0 = NewtonState::allocate_for(&model);
+        let mut s1 = NewtonState::allocate_for(&model);
+        let ctrl = NewtonControl::zero_for(&model);
+        let mut solver = KaminoSolverRs::new(KaminoConfig {
+            use_material_solref: true,
+            ..KaminoConfig::default()
+        });
+        for _ in 0..200 {
+            pipeline.collide_into(&s0.body_pose, &mut contacts);
+            solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+            s0.swap(&mut s1);
+        }
+        Ok(he.z() - s0.body_pose[blk].pos.z())
+    };
+    let pen_stiff_m = run_settle([0.005, 1.0])?;
+    let pen_soft_m = run_settle([0.08, 1.0])?;
+
+    let run_stack = |warm_start: bool| -> Result<(usize, bool), String> {
+        let mut builder = NewtonModelBuilder::new();
+        let w = builder.add_world(Vec3::new(0.0, 0.0, -9.81));
+        let mat = builder.add_material(PipelineMaterial::default());
+        let h1 = Vec3::new(0.25, 0.25, 0.25);
+        let h2 = Vec3::new(0.20, 0.20, 0.20);
+        let ground = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "ground".to_string(),
+            mass: 0.0,
+            i_body: [0.0; 3],
+            is_static: true,
+            ..NewtonBodySpec::default()
+        });
+        let box1 = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "box1".to_string(),
+            mass: 2.0,
+            i_body: sysid_box_inertia(2.0, h1),
+            initial_pose: Se3::new(Vec3::new(0.0, 0.0, h1.z()), Quat::IDENTITY),
+            ..NewtonBodySpec::default()
+        });
+        let box2 = builder.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "box2".to_string(),
+            mass: 1.0,
+            i_body: sysid_box_inertia(1.0, h2),
+            initial_pose: Se3::new(Vec3::new(0.0, 0.0, 2.0 * h1.z() + h2.z()), Quat::IDENTITY),
+            ..NewtonBodySpec::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: ground,
+            world_id: w,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            material_id: mat,
+            is_static: true,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: box1,
+            world_id: w,
+            shape: NpShape::box_shape(h1),
+            material_id: mat,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        builder.add_collider(PipelineCollider {
+            body_id: box2,
+            world_id: w,
+            shape: NpShape::box_shape(h2),
+            material_id: mat,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+
+        let model = builder.finalize()?;
+        let mut pipeline = model.build_collision_pipeline(0.5);
+        let mut contacts = ContactsBuffer::new();
+        let mut s0 = NewtonState::allocate_for(&model);
+        let mut s1 = NewtonState::allocate_for(&model);
+        let ctrl = NewtonControl::zero_for(&model);
+        let mut solver = KaminoSolverRs::new(KaminoConfig {
+            max_iters: 200,
+            tol_primal: 1e-8,
+            tol_dual: 1e-8,
+            warm_start,
+            ..KaminoConfig::default()
+        });
+        let mut total_iters = 0usize;
+        let mut all_conv = true;
+        for step in 0..150 {
+            pipeline.collide_into(&s0.body_pose, &mut contacts);
+            let stats = solver.step(&model, &s0, &mut s1, &ctrl, &contacts, 0.005)?;
+            all_conv &= stats.converged;
+            if step >= 20 {
+                total_iters += stats.iterations;
+            }
+            s0.swap(&mut s1);
+        }
+        Ok((total_iters, all_conv))
+    };
+    let (iters_cold, cold_conv) = run_stack(false)?;
+    let (iters_warm, warm_conv) = run_stack(true)?;
+
+    let ok = wz_off.is_finite()
+        && wz_on.is_finite()
+        && wz_on.abs() < wz_off.abs()
+        && pen_stiff_m.is_finite()
+        && pen_soft_m.is_finite()
+        && pen_soft_m > pen_stiff_m
+        && cold_conv
+        && warm_conv
+        && iters_warm < iters_cold;
+
+    Ok(V3SolrefWsCheck {
+        ok,
+        wz_off,
+        wz_on,
+        pen_stiff_m,
+        pen_soft_m,
+        iters_cold,
+        iters_warm,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn check_v3_sdf_pipe() -> Result<V3SdfPipeCheck, String> {
+    let t0 = Instant::now();
+
+    let nx = 21usize;
+    let ny = 21usize;
+    let x_range = [-1.0, 1.0];
+    let y_range = [-1.0, 1.0];
+    let z_offset = 0.02;
+    let mut heights = Vec::with_capacity(nx * ny);
+    for ix in 0..nx {
+        let x = x_range[0] + (x_range[1] - x_range[0]) * (ix as f64) / ((nx - 1) as f64);
+        for iy in 0..ny {
+            let y = y_range[0] + (y_range[1] - y_range[0]) * (iy as f64) / ((ny - 1) as f64);
+            heights.push(0.08 * (2.2 * x).sin() + 0.05 * (1.7 * y).cos());
+        }
+    }
+    let hf_spec = PipelineSdfCollider {
+        world_id: 0,
+        body_id: 0,
+        material_id: 0,
+        margin: 0.0,
+        spec: PipelineSdfSpec::Heightfield {
+            nx,
+            ny,
+            x_range,
+            y_range,
+            z_offset,
+            heights: heights.clone(),
+            bicubic: true,
+        },
+    };
+    let ix0 = 11usize;
+    let iy0 = 12usize;
+    let x0 = x_range[0] + (x_range[1] - x_range[0]) * (ix0 as f64) / ((nx - 1) as f64);
+    let y0 = y_range[0] + (y_range[1] - y_range[0]) * (iy0 as f64) / ((ny - 1) as f64);
+    let z_surf = z_offset + heights[ix0 * ny + iy0];
+    let r_cyl = 0.05;
+    let hh_cyl = 0.06;
+    let mut hf_pipe = CollisionPipeline::new(
+        1,
+        0.25,
+        CollisionFilter::new(),
+        vec![PipelineMaterial::default()],
+        vec![PipelineCollider {
+            body_id: 1,
+            world_id: 0,
+            shape: NpShape::cylinder(r_cyl, hh_cyl),
+            material_id: 0,
+            ..PipelineCollider::default()
+        }],
+    )
+    .with_sdf_colliders(vec![hf_spec])?;
+    let mut hf_buf = ContactsBuffer::new();
+    hf_pipe.collide_into(
+        &[
+            Se3::IDENTITY,
+            Se3::new(Vec3::new(x0, y0, z_surf + hh_cyl - 0.015), Quat::IDENTITY),
+        ],
+        &mut hf_buf,
+    );
+    let hf_cs = hf_buf.for_world(0);
+    let hf_contacts = hf_cs.len();
+    let hf_max_pen_m = hf_buf.max_penetration();
+    let hf_ok = !hf_cs.is_empty()
+        && hf_max_pen_m > 0.0
+        && hf_cs
+            .iter()
+            .all(|c| c.normal_a_to_b.z() > 0.85 && c.penetration > 0.0);
+
+    let tube_spec = PipelineSdfCollider {
+        world_id: 0,
+        body_id: 0,
+        material_id: 0,
+        margin: 0.0,
+        spec: PipelineSdfSpec::SplinePipe {
+            control_points: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.5, 0.0, 0.0),
+                Vec3::new(0.9, 0.2, 0.0),
+                Vec3::new(1.1, 0.6, 0.0),
+            ],
+            radius: 0.12,
+            radius_end: None,
+            interior_cavity: true,
+            samples: 48,
+        },
+    };
+    let tube_sdf = tube_spec.to_sdf()?;
+    let probe = Vec3::new(0.90, 0.17, 0.0);
+    let q_probe = tube_sdf.query(probe);
+    let inward = q_probe.normal;
+    let outward = Vec3::new(-inward.x(), -inward.y(), -inward.z());
+    let sphere_r = 0.03;
+    let sphere_pos = probe + outward * (q_probe.phi - (sphere_r - 0.015));
+
+    let mut tube_pipe = CollisionPipeline::new(
+        1,
+        0.25,
+        CollisionFilter::new(),
+        vec![PipelineMaterial::default()],
+        vec![PipelineCollider {
+            body_id: 1,
+            world_id: 0,
+            shape: NpShape::sphere(sphere_r),
+            material_id: 0,
+            ..PipelineCollider::default()
+        }],
+    )
+    .with_sdf_colliders(vec![tube_spec])?;
+    let mut tube_buf = ContactsBuffer::new();
+    tube_pipe.collide_into(
+        &[Se3::IDENTITY, Se3::new(sphere_pos, Quat::IDENTITY)],
+        &mut tube_buf,
+    );
+    let pipe_cs = tube_buf.for_world(0);
+    let pipe_contacts = pipe_cs.len();
+    let pipe_inward_dot = pipe_cs
+        .first()
+        .map_or(0.0, |c| c.normal_a_to_b.dot(inward));
+    let pipe_ok = pipe_contacts == 1
+        && pipe_cs[0].penetration > 0.005
+        && pipe_inward_dot > 0.9;
+
+    Ok(V3SdfPipeCheck {
+        ok: hf_ok && pipe_ok,
+        hf_contacts,
+        hf_max_pen_m,
+        pipe_contacts,
+        pipe_inward_dot,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn check_v3_v2_closed() -> Result<V3V2ClosedCheck, String> {
+    let t0 = Instant::now();
+
+    let mut rig = NewtonSerpWormV2Rig::new(NewtonSerpWormV2Config {
+        terrain: NewtonV2TerrainPreset::RigidFloor,
+        enable_vbd_feedback: true,
+        ..NewtonSerpWormV2Config::default()
+    })?;
+    let neutral_tele = rig.step_action(&[0.0; 17], 0.004)?;
+    let neutral_tension_n = neutral_tele.max_tendon_tension_n;
+
+    rig.reset();
+    let mut act = [0.0_f64; 17];
+    for slot in act.iter_mut().take(12) {
+        *slot = 0.8;
+    }
+    act[12] = 0.4;
+    act[14] = -0.3;
+    let mut act_ok = neutral_tele.is_finite && neutral_tension_n == 0.0;
+    for _ in 0..25 {
+        let tele = rig.step_action(&act, 0.004)?;
+        act_ok &= tele.is_finite;
+    }
+    let max_vbd_reaction_n = rig.last_max_vbd_reaction_n();
+    let obs = rig.observation_71d(0.15, -0.02);
+    let obs_finite = obs.iter().all(|v| v.is_finite());
+    act_ok &= max_vbd_reaction_n > 0.0 && obs_finite;
+
+    let mut gravel_rig = NewtonSerpWormV2Rig::new(NewtonSerpWormV2Config {
+        terrain: NewtonV2TerrainPreset::GravelHeightfield {
+            amplitude_m: 0.008,
+            seed: 42,
+        },
+        enable_lidar: true,
+        ..NewtonSerpWormV2Config::default()
+    })?;
+    let tele_g = gravel_rig.run_steps(20, 0.004)?;
+    let hm_g = gravel_rig.sample_lidar_heightmap();
+    let g_min = hm_g.iter().copied().fold(f64::INFINITY, f64::min);
+    let g_max = hm_g.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let gravel_lidar_span_m = if g_min.is_finite() && g_max.is_finite() {
+        g_max - g_min
+    } else {
+        0.0
+    };
+    let gravel_ok = tele_g.is_finite
+        && hm_g.len() == 96
+        && hm_g.iter().all(|v| v.is_finite())
+        && gravel_lidar_span_m > 0.0;
+
+    let pipe_r = 0.12;
+    let pipe_limit_m = pipe_r + 0.02;
+    let mut pipe_rig = NewtonSerpWormV2Rig::new(NewtonSerpWormV2Config {
+        terrain: NewtonV2TerrainPreset::CurvedPipe {
+            radius_m: pipe_r,
+            bend_radius_m: 0.90,
+            bend_angle_deg: 45.0,
+        },
+        enable_lidar: true,
+        ..NewtonSerpWormV2Config::default()
+    })?;
+    let pipe_sdf = pipe_rig.model.sdf_terrains[0].to_sdf()?;
+    let tele_p = pipe_rig.run_steps(25, 0.004)?;
+    let mut pipe_max_radial_m = 0.0_f64;
+    let mut pipe_ok = tele_p.is_finite && pipe_rig.model.sdf_terrains.len() == 1;
+    for p in 0..V2_NUM_PLATES {
+        let pos = pipe_rig.body_poses_slice()[1 + p].pos;
+        let radial_est = pipe_r - pipe_sdf.query(pos).phi;
+        if !radial_est.is_finite() {
+            pipe_ok = false;
+            continue;
+        }
+        pipe_max_radial_m = pipe_max_radial_m.max(radial_est);
+    }
+    pipe_ok &= pipe_max_radial_m < pipe_limit_m;
+
+    Ok(V3V2ClosedCheck {
+        ok: act_ok && gravel_ok && pipe_ok,
+        neutral_tension_n,
+        max_vbd_reaction_n,
+        obs_finite,
+        gravel_lidar_span_m,
+        pipe_max_radial_m,
+        pipe_limit_m,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn check_v3_adjoint_vjp() -> Result<V3AdjointVjpCheck, String> {
+    let t0 = Instant::now();
+    let g = 9.81_f64;
+    let kamino_cfg = KaminoConfig {
+        substeps: 2,
+        max_iters: 400,
+        tol_primal: 1e-12,
+        tol_dual: 1e-12,
+        adaptive_rho: true,
+        erp: 0.2,
+        cfm: 1e-8,
+        use_gyroscopic: true,
+        warm_start: false,
+        ..KaminoConfig::default()
+    };
+    let cell_size = 0.5_f64;
+    let solver_spec = NewtonSolverSpec {
+        cell_size,
+        kamino: Some(kamino_cfg.clone()),
+        ..NewtonSolverSpec::default()
+    };
+    let eps_fd = 1e-4_f64;
+
+    let mut max_ift_rel_err = 0.0_f64;
+    let mut max_fd_rel_err = 0.0_f64;
+    let mut max_ctrl_rel_err = 0.0_f64;
+    let mut ok = true;
+
+    let slope_rad = 25.0_f64.to_radians();
+    let q_slope = Quat::from_axis_angle(Vec3::EX, -slope_rad);
+    let normal = q_slope.rotate(Vec3::EZ);
+    let downhill = q_slope.rotate(Vec3::EY);
+    let half_extents = Vec3::new(0.30, 0.20, 0.10);
+    let mass = 2.0_f64;
+
+    let mut b_ramp = NewtonModelBuilder::new();
+    let wr = b_ramp.add_world(Vec3::new(0.0, 0.0, -g));
+    let mat = b_ramp.add_material(PipelineMaterial {
+        mu_fwd: 0.15,
+        mu_lat: 0.25,
+        restitution: 0.0,
+        ..PipelineMaterial::default()
+    });
+    let plane = b_ramp.add_body(NewtonBodySpec {
+        world_id: wr,
+        name: "ramp".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        initial_pose: Se3::new(Vec3::ZERO, q_slope),
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let slider = b_ramp.add_body(NewtonBodySpec {
+        world_id: wr,
+        name: "slider".to_string(),
+        mass,
+        i_body: sysid_box_inertia(mass, half_extents),
+        initial_pose: Se3::new(normal * (half_extents.z() - 0.0005), q_slope),
+        initial_vel: make_vec6(downhill * 0.25 + Vec3::EX * 0.05, Vec3::ZERO),
+        ..NewtonBodySpec::default()
+    });
+    b_ramp.add_collider(PipelineCollider {
+        body_id: plane,
+        world_id: wr,
+        shape: NpShape::plane(Vec3::EZ, 0.0),
+        material_id: mat,
+        is_static: true,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+    b_ramp.add_collider(PipelineCollider {
+        body_id: slider,
+        world_id: wr,
+        shape: NpShape::box_shape(half_extents),
+        material_id: mat,
+        margin: 0.005,
+        ..PipelineCollider::default()
+    });
+    let ramp_model = b_ramp.finalize()?;
+    let ramp_state = NewtonState::allocate_for(&ramp_model);
+    let mut ramp_ctrl = NewtonControl::zero_for(&ramp_model);
+    ramp_ctrl.body_wrench_ext[slider] = make_vec6(
+        Vec3::new(0.2, 0.3, -0.1),
+        Vec3::new(0.05, -0.04, 0.03),
+    );
+    let mut ramp_pipeline = ramp_model.build_collision_pipeline(cell_size);
+    let mut ramp_contacts = ContactsBuffer::new();
+    ramp_pipeline.collide_into(&ramp_state.body_pose, &mut ramp_contacts);
+
+    let ramp_loss = NewtonTrajectoryLoss {
+        body_pos_targets: vec![(slider, Vec3::new(0.02, -0.03, 0.05))],
+        body_vel_targets: vec![(slider, Vec3::new(0.0, 0.1, 0.0))],
+        w_body_pos: 1.0,
+        w_body_vel: 1.0,
+        ..NewtonTrajectoryLoss::default()
+    };
+    let ramp_params = vec![
+        NewtonDiffParam::MaterialMuFwd { material_id: mat },
+        NewtonDiffParam::MaterialMuLat { material_id: mat },
+        NewtonDiffParam::BodyMass { body_id: slider },
+    ];
+    let dt_ramp = 0.01_f64;
+
+    let ift_ramp = kamino_active_set_ift_grad(
+        &ramp_model,
+        &ramp_state,
+        &ramp_ctrl,
+        &ramp_contacts,
+        &kamino_cfg,
+        &ramp_params,
+        &ramp_loss,
+        dt_ramp,
+    )?;
+    let vjp_ramp = kamino_active_set_adjoint_vjp(
+        &ramp_model,
+        &ramp_state,
+        std::slice::from_ref(&ramp_ctrl),
+        &kamino_cfg,
+        cell_size,
+        dt_ramp,
+        1,
+        &ramp_loss,
+        &ramp_params,
+    )?;
+    let (_, fd_ramp_grads) = compute_newton_trajectory_grad(
+        &ramp_model,
+        &ramp_state,
+        std::slice::from_ref(&ramp_ctrl),
+        &solver_spec,
+        &ramp_params,
+        &ramp_loss,
+        dt_ramp,
+        1,
+        1e-4,
+    )?;
+    ok &= vjp_ramp.active_contacts_last_step >= 1
+        && (vjp_ramp.loss - ift_ramp.loss).abs() < 1e-10;
+    for (i, param) in ramp_params.iter().enumerate() {
+        let g_vjp = vjp_ramp.d_params[i];
+        let g_ift = ift_ramp.grads[i];
+        let g_fd = fd_ramp_grads[i];
+        if !g_vjp.is_finite() || !g_ift.is_finite() || !g_fd.is_finite() {
+            ok = false;
+            continue;
+        }
+        let ift_rel = (g_vjp - g_ift).abs() / g_ift.abs().max(1e-12);
+        max_ift_rel_err = max_ift_rel_err.max(ift_rel);
+        ok &= ift_rel < 1e-8;
+        if matches!(param, NewtonDiffParam::BodyMass { .. }) && g_fd.abs() <= 1e-6 {
+            ok &= (g_vjp - g_fd).abs() < 1e-6;
+        } else if g_fd.abs() <= 1e-6 {
+            ok = false;
+        } else {
+            let fd_rel = (g_vjp - g_fd).abs() / g_fd.abs().max(1e-12);
+            max_fd_rel_err = max_fd_rel_err.max(fd_rel);
+            ok &= fd_rel < 1e-4;
+        }
+    }
+    for c in 0..6 {
+        let mut cp = ramp_ctrl.clone();
+        let mut cm = ramp_ctrl.clone();
+        cp.body_wrench_ext[slider][c] += eps_fd;
+        cm.body_wrench_ext[slider][c] -= eps_fd;
+        let sp = rollout_newton(&ramp_model, &ramp_state, &[cp], &solver_spec, dt_ramp, 1)?;
+        let sm = rollout_newton(&ramp_model, &ramp_state, &[cm], &solver_spec, dt_ramp, 1)?;
+        let g_fd = (ramp_loss.evaluate(&sp, &ramp_model) - ramp_loss.evaluate(&sm, &ramp_model))
+            / (2.0 * eps_fd);
+        let g_vjp = vjp_ramp.d_body_wrench_ext[0][slider][c];
+        if !g_vjp.is_finite() || !g_fd.is_finite() {
+            ok = false;
+        } else {
+            let err = (g_vjp - g_fd).abs();
+            let tol = 1e-7 + 1e-4 * g_fd.abs();
+            if g_fd.abs() > 1e-6 {
+                max_ctrl_rel_err = max_ctrl_rel_err.max(err / g_fd.abs());
+            }
+            ok &= err <= tol;
+        }
+    }
+
+    let mut b_hinge = NewtonModelBuilder::new();
+    let wh = b_hinge.add_world(Vec3::new(0.0, 0.0, -g));
+    let ground = b_hinge.add_body(NewtonBodySpec {
+        world_id: wh,
+        name: "ground".to_string(),
+        mass: 0.0,
+        i_body: [0.0; 3],
+        is_static: true,
+        ..NewtonBodySpec::default()
+    });
+    let arm = b_hinge.add_body(NewtonBodySpec {
+        world_id: wh,
+        name: "arm".to_string(),
+        mass: 1.0,
+        i_body: [0.05, 0.05, 0.05],
+        initial_pose: Se3::new(Vec3::new(0.25, 0.0, 0.0), Quat::IDENTITY),
+        ..NewtonBodySpec::default()
+    });
+    let hinge = b_hinge.add_joint(NewtonJointSpec {
+        world_id: wh,
+        name: "motor_hinge".to_string(),
+        kind: NewtonJointKind::Revolute,
+        body_a: ground,
+        body_b: Some(arm),
+        local_anchor_a: Vec3::ZERO,
+        local_anchor_b: Vec3::new(-0.25, 0.0, 0.0),
+        local_axis_a: Vec3::EY,
+        local_axis_b: Vec3::EY,
+        motor_kp: 20.0,
+        motor_kd: 2.0,
+        motor_max_force: 50.0,
+        ..NewtonJointSpec::default()
+    });
+    let hinge_model = b_hinge.finalize()?;
+    let hinge_state = NewtonState::allocate_for(&hinge_model);
+    let mut hinge_ctrl = NewtonControl::zero_for(&hinge_model);
+    hinge_ctrl.joint_target_pos[hinge] = 0.6;
+    let empty_contacts = ContactsBuffer::new();
+    let hinge_loss = NewtonTrajectoryLoss {
+        body_pos_targets: vec![(arm, Vec3::new(0.0, 0.0, -0.25))],
+        body_vel_targets: vec![(arm, Vec3::ZERO)],
+        w_body_pos: 1.0,
+        w_body_vel: 1.0,
+        ..NewtonTrajectoryLoss::default()
+    };
+    let hinge_params = vec![
+        NewtonDiffParam::JointMotorKp { joint_id: hinge },
+        NewtonDiffParam::JointMotorKd { joint_id: hinge },
+        NewtonDiffParam::BodyMass { body_id: arm },
+    ];
+    let dt_hinge = 0.01_f64;
+
+    let ift_hinge = kamino_active_set_ift_grad(
+        &hinge_model,
+        &hinge_state,
+        &hinge_ctrl,
+        &empty_contacts,
+        &kamino_cfg,
+        &hinge_params,
+        &hinge_loss,
+        dt_hinge,
+    )?;
+    let vjp_hinge = kamino_active_set_adjoint_vjp(
+        &hinge_model,
+        &hinge_state,
+        std::slice::from_ref(&hinge_ctrl),
+        &kamino_cfg,
+        cell_size,
+        dt_hinge,
+        1,
+        &hinge_loss,
+        &hinge_params,
+    )?;
+    let (_, fd_hinge_grads) = compute_newton_trajectory_grad(
+        &hinge_model,
+        &hinge_state,
+        std::slice::from_ref(&hinge_ctrl),
+        &solver_spec,
+        &hinge_params,
+        &hinge_loss,
+        dt_hinge,
+        1,
+        1e-4,
+    )?;
+    ok &= vjp_hinge.active_motors_last_step == 1
+        && (vjp_hinge.loss - ift_hinge.loss).abs() < 1e-10;
+    for i in 0..hinge_params.len() {
+        let g_vjp = vjp_hinge.d_params[i];
+        let g_ift = ift_hinge.grads[i];
+        let g_fd = fd_hinge_grads[i];
+        if !g_vjp.is_finite() || !g_ift.is_finite() || !g_fd.is_finite() || g_fd.abs() <= 1e-6 {
+            ok = false;
+            continue;
+        }
+        let ift_rel = (g_vjp - g_ift).abs() / g_ift.abs().max(1e-12);
+        let fd_rel = (g_vjp - g_fd).abs() / g_fd.abs().max(1e-12);
+        max_ift_rel_err = max_ift_rel_err.max(ift_rel);
+        max_fd_rel_err = max_fd_rel_err.max(fd_rel);
+        ok &= ift_rel < 1e-8 && fd_rel < 1e-4;
+    }
+
+    let mut ctrls_3 = vec![hinge_ctrl.clone(), hinge_ctrl.clone(), hinge_ctrl];
+    ctrls_3[0].joint_target_pos[hinge] = 0.5;
+    ctrls_3[1].joint_target_pos[hinge] = 0.7;
+    ctrls_3[2].joint_target_pos[hinge] = 0.4;
+    let vjp_3 = kamino_active_set_adjoint_vjp(
+        &hinge_model,
+        &hinge_state,
+        &ctrls_3,
+        &kamino_cfg,
+        cell_size,
+        dt_hinge,
+        3,
+        &hinge_loss,
+        &hinge_params,
+    )?;
+    for s in 0..3 {
+        let mut cp = ctrls_3.clone();
+        let mut cm = ctrls_3.clone();
+        cp[s].joint_target_pos[hinge] += eps_fd;
+        cm[s].joint_target_pos[hinge] -= eps_fd;
+        let sp = rollout_newton(&hinge_model, &hinge_state, &cp, &solver_spec, dt_hinge, 3)?;
+        let sm = rollout_newton(&hinge_model, &hinge_state, &cm, &solver_spec, dt_hinge, 3)?;
+        let g_fd = (hinge_loss.evaluate(&sp, &hinge_model) - hinge_loss.evaluate(&sm, &hinge_model))
+            / (2.0 * eps_fd);
+        let g_vjp = vjp_3.d_joint_target_pos[s][hinge];
+        if !g_vjp.is_finite() || !g_fd.is_finite() || g_fd.abs() <= 1e-6 {
+            ok = false;
+        } else {
+            let rel = (g_vjp - g_fd).abs() / g_fd.abs();
+            max_ctrl_rel_err = max_ctrl_rel_err.max(rel);
+            ok &= rel < 1e-4;
+        }
+    }
+    let (_, fd_3_params) = compute_newton_trajectory_grad(
+        &hinge_model,
+        &hinge_state,
+        &ctrls_3,
+        &solver_spec,
+        &hinge_params,
+        &hinge_loss,
+        dt_hinge,
+        3,
+        1e-4,
+    )?;
+    for i in 0..hinge_params.len() {
+        let g_vjp = vjp_3.d_params[i];
+        let g_fd = fd_3_params[i];
+        if !g_vjp.is_finite() || !g_fd.is_finite() || g_fd.abs() <= 1e-6 {
+            ok = false;
+        } else {
+            let rel = (g_vjp - g_fd).abs() / g_fd.abs().max(1e-12);
+            max_fd_rel_err = max_fd_rel_err.max(rel);
+            ok &= rel < 1e-4;
+        }
+    }
+
+    Ok(V3AdjointVjpCheck {
+        ok,
+        max_ift_rel_err,
+        max_fd_rel_err,
+        max_ctrl_rel_err,
+        active_contacts: vjp_ramp.active_contacts_last_step,
+        active_motors: vjp_hinge.active_motors_last_step,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn cmd_newton_v3_check(args: &[String]) -> Result<(), String> {
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+
+    let ratchet = check_v3_ratchet()?;
+    let solref_ws = check_v3_solref_ws()?;
+    let sdf_pipe = check_v3_sdf_pipe()?;
+    let v2_closed = check_v3_v2_closed()?;
+    let adjoint_vjp = check_v3_adjoint_vjp()?;
+    let all_ok = ratchet.ok && solref_ws.ok && sdf_pipe.ok && v2_closed.ok && adjoint_vjp.ok;
+
+    let report = NewtonV3CheckReport {
+        zero_python: true,
+        all_ok,
+        ratchet,
+        solref_ws,
+        sdf_pipe,
+        v2_closed,
+        adjoint_vjp,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "  [ratchet]     ok={} min_fwd_bwd={:.2}x min_fwd_lat={:.2}x ({:.1}ms)",
+            report.ratchet.ok,
+            report.ratchet.min_fwd_bwd_ratio,
+            report.ratchet.min_fwd_lat_ratio,
+            report.ratchet.elapsed_ms
+        );
+        println!(
+            "  [solref_ws]   ok={} wz={:.3}->{:.3} pen={:.2e}->{:.2e}m iters={}->{} ({:.1}ms)",
+            report.solref_ws.ok,
+            report.solref_ws.wz_off,
+            report.solref_ws.wz_on,
+            report.solref_ws.pen_stiff_m,
+            report.solref_ws.pen_soft_m,
+            report.solref_ws.iters_cold,
+            report.solref_ws.iters_warm,
+            report.solref_ws.elapsed_ms
+        );
+        println!(
+            "  [sdf_pipe]    ok={} hf_c={} hf_pen={:.4}m pipe_c={} inward_dot={:.3} ({:.1}ms)",
+            report.sdf_pipe.ok,
+            report.sdf_pipe.hf_contacts,
+            report.sdf_pipe.hf_max_pen_m,
+            report.sdf_pipe.pipe_contacts,
+            report.sdf_pipe.pipe_inward_dot,
+            report.sdf_pipe.elapsed_ms
+        );
+        println!(
+            "  [v2_closed]   ok={} neutral_T={:.1}N vbd_F={:.2}N obs_fin={} gravel_span={:.4}m pipe_r={:.4}/{:.4}m ({:.1}ms)",
+            report.v2_closed.ok,
+            report.v2_closed.neutral_tension_n,
+            report.v2_closed.max_vbd_reaction_n,
+            report.v2_closed.obs_finite,
+            report.v2_closed.gravel_lidar_span_m,
+            report.v2_closed.pipe_max_radial_m,
+            report.v2_closed.pipe_limit_m,
+            report.v2_closed.elapsed_ms
+        );
+        println!(
+            "  [adjoint_vjp] ok={} ift_rel={:.3e} fd_rel={:.3e} ctrl_rel={:.3e} c={} m={} ({:.1}ms)",
+            report.adjoint_vjp.ok,
+            report.adjoint_vjp.max_ift_rel_err,
+            report.adjoint_vjp.max_fd_rel_err,
+            report.adjoint_vjp.max_ctrl_rel_err,
+            report.adjoint_vjp.active_contacts,
+            report.adjoint_vjp.active_motors,
+            report.adjoint_vjp.elapsed_ms
+        );
+        println!("fg-cli newton-v3-check | all_ok={}", report.all_ok);
+    }
+    if !all_ok {
+        return Err("one or more newton-v3-check validations failed".to_string());
+    }
+    Ok(())
+}
+
+fn cmd_newton_gpu_full_bench(args: &[String]) -> Result<(), String> {
+    let mut n_worlds: usize = 4096;
+    let mut n_particles: usize = 512;
+    let mut n_cables: usize = 32;
+    let mut iters: usize = 20;
+    let mut fp64 = true;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--n-worlds" => {
+                i += 1;
+                n_worlds = args
+                    .get(i)
+                    .ok_or("missing --n-worlds value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-worlds")?;
+            }
+            "--n-particles" => {
+                i += 1;
+                n_particles = args
+                    .get(i)
+                    .ok_or("missing --n-particles value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-particles")?;
+            }
+            "--n-cables" => {
+                i += 1;
+                n_cables = args
+                    .get(i)
+                    .ok_or("missing --n-cables value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-cables")?;
+            }
+            "--iters" => {
+                i += 1;
+                iters = args
+                    .get(i)
+                    .ok_or("missing --iters value")?
+                    .parse()
+                    .map_err(|_| "invalid --iters")?;
+            }
+            "--fp64" => fp64 = true,
+            "--fp32" => fp64 = false,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    if n_worlds == 0 {
+        return Err("--n-worlds must be >= 1".to_string());
+    }
+    if n_particles == 0 {
+        return Err("--n-particles must be >= 1".to_string());
+    }
+    if n_cables == 0 {
+        return Err("--n-cables must be >= 1".to_string());
+    }
+    if iters == 0 {
+        return Err("--iters must be >= 1".to_string());
+    }
+
+    let report = run_newton_gpu_full_benchmark(n_worlds, n_particles, n_cables, iters, fp64)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fg-cli newton-gpu-full-bench | fp64={} n_worlds={} n_particles={} n_cables={} iters={} all_ok={}",
+            report.fp64, report.n_worlds, report.n_particles, report.n_cables, report.iters, report.all_ok
+        );
+        println!(
+            "  kamino: eager={:.1}/s graph={:.1}/s speedup={:.2}x parity={:.3e} ratchet_ok={}",
+            report.kamino_eager_world_steps_per_sec,
+            report.kamino_graph_world_steps_per_sec,
+            report.kamino_graph_speedup,
+            report.kamino_max_parity_diff,
+            report.ratchet_asym_ok
+        );
+        println!(
+            "  mpm_general: steps/s={:.1} lin_err={:.3e} ang_err={:.3e} ok={}",
+            report.mpm_general_steps_per_sec,
+            report.mpm_general_lin_err,
+            report.mpm_general_ang_err,
+            report.mpm_general_ok
+        );
+        println!("  vbd_graph: steps/s={:.1}", report.vbd_graph_steps_per_sec);
+        println!("  unified: steps/s={:.1}", report.unified_steps_per_sec);
+    }
+    if !report.all_ok {
+        return Err("newton-gpu-full-bench validation failed".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct V4SeriesSysIdCheck {
+    ok: bool,
+    initial_loss: f64,
+    final_loss: f64,
+    loss_drop_pct: f64,
+    mu_true: f64,
+    mu_init: f64,
+    mu_recovered: f64,
+    mu_rel_err: f64,
+    kp_true: f64,
+    kp_init: f64,
+    kp_recovered: f64,
+    kp_rel_err: f64,
+    iters: usize,
+    converged: bool,
+    elapsed_ms: f64,
+}
+
+#[derive(Serialize)]
+struct NewtonV4CheckReport {
+    zero_python: bool,
+    all_ok: bool,
+    gpu_v4: fg_solver::newton_gpu_v4::NewtonGpuV4Report,
+    series_sysid: V4SeriesSysIdCheck,
+}
+
+fn check_v4_series_sysid() -> Result<V4SeriesSysIdCheck, String> {
+    let t0 = Instant::now();
+    let g = 9.81_f64;
+    let mu_true = 0.35_f64;
+    let mu_init = 0.15_f64;
+    let kp_true = 30.0_f64;
+    let kp_init = 12.0_f64;
+    let half_extents = Vec3::new(0.15, 0.15, 0.10);
+
+    let build_model = |mu_val: f64, kp_val: f64| -> Result<NewtonModel, String> {
+        let mut b = NewtonModelBuilder::new();
+        let w = b.add_world(Vec3::new(0.0, 0.0, -g));
+        let mat = b.add_material(PipelineMaterial {
+            mu_fwd: mu_val,
+            mu_lat: mu_val,
+            restitution: 0.0,
+            ..PipelineMaterial::default()
+        });
+        let ground = b.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "ground".to_string(),
+            mass: 0.0,
+            i_body: [0.0; 3],
+            is_static: true,
+            ..NewtonBodySpec::default()
+        });
+        let slider = b.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "slider".to_string(),
+            mass: 1.0,
+            i_body: sysid_box_inertia(1.0, half_extents),
+            // Slide along +EY so Kamino's default t1 = EX x EZ = -EY engages mu_fwd directly.
+            initial_pose: Se3::new(
+                Vec3::new(0.0, 0.0, half_extents.z() - 0.0005),
+                Quat::IDENTITY,
+            ),
+            initial_vel: make_vec6(Vec3::new(0.0, 1.5, 0.0), Vec3::ZERO),
+            ..NewtonBodySpec::default()
+        });
+        b.add_collider(PipelineCollider {
+            body_id: ground,
+            world_id: w,
+            shape: NpShape::plane(Vec3::EZ, 0.0),
+            material_id: mat,
+            is_static: true,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        b.add_collider(PipelineCollider {
+            body_id: slider,
+            world_id: w,
+            shape: NpShape::box_shape(half_extents),
+            material_id: mat,
+            margin: 0.005,
+            ..PipelineCollider::default()
+        });
+        let arm = b.add_body(NewtonBodySpec {
+            world_id: w,
+            name: "arm".to_string(),
+            mass: 1.0,
+            i_body: [0.05, 0.05, 0.05],
+            initial_pose: Se3::new(Vec3::new(0.25, 0.0, 1.0), Quat::IDENTITY),
+            ..NewtonBodySpec::default()
+        });
+        b.add_joint(NewtonJointSpec {
+            world_id: w,
+            name: "motor_hinge".to_string(),
+            kind: NewtonJointKind::Revolute,
+            body_a: ground,
+            body_b: Some(arm),
+            local_anchor_a: Vec3::new(0.0, 0.0, 1.0),
+            local_anchor_b: Vec3::new(-0.25, 0.0, 0.0),
+            local_axis_a: Vec3::EY,
+            local_axis_b: Vec3::EY,
+            motor_kp: kp_val,
+            motor_kd: 2.0,
+            motor_max_force: 80.0,
+            ..NewtonJointSpec::default()
+        });
+        b.finalize()
+    };
+
+    let kamino_cfg = KaminoConfig {
+        substeps: 2,
+        max_iters: 200,
+        tol_primal: 1e-10,
+        tol_dual: 1e-10,
+        adaptive_rho: true,
+        erp: 0.2,
+        cfm: 1e-8,
+        use_gyroscopic: true,
+        ..KaminoConfig::default()
+    };
+    let solver_spec = NewtonSolverSpec {
+        cell_size: 0.5,
+        kamino: Some(kamino_cfg),
+        ..NewtonSolverSpec::default()
+    };
+    let dt = 0.01_f64;
+    let checkpoint_steps = [5usize, 10, 15, 20];
+
+    let true_model = build_model(mu_true, kp_true)?;
+    let init_state = NewtonState::allocate_for(&true_model);
+    let mut ctrl = NewtonControl::zero_for(&true_model);
+    ctrl.joint_target_pos[0] = 0.8;
+
+    let mut coupled = solver_spec.build_coupled_solver(&true_model)?;
+    let mut s0 = init_state.clone();
+    let mut s1 = init_state.clone();
+    let mut checkpoints = Vec::with_capacity(checkpoint_steps.len());
+    let slider_id = 1usize;
+    let arm_id = 2usize;
+    for step in 1..=20 {
+        coupled.step_coupled(&true_model, &mut s0, &mut s1, &ctrl, dt)?;
+        if checkpoint_steps.contains(&step) {
+            let (v_slider, _) = vec6_lin_ang(s0.body_vel[slider_id]);
+            let (v_arm, _) = vec6_lin_ang(s0.body_vel[arm_id]);
+            checkpoints.push((
+                step,
+                NewtonTrajectoryLoss {
+                    body_pos_targets: vec![
+                        (slider_id, s0.body_pose[slider_id].pos),
+                        (arm_id, s0.body_pose[arm_id].pos),
+                    ],
+                    body_vel_targets: vec![(slider_id, v_slider), (arm_id, v_arm)],
+                    w_body_pos: 100.0,
+                    w_body_vel: 10.0,
+                    ..NewtonTrajectoryLoss::default()
+                },
+            ));
+        }
+    }
+    let series_loss = NewtonSeriesLoss { checkpoints };
+
+    let base_model = build_model(mu_init, kp_init)?;
+    let params = vec![
+        NewtonDiffParam::MaterialMuFwd { material_id: 0 },
+        NewtonDiffParam::JointMotorKp { joint_id: 0 },
+    ];
+    let fit_cfg = NewtonSysIdConfig {
+        lr: 0.15,
+        max_iters: 50,
+        fd_eps: 1e-4,
+        param_bounds: vec![(0.01, 2.0), (1.0, 200.0)],
+        use_log_space: true,
+        tol_loss: 1e-12,
+        ..NewtonSysIdConfig::default()
+    };
+
+    let res = NewtonSysIdOptimizer::fit_series(
+        &base_model,
+        &init_state,
+        std::slice::from_ref(&ctrl),
+        &solver_spec,
+        &params,
+        &series_loss,
+        dt,
+        &fit_cfg,
+    )?;
+
+    let mu_recovered = res.recovered_params[0];
+    let kp_recovered = res.recovered_params[1];
+    let mu_rel_err = (mu_recovered - mu_true).abs() / mu_true;
+    let kp_rel_err = (kp_recovered - kp_true).abs() / kp_true;
+    let loss_drop_pct = if res.initial_loss > 0.0 {
+        (1.0 - res.final_loss / res.initial_loss) * 100.0
+    } else {
+        0.0
+    };
+    let ok = res.initial_loss > 0.0
+        && res.final_loss < 0.01 * res.initial_loss
+        && mu_rel_err.is_finite()
+        && kp_rel_err.is_finite()
+        && mu_rel_err < 0.01
+        && kp_rel_err < 0.01;
+
+    Ok(V4SeriesSysIdCheck {
+        ok,
+        initial_loss: res.initial_loss,
+        final_loss: res.final_loss,
+        loss_drop_pct,
+        mu_true,
+        mu_init,
+        mu_recovered,
+        mu_rel_err,
+        kp_true,
+        kp_init,
+        kp_recovered,
+        kp_rel_err,
+        iters: res.iters_run,
+        converged: res.converged,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}
+
+fn cmd_newton_v4_check(args: &[String]) -> Result<(), String> {
+    let mut n_particles: usize = 512;
+    let mut n_cables: usize = 16;
+    let mut iters: usize = 20;
+    let mut fp64 = true;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--n-particles" => {
+                i += 1;
+                n_particles = args
+                    .get(i)
+                    .ok_or("missing --n-particles value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-particles")?;
+            }
+            "--n-cables" => {
+                i += 1;
+                n_cables = args
+                    .get(i)
+                    .ok_or("missing --n-cables value")?
+                    .parse()
+                    .map_err(|_| "invalid --n-cables")?;
+            }
+            "--iters" => {
+                i += 1;
+                iters = args
+                    .get(i)
+                    .ok_or("missing --iters value")?
+                    .parse()
+                    .map_err(|_| "invalid --iters")?;
+            }
+            "--fp64" => fp64 = true,
+            "--fp32" => fp64 = false,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    if n_particles == 0 {
+        return Err("--n-particles must be >= 1".to_string());
+    }
+    if n_cables == 0 {
+        return Err("--n-cables must be >= 1".to_string());
+    }
+    if iters == 0 {
+        return Err("--iters must be >= 1".to_string());
+    }
+
+    let gpu_v4 =
+        fg_solver::newton_gpu_v4::run_newton_gpu_v4_benchmark(n_particles, n_cables, iters, fp64)?;
+    let series_sysid = check_v4_series_sysid()?;
+    let all_ok = gpu_v4.all_ok && series_sysid.ok;
+
+    let report = NewtonV4CheckReport {
+        zero_python: true,
+        all_ok,
+        gpu_v4,
+        series_sysid,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "  [sparse_mpm]   ok={} steps/s={:.1} lin_err={:.3e} ang_err={:.3e} active_nodes={} overflow={} graph_parity={:.3e}",
+            report.gpu_v4.sparse_mpm_ok,
+            report.gpu_v4.sparse_mpm_steps_per_sec,
+            report.gpu_v4.sparse_lin_err,
+            report.gpu_v4.sparse_ang_err,
+            report.gpu_v4.sparse_active_nodes,
+            report.gpu_v4.sparse_overflow,
+            report.gpu_v4.sparse_graph_parity
+        );
+        println!(
+            "  [vram_loop]    ok={} steps/s={:.1} eager={:.1} speedup={:.2}x parity={:.3e} host_bytes={} tension_n={:.3} susp_z={:.4} free_z={:.4} mpm_dv={:.3e}",
+            report.gpu_v4.vram_loop_ok,
+            report.gpu_v4.loop_steps_per_sec,
+            report.gpu_v4.loop_eager_steps_per_sec,
+            report.gpu_v4.loop_graph_speedup,
+            report.gpu_v4.loop_graph_parity,
+            report.gpu_v4.host_bytes_per_step,
+            report.gpu_v4.cable_tension_n,
+            report.gpu_v4.suspended_z,
+            report.gpu_v4.freefall_z,
+            report.gpu_v4.mpm_dv_norm
+        );
+        println!(
+            "  [series_sysid] ok={} loss_drop={:.2}% mu_rel_err={:.3e} kp_rel_err={:.3e} iters={} ({:.1}ms)",
+            report.series_sysid.ok,
+            report.series_sysid.loss_drop_pct,
+            report.series_sysid.mu_rel_err,
+            report.series_sysid.kp_rel_err,
+            report.series_sysid.iters,
+            report.series_sysid.elapsed_ms
+        );
+        println!("fg-cli newton-v4-check | all_ok={}", report.all_ok);
+    }
+    if !all_ok {
+        return Err("one or more newton-v4-check validations failed".to_string());
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -2116,6 +6003,14 @@ fn main() {
         "load-scene" => cmd_load_scene(&args[1..]),
         "core-check" => cmd_core_check(&args[1..]),
         "core-bench" => cmd_core_bench(&args[1..]),
+        "newton-check" => cmd_newton_check(&args[1..]),
+        "newton-bench" => cmd_newton_bench(&args[1..]),
+        "newton-v2-check" => cmd_newton_v2_check(&args[1..]),
+        "newton-sysid-check" => cmd_newton_sysid_check(&args[1..]),
+        "newton-v3-check" => cmd_newton_v3_check(&args[1..]),
+        "newton-gpu-bench" => cmd_newton_gpu_bench(&args[1..]),
+        "newton-gpu-full-bench" => cmd_newton_gpu_full_bench(&args[1..]),
+        "newton-v4-check" => cmd_newton_v4_check(&args[1..]),
         _ => usage(),
     };
     if let Err(e) = res {

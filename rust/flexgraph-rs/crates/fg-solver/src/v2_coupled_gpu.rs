@@ -193,33 +193,33 @@ impl V2TerrainConfig {
             z_top: 0.002,
             dx: 0.0125,
             density: 1650.0,
-            youngs_modulus: 450_000.0,
+            youngs_modulus: 850_000.0,
             poisson_ratio: 0.28,
             friction_angle_deg: 35.0,
             cohesion_pa: 0.0,
             cohesion: 0.0002,
-            grid_damp: 5.5,
+            grid_damp: 6.5,
             sdf_mu: 0.90,
             body_mu: 0.60,
-            body_k: 180.0,
-            body_c: 1.6,
-            mesh_hf_nx: 320,
-            mesh_hf_ny: 124,
-            settle_mpm_ticks: 32,
-            bed_z_bottom: -0.0365,
-            n_layers: 3,
-            xy_spacing_m: 0.0168,
-            z_spacing_m: 0.0132,
-            radius_range_m: (0.0062, 0.0082),
+            body_k: 760.0,
+            body_c: 4.5,
+            mesh_hf_nx: 560,
+            mesh_hf_ny: 180,
+            settle_mpm_ticks: 36,
+            bed_z_bottom: -0.0180,
+            n_layers: 2,
+            xy_spacing_m: 0.0126,
+            z_spacing_m: 0.0092,
+            radius_range_m: (0.0044, 0.0058),
             restitution: 0.22,
-            mu_pp: 0.86,
-            // Spherical DEM gravel rolling resistance (0.60 models angular crushed-stone interlock;
+            mu_pp: 0.95,
+            // Spherical DEM gravel rolling resistance (0.95 models angular crushed-stone interlock;
             // matches Python V2GravelCfg.mu_roll).
-            mu_roll: 0.60,
-            mu_wall: 0.90,
-            linear_damp: 1.6,
-            angular_damp: 2.4,
-            settle_dem_ticks: 200,
+            mu_roll: 0.95,
+            mu_wall: 0.98,
+            linear_damp: 2.0,
+            angular_damp: 5.0,
+            settle_dem_ticks: 260,
             seed: 2039,
             num_blades: 10200,
             num_segments: 4,
@@ -238,16 +238,18 @@ impl V2TerrainConfig {
             V2TerrainKind::Sand => {}
             V2TerrainKind::Soil => {
                 cfg.substeps = 10;
-                cfg.density = 1850.0;
+                cfg.z_bottom = -0.068;
+                cfg.dx = 0.0125;
+                cfg.density = 1820.0;
                 cfg.youngs_modulus = 130_000.0;
-                cfg.poisson_ratio = 0.33;
-                cfg.friction_angle_deg = 23.0;
+                cfg.poisson_ratio = 0.34;
+                cfg.friction_angle_deg = 22.0;
                 cfg.cohesion_pa = 600.0;
-                cfg.cohesion = cohesion_pa_to_hencky(600.0, 130_000.0, 0.33, 23.0);
-                cfg.grid_damp = 5.2;
+                cfg.cohesion = cohesion_pa_to_hencky(600.0, 130_000.0, 0.34, 22.0);
+                cfg.grid_damp = 6.5;
                 cfg.sdf_mu = 0.95;
-                cfg.body_k = 160.0;
-                cfg.body_c = 1.4;
+                cfg.body_k = 480.0;
+                cfg.body_c = 3.8;
                 cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
                 cfg.aniso_mu = [0.042, 0.92, 1.058];
                 cfg.strip_mu = 0.03;
@@ -255,16 +257,18 @@ impl V2TerrainConfig {
             }
             V2TerrainKind::Mud => {
                 cfg.substeps = 14;
+                cfg.z_bottom = -0.068;
+                cfg.dx = 0.0125;
                 cfg.density = 1720.0;
-                cfg.youngs_modulus = 78_000.0;
+                cfg.youngs_modulus = 160_000.0;
                 cfg.poisson_ratio = 0.40;
-                cfg.friction_angle_deg = 14.0;
-                cfg.cohesion_pa = 680.0;
-                cfg.cohesion = cohesion_pa_to_hencky(680.0, 78_000.0, 0.40, 14.0);
-                cfg.grid_damp = 8.8;
+                cfg.friction_angle_deg = 18.0;
+                cfg.cohesion_pa = 950.0;
+                cfg.cohesion = cohesion_pa_to_hencky(950.0, 160_000.0, 0.40, 18.0);
+                cfg.grid_damp = 9.5;
                 cfg.sdf_mu = 0.85;
-                cfg.body_k = 140.0;
-                cfg.body_c = 1.8;
+                cfg.body_k = 620.0;
+                cfg.body_c = 4.5;
                 cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
                 cfg.aniso_mu = [0.055, 0.58, 0.609];
                 cfg.strip_mu = 0.055;
@@ -276,8 +280,8 @@ impl V2TerrainConfig {
                 cfg.youngs_modulus = 2_400_000.0;
                 cfg.poisson_ratio = 0.25;
                 cfg.body_mu = 0.65;
-                cfg.body_k = 3000.0;
-                cfg.body_c = 24.0;
+                cfg.body_k = 3600.0;
+                cfg.body_c = 28.0;
                 cfg.strip_mu = 0.03;
                 cfg.wheel_half_extents = [0.0115, 0.0095, 0.0115];
                 cfg.aniso_mu = [0.038, 0.80, 0.880];
@@ -809,8 +813,8 @@ impl V2RigGpuBuffers {
         let d_box_local_off = rt.alloc_slice(&box_local_off)?;
 
         let fc = &topo.manifest.front_casters_rel_p11_m;
-        let caster_r = topo.manifest.front_caster_radius_m as f32;
-        let fc_z = topo.manifest.front_caster_bot_z_rel_plate_m as f32 + caster_r;
+        let caster_r_eff = (topo.manifest.front_caster_radius_m as f32).max(0.0125);
+        let fc_z = topo.manifest.front_caster_bot_z_rel_plate_m as f32 + caster_r_eff;
         let front_box_off: [f32; 6] = [
             fc[0][0] as f32,
             fc[0][1] as f32,
@@ -829,14 +833,14 @@ impl V2RigGpuBuffers {
         box_owner.push(11);
         let d_box_owner = rt.alloc_slice(&box_owner)?;
 
-        // Boxes 0..11: real 11.5 mm radius wheel cylinders; boxes 12..13: exact CY-15A omni spheres
-        // (hx == hy == hz == 0.0079375 triggers sphere SDF branch inside MPM/DEM/Grass kernels).
+        // Boxes 0..11: real 11.5 mm radius wheel cylinders (+22 mm vertical fork wall inside kernels);
+        // boxes 12..13: CY-15A steel flange housing + ball footprint (bottom locked to -0.078545 m).
         let mut box_half = Vec::with_capacity(14 * 3);
         for _ in 0..12 {
             box_half.extend_from_slice(&cfg.wheel_half_extents);
         }
         for _ in 0..2 {
-            box_half.extend_from_slice(&[caster_r, caster_r, caster_r]);
+            box_half.extend_from_slice(&[caster_r_eff, caster_r_eff, caster_r_eff]);
         }
         let d_box_half = rt.alloc_slice(&box_half)?;
 
@@ -977,7 +981,7 @@ impl V2RigGpuBuffers {
         let sum_h = cfg.wheel_half_extents[0] + cfg.wheel_half_extents[1] + cfg.wheel_half_extents[2];
         match cfg.terrain_kind {
             V2TerrainKind::Sand | V2TerrainKind::Soil | V2TerrainKind::Mud => {
-                sum_h + 0.35 * (cfg.dx as f32)
+                sum_h + 0.024 + 0.35 * (cfg.dx as f32)
             }
             V2TerrainKind::Grass => sum_h + (cfg.blade_radius as f32) + 0.02,
             V2TerrainKind::Gravel => 0.0,
@@ -1778,14 +1782,14 @@ fn compute_clean_sand_hf(
                 } else {
                     0.5 * (valid_vals[cnt / 2 - 1] + valid_vals[cnt / 2])
                 };
-                hfc_cap[ix * ny_c + iy] = med + 0.0025;
+                hfc_cap[ix * ny_c + iy] = med + 0.0045;
             }
         }
     }
 
-    // 2. Symmetric 3x3 dome splat on fine grid
+    // 2. Symmetric 5x5 dome splat on fine grid
     let mut hf = vec![sentinel; nx * ny];
-    let r_grain = (0.75 * mpm_dx).max(0.90 * dx_h.max(dy_h));
+    let r_grain = (0.68 * mpm_dx).max(1.15 * dx_h.max(dy_h));
     let r2_max = r_grain * r_grain;
     for i in 0..n {
         let px = pts[i * 3] as f64;
@@ -1806,13 +1810,13 @@ fn compute_clean_sand_hf(
         let fy = (py - y0) / (y1 - y0).max(1e-9) * (ny as f64) - 0.5;
         let ic = fx.round() as isize;
         let jc = fy.round() as isize;
-        for ox in -1isize..=1 {
+        for ox in -2isize..=2 {
             let ix = ic + ox;
             if ix < 0 || ix >= nx as isize {
                 continue;
             }
             let ddx = (fx - (ix as f64)) * dx_h;
-            for oy in -1isize..=1 {
+            for oy in -2isize..=2 {
                 let iy = jc + oy;
                 if iy < 0 || iy >= ny as isize {
                     continue;
@@ -1820,7 +1824,7 @@ fn compute_clean_sand_hf(
                 let ddy = (fy - (iy as f64)) * dy_h;
                 let d2 = ddx * ddx + ddy * ddy;
                 if d2 <= r2_max {
-                    let zd = (pz - 0.35 * d2.sqrt()) as f32;
+                    let zd = (pz - 0.32 * d2.sqrt()) as f32;
                     let idx = (ix as usize) * ny + (iy as usize);
                     if zd > hf[idx] {
                         hf[idx] = zd;
@@ -1900,7 +1904,7 @@ fn compute_clean_sand_hf(
                 }
             }
             let med = median9(&mut pat);
-            let v = vals[ix * ny + iy].min(med + 0.0015).max(med - 0.0045);
+            let v = vals[ix * ny + iy].min(med + 0.0035).max(med - 0.0090);
             vals_out[ix * ny + iy] = v;
         }
     }
@@ -1947,6 +1951,8 @@ pub struct RustV2CoupledEngine {
     pub sim_time_s: f64,
     pub init_mean_x: f64,
     pub init_tail_x: f64,
+    pub z_surf0: f64,
+    pub z_surf_med: f64,
     pub top_z0_dem: f64,
     last_mpm_finite: bool,
 
@@ -2040,6 +2046,8 @@ impl RustV2CoupledEngine {
             sim_time_s: 0.0,
             init_mean_x: 0.0,
             init_tail_x: 0.0,
+            z_surf0: 0.0,
+            z_surf_med: 0.0,
             top_z0_dem: 0.0,
             last_mpm_finite: true,
             active_steps_recorded: 0,
@@ -2465,6 +2473,7 @@ impl RustV2CoupledEngine {
                 self.cfg.soil_z0
             }
         };
+        self.z_surf0 = z_surf0;
 
         // 2. Policy 90° zero-gravity pre-settle OR open-loop rest height
         let cur_bot_z = if self.gpu_policy.is_some() {
@@ -2540,7 +2549,15 @@ impl RustV2CoupledEngine {
                 true,
                 stream_raw,
             )?;
+            let mut hf0_host = vec![0.0_f32; self.telemetry.nx * self.telemetry.ny];
+            unsafe {
+                self.core.rt.synchronize_stream(stream_raw)?;
+            }
+            self.telemetry.d_hf_init.copy_to_host(&mut hf0_host)?;
+            self.z_surf_med = quantile_sorted_f32(&mut hf0_host, 0.50);
             self.last_mpm_finite = self.telemetry.read_finite_flag(stream_raw)?;
+        } else {
+            self.z_surf_med = z_surf0;
         }
 
         if let Some(ctrl) = &mut self.gpu_policy {
@@ -2988,7 +3005,7 @@ impl RustV2CoupledEngine {
                 let (z_rest, hf_cur, hf_init, hf_nx, hf_ny, hx0, hx1, hy0, hy1, n_stones, sx_p, sq_p, sr_p, n_blades, gm, rxy_p, bl_p, dp_p, sz_p) =
                     match &self.backend {
                         TerrainBackend::Mpm(_) => (
-                            self.cfg.z_top as f32,
+                            self.z_surf_med as f32,
                             self.telemetry.d_hf.device_ptr(),
                             self.telemetry.d_hf_init.device_ptr(),
                             self.telemetry.nx as i32,
@@ -3001,8 +3018,12 @@ impl RustV2CoupledEngine {
                             0i32, 0i32, 0u64, 0u64, 0u64, 0u64,
                         ),
                         TerrainBackend::Dem(dem) => (
-                            self.cfg.bed_z_bottom as f32,
-                            0u64, 0u64, 0i32, 0i32, 0.0f32, 0.0, 0.0, 0.0,
+                            (self.top_z0_dem - 0.006) as f32,
+                            0u64, 0u64, 0i32, 0i32,
+                            self.cfg.bed_x_range.0 as f32,
+                            self.cfg.bed_x_range.1 as f32,
+                            self.cfg.bed_y_range.0 as f32,
+                            self.cfg.bed_y_range.1 as f32,
                             dem.n_particles as i32,
                             dem.d_x.device_ptr(),
                             dem.d_q.device_ptr(),
@@ -3029,6 +3050,7 @@ impl RustV2CoupledEngine {
                         ),
                     };
 
+                let trail_slice: &[[f32; 2]] = if path_xy.len() >= 2 { &trail_xy } else { &[] };
                 let inp = V2RenderFrameInput {
                     terrain_kind: terrain_id,
                     z_rest,
@@ -3057,7 +3079,7 @@ impl RustV2CoupledEngine {
                     grass_dpsi_ptr: dp_p,
                     grass_soil_z_ptr: sz_p,
                     path_xy: &path_xy,
-                    trail_xy: &trail_xy,
+                    trail_xy: trail_slice,
                 };
                 ren.render_frame(&inp, fi, n_frames, stream_raw)?;
             }
@@ -3354,7 +3376,7 @@ mod tests {
             assert!(p.aniso_mu[0] >= 0.02 && p.aniso_mu[0] < 0.10, "aniso_mu[0] out of mechanical rolling range on {k:?}: {}", p.aniso_mu[0]);
         }
         let g_cfg = V2TerrainConfig::preset(V2TerrainKind::Gravel);
-        assert_eq!(g_cfg.n_layers, 3);
+        assert_eq!(g_cfg.n_layers, 2);
         let pts = make_sculpted_sand_bed(s.bed_x_range, s.bed_y_range, s.z_bottom + 0.001, s.z_top, s.dx, 0.42, 11);
         assert!(pts.len() / 3 > 10000);
         let (gp, gr) = make_v2_gravel_bed(&g_cfg);
@@ -3419,13 +3441,16 @@ mod tests {
             Ok(r) => Arc::new(r),
             Err(_) => return,
         };
-        let swb_path = Path::new("../../../runs/v2_rl_multiterrain_track_v3_full_dr/best_v2_track_full_dr.swb");
-        if !swb_path.is_file() {
-            return;
-        }
-        let gpu = GpuV2PolicyRunner::from_swb_file(Arc::clone(&rt), swb_path)
+        let swb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../runs/v2_rl_multiterrain_track_v3_full_dr/best_v2_track_full_dr.swb");
+        assert!(
+            swb_path.is_file(),
+            "missing v3 SWB for parity test: {}",
+            swb_path.display()
+        );
+        let mut gpu = GpuV2PolicyRunner::from_swb_file(Arc::clone(&rt), &swb_path)
             .expect("init GpuV2PolicyRunner");
-        let mut cpu = serpworm_deploy_rs::V2PolicyController::from_swb_file(swb_path)
+        let mut cpu = serpworm_deploy_rs::V2PolicyController::from_swb_file(&swb_path)
             .expect("init cpu V2PolicyController");
         let h = gpu.meta.history_len;
         let f = gpu.meta.frame_size;
@@ -3451,6 +3476,62 @@ mod tests {
         assert!(
             max_act_diff < 1e-4 && max_est_diff < 1e-4,
             "GPU vs CPU policy mismatch: max_act_diff={max_act_diff:.3e}, max_est_diff={max_est_diff:.3e}"
+        );
+
+        // Multi-tick observation/target parity (zero drift between GPU kernel and CPU V2PolicyController)
+        let mut plate_x = [[0.0_f64; 7]; 12];
+        let mut plate_v = [[0.0_f64; 6]; 12];
+        let mut servo = [gpu.ten_neutral; 12];
+        for p in 0..12 {
+            plate_x[p][0] = -(p as f64) * 0.08;
+            plate_x[p][6] = 1.0;
+            plate_v[p][5] = 0.05 * ((p as f64) * 0.4).sin();
+            servo[p] = gpu.ten_neutral + 0.08 * ((p as f64) * 0.7).cos();
+        }
+        let mut x_flat = vec![0.0_f64; 12 * 7];
+        let mut v_flat = vec![0.0_f64; 12 * 6];
+        for p in 0..12 {
+            x_flat[p * 7..(p + 1) * 7].copy_from_slice(&plate_x[p]);
+            v_flat[p * 6..(p + 1) * 6].copy_from_slice(&plate_v[p]);
+        }
+        let d_x = rt.alloc_slice(&x_flat).expect("alloc x");
+        let d_v = rt.alloc_slice(&v_flat).expect("alloc v");
+        let d_sv = rt.alloc_slice(&servo).expect("alloc sv");
+        let mut cpu_tgt = [gpu.ten_neutral; 12];
+        let mut cpu_yaw = [0.0_f64; 5];
+        let d_tgt = rt.alloc_slice(&cpu_tgt).expect("alloc tgt");
+        let d_yaw = rt.alloc_slice(&cpu_yaw).expect("alloc yaw");
+        gpu.reset_async(d_x.device_ptr(), d_v.device_ptr(), d_sv.device_ptr(), stream.raw())
+            .expect("gpu reset");
+        cpu.reset(&plate_x, &plate_v, &servo);
+        gpu.set_command_async(0.18, 0.05, 0.0, stream.raw()).expect("gpu cmd");
+        cpu.set_command(0.18, 0.05, 0.0);
+        gpu.servo_slew_rad_s = cpu.effective_servo_slew_rad_s();
+        gpu.yaw_slew_rad_s = cpu.effective_yaw_slew_rad_s();
+        for tick in 0..80 {
+            let t_s = 0.20 + (tick as f64) * 0.002;
+            gpu.step_tick_gpu(
+                d_x.device_ptr(), d_v.device_ptr(), d_sv.device_ptr(),
+                d_tgt.device_ptr(), d_yaw.device_ptr(),
+                0.002, t_s, 0.14, stream.raw(),
+            )
+            .expect("gpu tick");
+            cpu.step_tick(
+                &plate_x, &plate_v, &servo,
+                &mut cpu_tgt, &mut cpu_yaw,
+                0.002, t_s, 0.14,
+            );
+        }
+        unsafe { rt.synchronize_stream(stream.raw()).expect("sync"); }
+        let mut gpu_tgt = [0.0_f64; 12];
+        let mut gpu_yaw = [0.0_f64; 5];
+        d_tgt.copy_to_host(&mut gpu_tgt).expect("read gpu tgt");
+        d_yaw.copy_to_host(&mut gpu_yaw).expect("read gpu yaw");
+        let max_tgt_diff = gpu_tgt.iter().zip(cpu_tgt.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        let max_yaw_diff = gpu_yaw.iter().zip(cpu_yaw.iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(
+            max_tgt_diff < 1e-4 && max_yaw_diff < 1e-4,
+            "multi-tick GPU vs CPU target mismatch: max_tgt_diff={max_tgt_diff:.3e}, max_yaw_diff={max_yaw_diff:.3e}"
         );
     }
 }

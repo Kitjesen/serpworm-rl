@@ -244,7 +244,7 @@ __device__ __forceinline__ void r_raster_tri_vis(
     int min_y = max(0, (int)floorf(fminf(y0, fminf(y1, y2))));
     int max_y = min(cam.H - 1, (int)ceilf(fmaxf(y0, fmaxf(y1, y2))));
     if (min_x > max_x || min_y > max_y) return;
-    if ((max_x - min_x) > 512 || (max_y - min_y) > 512) return;
+    if ((max_x - min_x) > 1024 || (max_y - min_y) > 1024) return;
 
     float inv_area = 1.0f / area;
     float iz0 = 1.0f / z0, iz1 = 1.0f / z1, iz2 = 1.0f / z2;
@@ -325,17 +325,136 @@ __device__ __forceinline__ float r_sample_hf_bilinear(
     return (h00 * (1.0f - tx) + h10 * tx) * (1.0f - ty) + (h01 * (1.0f - tx) + h11 * tx) * ty;
 }
 
+__device__ __forceinline__ float r_hf_border_blend(const TerrainRenderParams& tp, float wx, float wy) {
+    if (wx < tp.hx0 || wx > tp.hx1 || wy < tp.hy0 || wy > tp.hy1) return 0.0f;
+    const float margin = 0.14f;
+    float sx = r_clamp01(fminf(wx - tp.hx0, tp.hx1 - wx) / margin);
+    float sy = r_clamp01(fminf(wy - tp.hy0, tp.hy1 - wy) / margin);
+    sx = sx * sx * (3.0f - 2.0f * sx);
+    sy = sy * sy * (3.0f - 2.0f * sy);
+    return sx * sy;
+}
+
 __device__ __forceinline__ float r_terrain_height(
     const TerrainRenderParams& tp,
     const float* __restrict__ hf,
     float wx, float wy
 ) {
     if (hf != nullptr && (tp.kind == 0 || tp.kind == 1 || tp.kind == 2 || tp.kind == 4)) {
-        if (wx >= tp.hx0 && wx <= tp.hx1 && wy >= tp.hy0 && wy <= tp.hy1) {
-            return r_sample_hf_bilinear(hf, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy);
+        float blend = r_hf_border_blend(tp, wx, wy);
+        if (blend > 0.0f) {
+            float h = r_sample_hf_bilinear(hf, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy);
+            return tp.z_rest + (h - tp.z_rest) * blend;
         }
     }
     return tp.z_rest;
+}
+
+__device__ __forceinline__ float r_sample_dh_smooth(
+    const TerrainRenderParams& tp,
+    const float* __restrict__ hf_cur,
+    const float* __restrict__ hf_init,
+    float wx, float wy
+) {
+    float dx = (tp.hx1 - tp.hx0) / (float)max(tp.hf_nx - 1, 1);
+    float dy = (tp.hy1 - tp.hy0) / (float)max(tp.hf_ny - 1, 1);
+    float dh0 = r_sample_hf_bilinear(hf_cur, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy)
+              - r_sample_hf_bilinear(hf_init, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy);
+    float dhl = r_sample_hf_bilinear(hf_cur, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx - dx, wy)
+              - r_sample_hf_bilinear(hf_init, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx - dx, wy);
+    float dhr = r_sample_hf_bilinear(hf_cur, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx + dx, wy)
+              - r_sample_hf_bilinear(hf_init, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx + dx, wy);
+    float dhd = r_sample_hf_bilinear(hf_cur, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy - dy)
+              - r_sample_hf_bilinear(hf_init, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy - dy);
+    float dhu = r_sample_hf_bilinear(hf_cur, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy + dy)
+              - r_sample_hf_bilinear(hf_init, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, wx, wy + dy);
+    float dh = 0.44f * dh0 + 0.14f * (dhl + dhr + dhd + dhu);
+    // Suppress tiny residual MPM settle jitter (<0.22 mm) while preserving continuous wheel tracks & berms
+    float ad = fabsf(dh);
+    float gate = r_clamp01((ad - 0.00022f) / 0.00050f);
+    return dh * gate;
+}
+
+__device__ __forceinline__ float r_terrain_height_mpm(
+    const TerrainRenderParams& tp,
+    const float* __restrict__ hf_cur,
+    const float* __restrict__ hf_init,
+    float wx, float wy
+) {
+    if (hf_cur != nullptr && hf_init != nullptr && (tp.kind == 0 || tp.kind == 1 || tp.kind == 2)) {
+        float blend = r_hf_border_blend(tp, wx, wy);
+        if (blend > 0.0f) {
+            float dh = r_sample_dh_smooth(tp, hf_cur, hf_init, wx, wy);
+            return tp.z_rest + dh * blend;
+        }
+        return tp.z_rest;
+    }
+    return r_terrain_height(tp, hf_cur, wx, wy);
+}
+
+__device__ __forceinline__ bool r_pebble_layer(
+    float wx, float wy, float pitch, float seed_off,
+    float& out_tone, float& out_warm, float& out_ao, float3& out_n
+) {
+    float gx = wx / pitch;
+    float gy = wy / pitch;
+    float ix = floorf(gx);
+    float iy = floorf(gy);
+    float fx = gx - ix;
+    float fy = gy - iy;
+    float best_z = -1.0f;
+    float best_dx = 0.0f, best_dy = 0.0f, best_r = 0.42f;
+    float best_cx = 0.0f, best_cy = 0.0f;
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            float cx = ix + (float)ox;
+            float cy = iy + (float)oy;
+            float jx = 0.22f + 0.56f * r_hash21(cx * 1.13f + seed_off, cy * 1.97f - seed_off);
+            float jy = 0.22f + 0.56f * r_hash21(cx * 2.31f + 17.3f + seed_off, cy * 1.47f - 11.9f);
+            float pr = 0.36f + 0.12f * r_hash21(cx * 5.17f - seed_off, cy * 3.91f + 2.3f);
+            float dx = fx - ((float)ox + jx);
+            float dy = fy - ((float)oy + jy);
+            float rr2 = (dx * dx + dy * dy) / (pr * pr);
+            if (rr2 < 1.0f) {
+                float hz = sqrtf(fmaxf(1.0f - rr2, 0.0f)) * pr;
+                if (hz > best_z) {
+                    best_z = hz;
+                    best_dx = dx;
+                    best_dy = dy;
+                    best_r = pr;
+                    best_cx = cx;
+                    best_cy = cy;
+                }
+            }
+        }
+    }
+    if (best_z <= 0.0f) return false;
+    float nx = best_dx / best_r;
+    float ny = best_dy / best_r;
+    float nz = sqrtf(fmaxf(1.0f - nx * nx - ny * ny, 0.04f));
+    out_n = r_norm(rf3(nx, ny, nz));
+    out_ao = 0.56f + 0.44f * nz;
+    out_tone = r_hash21(best_cx * 3.17f + 5.1f + seed_off, best_cy * 2.71f - 3.7f);
+    out_warm = r_hash21(best_cx * 4.91f - 9.2f + seed_off, best_cy * 3.83f + 7.4f);
+    return true;
+}
+
+__device__ __forceinline__ void r_voronoi_pebble(
+    float wx, float wy,
+    float& out_tone, float& out_warm, float& out_gap, float3& out_n
+) {
+    const float pitch = 0.0126f;
+    if (r_pebble_layer(wx, wy, pitch, 0.0f, out_tone, out_warm, out_gap, out_n)) {
+        return;
+    }
+    if (r_pebble_layer(wx + 0.5f * pitch, wy + 0.5f * pitch, pitch, 31.7f, out_tone, out_warm, out_gap, out_n)) {
+        out_gap *= 0.72f;
+        return;
+    }
+    out_tone = 0.25f;
+    out_warm = 0.45f;
+    out_gap = 0.36f;
+    out_n = rf3(0.0f, 0.0f, 1.0f);
 }
 
 // Clear visibility buffer and shadow map.
@@ -388,12 +507,13 @@ __global__ void v2_ren_build_inst_poses_kernel(
     out_poses[i] = op;
 }
 
-// Build 48 dynamic 8-segment bowed spring-steel ribbon triangles (48 * 8 * 2 = 768 tris) from core_x.
+// Build 48 dynamic 8-segment bowed spring-steel ribbon triangles (768 tris) + smooth vertex normals.
 __global__ void v2_ren_build_strips_kernel(
     const double* __restrict__ core_x,        // [348, 7]
     const int* __restrict__ strip_nodes,      // [48, 9]
     float half_width,                         // 0.010 m (20 mm wide strip)
-    float* __restrict__ out_tri_v             // [768 * 9]
+    float* __restrict__ out_tri_v,            // [768 * 9]
+    float* __restrict__ out_tri_n             // [768 * 9]
 ) {
     int q = blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= 48 * 8) return;
@@ -401,16 +521,33 @@ __global__ void v2_ren_build_strips_kernel(
     int e = q - s * 8;
     int n0 = strip_nodes[s * 9 + e];
     int n1 = strip_nodes[s * 9 + e + 1];
+    int n_p0 = strip_nodes[s * 9 + max(0, e - 1)];
+    int n_f0 = strip_nodes[s * 9 + min(8, e + 1)];
+    int n_p1 = strip_nodes[s * 9 + max(0, e)];
+    int n_f1 = strip_nodes[s * 9 + min(8, e + 2)];
+
     const double* x0 = core_x + n0 * 7;
     const double* x1 = core_x + n1 * 7;
+    const double* xp0 = core_x + n_p0 * 7;
+    const double* xf0 = core_x + n_f0 * 7;
+    const double* xp1 = core_x + n_p1 * 7;
+    const double* xf1 = core_x + n_f1 * 7;
+
     float q0[4] = { (float)x0[3], (float)x0[4], (float)x0[5], (float)x0[6] };
     float q1[4] = { (float)x1[3], (float)x1[4], (float)x1[5], (float)x1[6] };
     float R0[9], R1[9];
     r_qmat(q0, R0); r_qmat(q1, R1);
-    float3 side0 = r_mul(rf3(R0[1], R0[4], R0[7]), half_width);
-    float3 side1 = r_mul(rf3(R1[1], R1[4], R1[7]), half_width);
+    float3 side0u = rf3(R0[1], R0[4], R0[7]);
+    float3 side1u = rf3(R1[1], R1[4], R1[7]);
+    float3 side0 = r_mul(side0u, half_width);
+    float3 side1 = r_mul(side1u, half_width);
     float3 p0 = rf3((float)x0[0], (float)x0[1], (float)x0[2]);
     float3 p1 = rf3((float)x1[0], (float)x1[1], (float)x1[2]);
+
+    float3 t0_dir = r_norm(rf3((float)(xf0[0] - xp0[0]), (float)(xf0[1] - xp0[1]), (float)(xf0[2] - xp0[2])));
+    float3 t1_dir = r_norm(rf3((float)(xf1[0] - xp1[0]), (float)(xf1[1] - xp1[1]), (float)(xf1[2] - xp1[2])));
+    float3 nm0 = r_norm(r_cross(side0u, t0_dir));
+    float3 nm1 = r_norm(r_cross(side1u, t1_dir));
 
     float3 a = r_sub(p0, side0);
     float3 b = r_add(p0, side0);
@@ -421,10 +558,16 @@ __global__ void v2_ren_build_strips_kernel(
     out_tri_v[t0 + 0] = a.x; out_tri_v[t0 + 1] = a.y; out_tri_v[t0 + 2] = a.z;
     out_tri_v[t0 + 3] = b.x; out_tri_v[t0 + 4] = b.y; out_tri_v[t0 + 5] = b.z;
     out_tri_v[t0 + 6] = c.x; out_tri_v[t0 + 7] = c.y; out_tri_v[t0 + 8] = c.z;
+    out_tri_n[t0 + 0] = nm0.x; out_tri_n[t0 + 1] = nm0.y; out_tri_n[t0 + 2] = nm0.z;
+    out_tri_n[t0 + 3] = nm0.x; out_tri_n[t0 + 4] = nm0.y; out_tri_n[t0 + 5] = nm0.z;
+    out_tri_n[t0 + 6] = nm1.x; out_tri_n[t0 + 7] = nm1.y; out_tri_n[t0 + 8] = nm1.z;
     int t1 = (q * 2 + 1) * 9;
     out_tri_v[t1 + 0] = a.x; out_tri_v[t1 + 1] = a.y; out_tri_v[t1 + 2] = a.z;
     out_tri_v[t1 + 3] = c.x; out_tri_v[t1 + 4] = c.y; out_tri_v[t1 + 5] = c.z;
     out_tri_v[t1 + 6] = d.x; out_tri_v[t1 + 7] = d.y; out_tri_v[t1 + 8] = d.z;
+    out_tri_n[t1 + 0] = nm0.x; out_tri_n[t1 + 1] = nm0.y; out_tri_n[t1 + 2] = nm0.z;
+    out_tri_n[t1 + 3] = nm1.x; out_tri_n[t1 + 4] = nm1.y; out_tri_n[t1 + 5] = nm1.z;
+    out_tri_n[t1 + 6] = nm1.x; out_tri_n[t1 + 7] = nm1.y; out_tri_n[t1 + 8] = nm1.z;
 }
 
 // Rasterize all instanced CAD mesh triangles into shadow map and visibility buffer.
@@ -486,32 +629,16 @@ __global__ void v2_ren_raster_stones_kernel(
     float3 c = rf3(stone_x[i * 3 + 0], stone_x[i * 3 + 1], stone_x[i * 3 + 2]);
     float rad = stone_r[i];
 
-    // Shadow disc stamp
-    float sx_s, sy_s, zs;
-    if (r_project_shadow(cam, c, sx_s, sy_s, zs)) {
-        float px_r = rad / (2.0f * cam.sh_half_ext) * (float)cam.shadow_res;
-        int ir = max(1, min(16, (int)ceilf(px_r)));
-        int cx_i = (int)floorf(sx_s), cy_i = (int)floorf(sy_s);
-        int S = cam.shadow_res;
-        unsigned int dzs = (unsigned int)(r_clamp01(zs - rad / cam.sh_z_range) * 4294967040.0f);
-        for (int dy = -ir; dy <= ir; ++dy) {
-            int py = cy_i + dy;
-            if (py < 0 || py >= S) continue;
-            for (int dx = -ir; dx <= ir; ++dx) {
-                int px = cx_i + dx;
-                if (px < 0 || px >= S) continue;
-                if (dx * dx + dy * dy <= ir * ir) atomicMin(sh_z + py * S + px, dzs);
-            }
-        }
-    }
+    // Stones receive robot cast shadows in v2_ren_shade_kernel without flat-disc self-shadowing artifacts.
+    (void)sh_z;
 
     // Main camera analytic ray-sphere billboard
     float sx, sy, zc;
     if (!r_project(cam, c, sx, sy, zc)) return;
     float pr_y = rad / (zc * cam.tan_half_y) * (0.5f * (float)cam.H);
     float pr_x = rad / (zc * cam.tan_half_x) * (0.5f * (float)cam.W);
-    int rx = max(1, min(48, (int)ceilf(pr_x * 1.15f)));
-    int ry = max(1, min(48, (int)ceilf(pr_y * 1.15f)));
+    int rx = max(1, min(96, (int)ceilf(pr_x * 1.15f)));
+    int ry = max(1, min(96, (int)ceilf(pr_y * 1.15f)));
     int min_x = max(0, (int)floorf(sx) - rx);
     int max_x = min(cam.W - 1, (int)ceilf(sx) + rx);
     int min_y = max(0, (int)floorf(sy) - ry);
@@ -566,7 +693,13 @@ __global__ void v2_ren_raster_grass_kernel(
     float rx = root_xy[i * 2 + 0];
     float ry = root_xy[i * 2 + 1];
     float rz = r_terrain_height(tp, soil_z, rx, ry) - 0.002f;
-    float blen = blade_len[i];
+    float n_j = 0.07f * (r_fbm2(rx * 5.5f, ry * 5.5f) - 0.5f);
+    float sx_e = r_clamp01((fminf(rx - tp.hx0, tp.hx1 - rx) + n_j) / 0.18f);
+    float sy_e = r_clamp01((fminf(ry - tp.hy0, tp.hy1 - ry) + n_j) / 0.18f);
+    sx_e = sx_e * sx_e * (3.0f - 2.0f * sx_e);
+    sy_e = sy_e * sy_e * (3.0f - 2.0f * sy_e);
+    float edge_fade = sx_e * sy_e;
+    float blen = blade_len[i] * (0.06f + 0.94f * edge_fade);
     float ds = blen / (float)max(m_seg, 1);
 
     float az = r_hash1((uint32_t)i * 2654435761U) * (2.0f * R_PI);
@@ -601,33 +734,181 @@ __global__ void v2_ren_raster_grass_kernel(
     }
 }
 
+__device__ __forceinline__ void r_tri_bary(
+    float3 ro, float3 rd, float3 v0, float3 v1, float3 v2, float& u, float& v
+) {
+    float3 e1 = r_sub(v1, v0);
+    float3 e2 = r_sub(v2, v0);
+    float3 pvec = r_cross(rd, e2);
+    float det = r_dot(e1, pvec);
+    if (fabsf(det) < 1e-8f) {
+        u = 0.333333f; v = 0.333333f;
+        return;
+    }
+    float inv_det = 1.0f / det;
+    float3 tvec = r_sub(ro, v0);
+    u = r_dot(tvec, pvec) * inv_det;
+    float3 qvec = r_cross(tvec, e1);
+    v = r_dot(rd, qvec) * inv_det;
+    u = r_clamp01(u);
+    v = r_clamp01(v);
+    if (u + v > 1.0f) {
+        float inv_s = 1.0f / (u + v);
+        u *= inv_s; v *= inv_s;
+    }
+}
+
+__device__ __forceinline__ float r_ign(int px, int py) {
+    float v = 52.9829189f * (0.06711056f * (float)px + 0.00583715f * (float)py);
+    v = v - floorf(v);
+    return v - floorf(v);
+}
+
+// 16-tap rotated Vogel-disk soft PCF shadow with normal offset
 __device__ __forceinline__ float r_shadow_pcf(
     const RenderCamera& cam,
     float3 pw,
+    float3 N,
     float ndl,
+    int px, int py,
     const unsigned int* __restrict__ sh_z
 ) {
+    float3 pw_off = r_add(pw, r_mul(N, 0.0018f));
     float sx, sy, zs;
-    if (!r_project_shadow(cam, pw, sx, sy, zs)) return 1.0f;
+    if (!r_project_shadow(cam, pw_off, sx, sy, zs)) return 1.0f;
     int S = cam.shadow_res;
-    if (sx < 1.0f || sx >= (float)(S - 2) || sy < 1.0f || sy >= (float)(S - 2)) return 1.0f;
-    float bias = fmaxf(0.0022f, 0.006f * (1.0f - ndl));
-    int cx = (int)floorf(sx), cy = (int)floorf(sy);
+    if (sx < 3.0f || sx >= (float)(S - 4) || sy < 3.0f || sy >= (float)(S - 4)) return 1.0f;
+    float bias = fmaxf(0.00045f, 0.0014f * (1.0f - ndl));
+    float rot = r_ign(px, py) * (2.0f * R_PI);
+    float cr = cosf(rot), sr = sinf(rot);
+    const float rad_tex = 2.2f;
     float lit = 0.0f;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            unsigned int stored = sh_z[(cy + dy) * S + (cx + dx)];
-            float sz = (stored == 0xFFFFFFFFU) ? 1.0f : ((float)stored / 4294967040.0f);
-            lit += ((zs - bias) <= sz) ? 1.0f : 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        float rr = sqrtf(((float)i + 0.5f) * (1.0f / 16.0f)) * rad_tex;
+        float theta = (float)i * 2.39996323f; // golden angle
+        float ox = rr * cosf(theta);
+        float oy = rr * sinf(theta);
+        float rx = ox * cr - oy * sr;
+        float ry = ox * sr + oy * cr;
+        int ix = max(0, min(S - 1, (int)floorf(sx + rx)));
+        int iy = max(0, min(S - 1, (int)floorf(sy + ry)));
+        unsigned int stored = sh_z[iy * S + ix];
+        float sz = (stored == 0xFFFFFFFFU) ? 1.0f : ((float)stored / 4294967040.0f);
+        lit += ((zs - bias) <= sz) ? 1.0f : 0.0f;
+    }
+    return lit * (1.0f / 16.0f);
+}
+
+// Soft heightfield raymarch self-shadowing along L (casts crisp physical shadows inside sand/soil/mud ruts)
+__device__ __forceinline__ float r_hf_self_shadow(
+    const TerrainRenderParams& tp,
+    const float* __restrict__ hf_cur,
+    const float* __restrict__ hf_init,
+    float3 P,
+    float3 L
+) {
+    if (hf_cur == nullptr || hf_init == nullptr || tp.kind > 2 || L.z <= 0.05f) return 1.0f;
+    if (r_hf_border_blend(tp, P.x, P.y) <= 0.02f) return 1.0f;
+    float res = 1.0f;
+    for (int i = 1; i <= 10; ++i) {
+        float t = 0.0045f + (float)(i - 1) * 0.0061f;
+        float3 q = r_add(P, r_mul(L, t));
+        float h = r_terrain_height_mpm(tp, hf_cur, hf_init, q.x, q.y);
+        float clr = q.z - h;
+        if (clr <= 0.0f) return 0.18f;
+        float pen = 16.0f * clr / t;
+        if (pen < res) res = pen;
+    }
+    return fmaxf(0.18f, r_clamp01(res));
+}
+
+// 8-neighbor ring curvature cavity AO (darkens troughs, lifts sunlit berm crests)
+__device__ __forceinline__ float r_hf_cavity_ao(
+    const TerrainRenderParams& tp,
+    const float* __restrict__ hf_cur,
+    const float* __restrict__ hf_init,
+    float wx, float wy, float hc
+) {
+    if (hf_cur == nullptr || hf_init == nullptr || tp.kind > 2) return 1.0f;
+    if (r_hf_border_blend(tp, wx, wy) <= 0.02f) return 1.0f;
+    const float rr = 0.012f;
+    const float d = 0.008485f;
+    float avg = (
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx + rr, wy) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx - rr, wy) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx, wy + rr) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx, wy - rr) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx + d, wy + d) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx - d, wy + d) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx + d, wy - d) +
+        r_terrain_height_mpm(tp, hf_cur, hf_init, wx - d, wy - d)
+    ) * 0.125f;
+    float conc = avg - hc; // positive inside depression
+    return fmaxf(0.42f, fminf(1.08f, 1.0f - conc * 185.0f));
+}
+
+// Real-time analytic proximity contact AO from 12 wheel hubs & 12 structural plates
+__device__ __forceinline__ float r_robot_contact_ao(
+    float3 P,
+    const double* __restrict__ core_x,
+    const float* __restrict__ wheel_poses
+) {
+    float occ = 0.0f;
+    if (wheel_poses != nullptr) {
+        for (int i = 0; i < 12; ++i) {
+            const float* wp = wheel_poses + i * 7;
+            float dx = P.x - wp[0], dy = P.y - wp[1], dz = P.z - wp[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < 0.055f * 0.055f) {
+                float d = sqrtf(fmaxf(d2, 1e-6f));
+                float t = r_clamp01(1.0f - (d - 0.015f) / 0.040f);
+                occ += 0.42f * t * t;
+            }
         }
     }
-    return lit * (1.0f / 9.0f);
+    if (core_x != nullptr) {
+        for (int i = 0; i < 12; ++i) {
+            const double* px = core_x + i * 7;
+            float dx = P.x - (float)px[0], dy = P.y - (float)px[1], dz = P.z - (float)px[2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 < 0.115f * 0.115f) {
+                float d = sqrtf(fmaxf(d2, 1e-6f));
+                float t = r_clamp01(1.0f - (d - 0.048f) / 0.067f);
+                occ += 0.24f * t * t;
+            }
+        }
+    }
+    return fmaxf(0.22f, 1.0f - r_clamp01(occ * 0.85f));
+}
+
+// Physical Rayleigh zenith/horizon + Mie sun halo sky dome tinted per terrain biome
+__device__ __forceinline__ float3 r_eval_sky(float3 rd, float3 L, int kind) {
+    float t = r_clamp01(rd.z * 1.45f + 0.04f);
+    t = sqrtf(t);
+    float3 horiz, zenith;
+    if (kind == 0) {
+        horiz = rf3(0.84f, 0.78f, 0.68f);
+        zenith = rf3(0.32f, 0.50f, 0.78f);
+    } else if (kind == 1 || kind == 2) {
+        horiz = rf3(0.76f, 0.75f, 0.72f);
+        zenith = rf3(0.34f, 0.49f, 0.72f);
+    } else {
+        horiz = rf3(0.74f, 0.81f, 0.88f);
+        zenith = rf3(0.28f, 0.47f, 0.76f);
+    }
+    float3 col = r_lerp3(horiz, zenith, t);
+    float mu = fmaxf(r_dot(rd, L), 0.0f);
+    float mie = 0.24f * powf(mu, 8.0f) + 0.95f * powf(mu, 96.0f);
+    return r_add(col, rf3(1.10f * mie, 0.90f * mie, 0.64f * mie));
 }
 
 __device__ __forceinline__ float3 r_shade_pbr(
     float3 albedo,
     float metallic,
     float roughness,
+    float clearcoat,
+    float ao,
+    float3 bounce_col,
     float3 N,
     float3 V,
     float3 L,
@@ -658,23 +939,45 @@ __device__ __forceinline__ float3 r_shade_pbr(
     float3 kd = rf3((1.0f - F.x) * (1.0f - metallic), (1.0f - F.y) * (1.0f - metallic), (1.0f - F.z) * (1.0f - metallic));
     float3 diff = rf3(kd.x * albedo.x / R_PI, kd.y * albedo.y / R_PI, kd.z * albedo.z / R_PI);
 
-    float3 sun_col = rf3(3.1f, 2.98f, 2.75f);
+    // Clearcoat GGX lobe (LiDAR optical dome, glistening wet mud puddles)
+    if (clearcoat > 0.001f) {
+        const float cc_a2 = (0.05f * 0.05f) * (0.05f * 0.05f);
+        float c_den = ndh * ndh * (cc_a2 - 1.0f) + 1.0f;
+        float D_cc = cc_a2 / fmaxf(R_PI * c_den * c_den, 1e-6f);
+        float F_cc = 0.04f + 0.96f * fres;
+        float s_cc = clearcoat * (D_cc * F_cc * 0.25f) / fmaxf(ndv, 1e-4f);
+        spec = r_add(spec, rf3(s_cc, s_cc, s_cc));
+    }
+
+    float3 sun_col = rf3(4.45f, 4.02f, 3.38f);
     float3 direct = rf3((diff.x + spec.x) * sun_col.x * ndl * shadow,
                         (diff.y + spec.y) * sun_col.y * ndl * shadow,
                         (diff.z + spec.z) * sun_col.z * ndl * shadow);
 
-    // Warm-cool studio/sky hemisphere IBL
+    // Subtle cool sky rim fill from opposite azimuth so dark carbon fiber & blued steel hold form
+    float3 L_rim = r_norm(rf3(-L.x, -L.y, 0.45f));
+    float ndl_r = fmaxf(r_dot(N, L_rim), 0.0f);
+    float3 rim = rf3(diff.x * 0.36f * ndl_r * ao, diff.y * 0.44f * ndl_r * ao, diff.z * 0.56f * ndl_r * ao);
+
+    // Sky hemisphere + terrain-colored diffuse bounce GI + grazing Fresnel reflection
     float hemi = 0.5f * N.z + 0.5f;
-    float3 sky_amb = rf3(0.56f, 0.64f, 0.78f);
-    float3 gnd_amb = rf3(0.28f, 0.25f, 0.22f);
-    float3 amb_irr = r_lerp3(gnd_amb, sky_amb, hemi);
-    float3 env_spec = r_mul(r_lerp3(rf3(0.32f, 0.30f, 0.28f), rf3(0.75f, 0.82f, 0.94f), r_clamp01(0.5f + 0.5f * (2.0f * r_dot(N, V) * N.z - V.z))), 0.45f * (1.0f - 0.65f * roughness));
+    float3 sky_amb = rf3(0.24f, 0.29f, 0.39f);
+    float3 gnd_amb = r_mul(bounce_col, 0.36f);
+    float3 amb_irr = r_mul(r_lerp3(gnd_amb, sky_amb, hemi), ao);
+
+    float3 R_ref = r_sub(r_mul(N, 2.0f * r_dot(N, V)), V);
+    float rf_up = r_clamp01(0.5f + 0.5f * R_ref.z);
+    float3 env_col = r_lerp3(r_mul(bounce_col, 0.65f), rf3(0.52f, 0.62f, 0.80f), rf_up);
+    float f_env = powf(1.0f - ndv, 5.0f);
+    float3 F_env = rf3(F0.x + (1.0f - F0.x) * f_env, F0.y + (1.0f - F0.y) * f_env, F0.z + (1.0f - F0.z) * f_env);
+    float spec_vis = (0.60f * (1.0f - 0.72f * roughness) + 0.35f * clearcoat) * ao;
+
     float3 indirect = rf3(
-        (1.0f - metallic) * albedo.x * amb_irr.x + F0.x * env_spec.x,
-        (1.0f - metallic) * albedo.y * amb_irr.y + F0.y * env_spec.y,
-        (1.0f - metallic) * albedo.z * amb_irr.z + F0.z * env_spec.z
+        (1.0f - metallic) * albedo.x * amb_irr.x + F_env.x * env_col.x * spec_vis,
+        (1.0f - metallic) * albedo.y * amb_irr.y + F_env.y * env_col.y * spec_vis,
+        (1.0f - metallic) * albedo.z * amb_irr.z + F_env.z * env_col.z * spec_vis
     );
-    return r_add(direct, indirect);
+    return r_add(direct, r_add(indirect, rim));
 }
 
 __device__ __forceinline__ float3 r_aces_srgb(float3 c) {
@@ -703,7 +1006,7 @@ __device__ __forceinline__ float r_dist_to_polyline(const float* __restrict__ pt
     return best;
 }
 
-// Pass 3: Full-screen visibility resolve, terrain heightfield ray-march, PBR shading, PCF shadows & ACES.
+// Pass 3: 2x2 SSAA visibility resolve, heightfield ray-march, PBR + clearcoat + self-shadow + AO -> linear HDR.
 __global__ void v2_ren_shade_kernel(
     RenderCamera cam,
     TerrainRenderParams tp,
@@ -711,8 +1014,12 @@ __global__ void v2_ren_shade_kernel(
     const unsigned int* __restrict__ sh_z,
     const CadInstancePose* __restrict__ poses,
     const float* __restrict__ proto_v,
+    const float* __restrict__ proto_n,
     const RenderMaterial* __restrict__ mats,
     const float* __restrict__ strip_v,
+    const float* __restrict__ strip_n,
+    const double* __restrict__ core_x,
+    const float* __restrict__ wheel_poses,
     const float* __restrict__ stone_x,
     const float* __restrict__ stone_q,
     const float* __restrict__ stone_r,
@@ -720,7 +1027,7 @@ __global__ void v2_ren_shade_kernel(
     const float* __restrict__ hf_init,
     const float* __restrict__ path_xy,
     const float* __restrict__ trail_xy,
-    unsigned char* __restrict__ out_rgb
+    float* __restrict__ out_hdr
 ) {
     int pix = blockIdx.x * blockDim.x + threadIdx.x;
     int total = cam.W * cam.H;
@@ -739,6 +1046,12 @@ __global__ void v2_ren_shade_kernel(
     float3 V = r_mul(rd, -1.0f);
     float3 L = rf3(cam.sun_dir[0], cam.sun_dir[1], cam.sun_dir[2]);
 
+    float3 bounce_col = (tp.kind == 0) ? rf3(0.58f, 0.45f, 0.27f)
+                      : (tp.kind == 1) ? rf3(0.28f, 0.19f, 0.12f)
+                      : (tp.kind == 2) ? rf3(0.18f, 0.13f, 0.09f)
+                      : (tp.kind == 3) ? rf3(0.29f, 0.28f, 0.26f)
+                                       : rf3(0.14f, 0.28f, 0.08f);
+
     unsigned long long key = vis[pix];
     bool has_geom = (key != R_VIS_EMPTY);
     float z_geom = has_geom ? r_u32_to_depth((uint32_t)(key >> 32), cam.z_far) : cam.z_far;
@@ -747,6 +1060,7 @@ __global__ void v2_ren_shade_kernel(
     // Analytic terrain intersection (deformed MPM/Grass heightfield rays never fall back to flat plane
     // inside the bed domain, so sunken wheels/strips inside ruts remain visible).
     bool hit_terrain = false;
+    bool in_gravel_sub = false;
     float t_ter = cam.z_far;
     float3 P_ter = rf3(0.0f, 0.0f, 0.0f);
     if (rd.z < -1e-4f) {
@@ -759,27 +1073,43 @@ __global__ void v2_ren_shade_kernel(
         bool in_hf_box = has_hf && t_plane > 0.03f
             && px_p >= tp.hx0 - 0.05f && px_p <= tp.hx1 + 0.05f
             && py_p >= tp.hy0 - 0.05f && py_p <= tp.hy1 + 0.05f;
-        if (in_hf_box) {
+        if (tp.kind == 3 && t_plane > 0.03f) {
+            if (px_p >= tp.hx0 + 0.008f && px_p <= tp.hx1 - 0.008f
+                && py_p >= tp.hy0 + 0.008f && py_p <= tp.hy1 - 0.008f) {
+                float t_sub = (tp.z_rest - 0.018f - eye.z) / rd.z;
+                if (t_sub > 0.03f && t_sub < t_geom) {
+                    hit_terrain = true;
+                    in_gravel_sub = true;
+                    t_ter = t_sub;
+                }
+            } else {
+                float t_out = (tp.z_rest + 0.0045f - eye.z) / rd.z;
+                if (t_out > 0.03f && t_out < t_geom) {
+                    hit_terrain = true;
+                    t_ter = t_out;
+                }
+            }
+        } else if (in_hf_box) {
             float ts = fmaxf(0.03f, t_hi);
             float te = fminf(t_geom, t_lo);
             if (ts < te) {
-                float h0 = r_terrain_height(tp, hf_cur, eye.x + ts * rd.x, eye.y + ts * rd.y);
+                float h0 = r_terrain_height_mpm(tp, hf_cur, hf_init, eye.x + ts * rd.x, eye.y + ts * rd.y);
                 if ((eye.z + ts * rd.z) <= h0) {
                     hit_terrain = true;
                     t_ter = ts;
                 } else {
-                    const int STEPS = 18;
+                    const int STEPS = 26;
                     float dt_s = (te - ts) / (float)STEPS;
                     float prev_t = ts;
                     for (int s = 1; s <= STEPS; ++s) {
                         float tc = ts + dt_s * (float)s;
-                        float hc = r_terrain_height(tp, hf_cur, eye.x + tc * rd.x, eye.y + tc * rd.y);
+                        float hc = r_terrain_height_mpm(tp, hf_cur, hf_init, eye.x + tc * rd.x, eye.y + tc * rd.y);
                         float diff = (eye.z + tc * rd.z) - hc;
                         if (diff <= 0.0f) {
                             float a = prev_t, b = tc;
-                            for (int bi = 0; bi < 4; ++bi) {
+                            for (int bi = 0; bi < 5; ++bi) {
                                 float mid = 0.5f * (a + b);
-                                float hm = r_terrain_height(tp, hf_cur, eye.x + mid * rd.x, eye.y + mid * rd.y);
+                                float hm = r_terrain_height_mpm(tp, hf_cur, hf_init, eye.x + mid * rd.x, eye.y + mid * rd.y);
                                 if ((eye.z + mid * rd.z) - hm <= 0.0f) b = mid; else a = mid;
                             }
                             hit_terrain = true;
@@ -805,85 +1135,150 @@ __global__ void v2_ren_shade_kernel(
 
     float3 col;
     float fog_dist = cam.z_far;
-    float3 sky_bot = rf3(0.76f, 0.81f, 0.87f);
-    float3 sky_top = rf3(0.36f, 0.50f, 0.72f);
+    float3 fog_col = r_eval_sky(r_norm(rf3(rd.x, rd.y, 0.02f)), L, tp.kind);
 
     if (hit_terrain) {
         fog_dist = t_ter;
-        float eps = 0.008f;
-        float h_l = r_terrain_height(tp, hf_cur, P_ter.x - eps, P_ter.y);
-        float h_r = r_terrain_height(tp, hf_cur, P_ter.x + eps, P_ter.y);
-        float h_d = r_terrain_height(tp, hf_cur, P_ter.x, P_ter.y - eps);
-        float h_u = r_terrain_height(tp, hf_cur, P_ter.x, P_ter.y + eps);
+        float eps = (tp.kind == 0) ? 0.0045f : 0.0055f;
+        float h_l = r_terrain_height_mpm(tp, hf_cur, hf_init, P_ter.x - eps, P_ter.y);
+        float h_r = r_terrain_height_mpm(tp, hf_cur, hf_init, P_ter.x + eps, P_ter.y);
+        float h_d = r_terrain_height_mpm(tp, hf_cur, hf_init, P_ter.x, P_ter.y - eps);
+        float h_u = r_terrain_height_mpm(tp, hf_cur, hf_init, P_ter.x, P_ter.y + eps);
         float3 N = r_norm(rf3(h_l - h_r, h_d - h_u, 2.0f * eps));
 
         float dh = 0.0f;
-        if (hf_cur != nullptr && hf_init != nullptr && (tp.kind == 0 || tp.kind == 1 || tp.kind == 2)
-            && P_ter.x >= tp.hx0 && P_ter.x <= tp.hx1 && P_ter.y >= tp.hy0 && P_ter.y <= tp.hy1) {
-            dh = r_terrain_height(tp, hf_cur, P_ter.x, P_ter.y) - r_sample_hf_bilinear(hf_init, tp.hf_nx, tp.hf_ny, tp.hx0, tp.hx1, tp.hy0, tp.hy1, P_ter.x, P_ter.y);
+        if (hf_cur != nullptr && hf_init != nullptr && (tp.kind == 0 || tp.kind == 1 || tp.kind == 2)) {
+            float b_hf = r_hf_border_blend(tp, P_ter.x, P_ter.y);
+            if (b_hf > 0.0f) {
+                dh = r_sample_dh_smooth(tp, hf_cur, hf_init, P_ter.x, P_ter.y) * b_hf;
+            }
         }
 
         float nf = r_fbm2(P_ter.x * 18.0f, P_ter.y * 18.0f);
-        float ng = r_hash21(floorf(P_ter.x * 420.0f), floorf(P_ter.y * 420.0f));
+        float nf2 = r_fbm2(P_ter.x * 18.0f + 0.12f, P_ter.y * 18.0f);
+        float nf3 = r_fbm2(P_ter.x * 18.0f, P_ter.y * 18.0f + 0.12f);
+        float ng = r_hash21(floorf(P_ter.x * 520.0f), floorf(P_ter.y * 520.0f));
         float3 alb;
         float rough = 0.85f;
         float metal = 0.0f;
+        float clearcoat = 0.0f;
+        float glint = 0.0f;
+
         if (tp.kind == 0) {
-            // Dry quartz sand with gentle wind ripples & rut darkening
-            float rip = 0.5f + 0.5f * sinf(P_ter.x * 42.0f + nf * 2.4f);
-            float tint = 0.88f + 0.14f * nf + 0.04f * rip + 0.06f * (ng - 0.5f);
-            alb = rf3(0.76f * tint, 0.65f * tint, 0.45f * tint);
-            float rut_k = r_clamp01(-dh * 220.0f);
-            alb = r_lerp3(alb, r_mul(alb, 0.72f), rut_k);
-            N = r_norm(r_add(N, rf3(0.06f * cosf(P_ter.x * 42.0f + nf * 2.4f), 0.04f * (ng - 0.5f), 0.0f)));
-            rough = 0.88f - 0.08f * ng;
+            // Warm golden quartz sand with organic warped ripples, rut darkening, berm crests & quartz sparkle
+            float warp = r_fbm2(P_ter.x * 4.5f, P_ter.y * 4.5f);
+            float phase_r = P_ter.x * 32.0f + P_ter.y * 8.0f + warp * 5.6f + nf * 1.8f;
+            float rip = 0.5f + 0.5f * sinf(phase_r);
+            float tint = 0.89f + 0.14f * nf + 0.028f * rip + 0.075f * (ng - 0.5f);
+            alb = rf3(0.58f * tint, 0.45f * tint, 0.27f * tint);
+            float rut_k = r_clamp01(-dh * 380.0f);
+            float berm_k = r_clamp01(dh * 320.0f);
+            alb = r_lerp3(alb, r_mul(alb, 0.56f), rut_k);
+            alb = r_lerp3(alb, r_mul(alb, 1.12f), berm_k);
+            float fg = r_fbm2(P_ter.x * 68.0f, P_ter.y * 68.0f);
+            float fgx = r_fbm2(P_ter.x * 68.0f + 0.09f, P_ter.y * 68.0f);
+            float fgy = r_fbm2(P_ter.x * 68.0f, P_ter.y * 68.0f + 0.09f);
+            N = r_norm(r_add(N, rf3(0.036f * cosf(phase_r) + 0.14f * (nf - nf2) + 0.10f * (fg - fgx), 0.009f * cosf(phase_r) + 0.14f * (nf - nf3) + 0.10f * (fg - fgy) + 0.045f * (ng - 0.5f), 0.0f)));
+            rough = 0.88f - 0.10f * ng;
+            // Sparse sunlit quartz micro-facet glint
+            float sp_rnd = r_hash21(floorf(P_ter.x * 920.0f), floorf(P_ter.y * 920.0f));
+            if (sp_rnd > 0.965f) {
+                float3 H = r_norm(r_add(L, V));
+                float ndh = fmaxf(r_dot(N, H), 0.0f);
+                glint = 0.85f * powf(ndh, 24.0f) * (sp_rnd - 0.965f) * 28.0f;
+            }
         } else if (tp.kind == 1) {
-            // Cohesive wet loam soil
-            float tint = 0.80f + 0.24f * nf + 0.08f * (ng - 0.5f);
-            alb = rf3(0.28f * tint, 0.20f * tint, 0.14f * tint);
-            float rut_k = r_clamp01(-dh * 260.0f);
-            alb = r_lerp3(alb, r_mul(alb, 0.66f), rut_k);
-            N = r_norm(r_add(N, rf3(0.09f * (nf - 0.5f), 0.09f * (ng - 0.5f), 0.0f)));
-            rough = 0.72f - 0.18f * rut_k;
+            // Rich moist cohesive loam soil
+            float tint = 0.80f + 0.24f * nf + 0.09f * (ng - 0.5f);
+            alb = rf3(0.23f * tint, 0.155f * tint, 0.10f * tint);
+            float rut_k = r_clamp01(-dh * 320.0f);
+            alb = r_lerp3(alb, r_mul(alb, 0.60f), rut_k);
+            N = r_norm(r_add(N, rf3(0.32f * (nf - nf2) + 0.08f * (ng - 0.5f), 0.32f * (nf - nf3) + 0.08f * (r_noise2(P_ter.x * 44.0f, P_ter.y * 44.0f) - 0.5f), 0.0f)));
+            rough = 0.72f - 0.20f * rut_k;
+            clearcoat = 0.16f * rut_k;
         } else if (tp.kind == 2) {
-            // Saturated glistening mud
+            // Dark saturated glistening mud with clearcoat puddles inside depressions
             float tint = 0.78f + 0.26f * nf;
-            alb = rf3(0.18f * tint, 0.13f * tint, 0.095f * tint);
-            float wet = r_clamp01(0.45f + (-dh) * 280.0f + 0.35f * (1.0f - nf));
-            alb = r_lerp3(alb, r_mul(alb, 0.62f), wet);
-            N = r_norm(r_add(N, rf3(0.07f * (nf - 0.5f), 0.07f * (r_noise2(P_ter.x * 26.0f, P_ter.y * 26.0f) - 0.5f), 0.0f)));
-            rough = 0.34f - 0.20f * wet;
+            alb = rf3(0.14f * tint, 0.10f * tint, 0.072f * tint);
+            float wet = r_clamp01(0.45f + (-dh) * 320.0f + 0.35f * (1.0f - nf));
+            alb = r_lerp3(alb, r_mul(alb, 0.58f), wet);
+            N = r_norm(r_add(N, rf3(0.18f * (nf - nf2), 0.18f * (nf - nf3), 0.0f)));
+            rough = 0.28f - 0.14f * wet;
+            clearcoat = 0.85f * wet;
         } else if (tp.kind == 3) {
-            // Compacted gravel sub-bed beneath 3D stones
-            float tint = 0.75f + 0.28f * nf + 0.14f * (ng - 0.5f);
-            alb = rf3(0.24f * tint, 0.23f * tint, 0.21f * tint);
-            rough = 0.90f;
+            // Outer Voronoi pebble plain aligned 1:1 in tone/roughness with 3D DEM stones
+            float ptone, pwarm, pgap;
+            float3 pn;
+            r_voronoi_pebble(P_ter.x, P_ter.y, ptone, pwarm, pgap, pn);
+            float speck = r_fbm2(P_ter.x * 80.0f, P_ter.y * 80.0f);
+            if (in_gravel_sub) {
+                float base_v = (0.09f + 0.16f * ptone) * (0.76f + 0.40f * speck) * pgap;
+                alb = rf3(base_v * (1.02f + 0.12f * pwarm), base_v * (0.98f + 0.05f * pwarm), base_v * (0.95f - 0.08f * pwarm));
+                N = pn;
+                rough = 0.88f;
+            } else {
+                float base_v = (0.14f + 0.26f * ptone) * (0.76f + 0.44f * speck) * pgap;
+                alb = rf3(base_v * (1.02f + 0.14f * pwarm), base_v * (0.98f + 0.06f * pwarm), base_v * (0.95f - 0.10f * pwarm));
+                N = pn;
+                metal = 0.02f;
+                rough = 0.78f - 0.14f * speck;
+            }
         } else {
-            // Organic grass root-mat topsoil
-            float tint = 0.78f + 0.26f * nf;
-            alb = rf3(0.14f * tint, 0.22f * tint, 0.09f * tint);
-            rough = 0.86f;
+            // Organic root-mat topsoil blended smoothly into dense meadow canopy outside
+            float tuft = r_fbm2(P_ter.x * 26.0f + 0.4f * nf, P_ter.y * 24.0f);
+            float s1 = r_noise2(P_ter.x * 210.0f + nf * 2.5f, P_ter.y * 70.0f);
+            float s2 = r_noise2(P_ter.x * 85.0f, P_ter.y * 230.0f - nf * 2.0f);
+            float s3 = r_noise2(P_ter.x * 380.0f + P_ter.y * 140.0f, P_ter.y * 360.0f - P_ter.x * 120.0f);
+            float micro = r_hash21(floorf(P_ter.x * 340.0f), floorf(P_ter.y * 340.0f));
+            float gk = r_clamp01(0.28f + 0.72f * tuft * s1);
+            float3 soil_c = rf3(0.052f * (0.80f + 0.35f * nf), 0.042f * (0.80f + 0.35f * nf), 0.028f * (0.80f + 0.35f * nf));
+            float3 turf_c = rf3(0.042f + 0.048f * s1, 0.112f + 0.095f * tuft, 0.018f + 0.018f * s1);
+            float3 inside_c = r_lerp3(soil_c, turf_c, gk);
+            float stroke = r_clamp01(fmaxf(s1 * s2 * 1.45f, s3 * 0.92f) * (0.65f + 0.55f * micro));
+            float blade_k = stroke * stroke;
+            float3 root_c = rf3(0.026f, 0.068f, 0.012f);
+            float3 mid_c  = rf3(0.064f + 0.028f * tuft, 0.148f + 0.048f * tuft, 0.022f);
+            float3 tip_c  = rf3(0.118f + 0.048f * micro, 0.242f + 0.068f * s3, 0.034f + 0.010f * micro);
+            float3 canopy_c = (blade_k < 0.5f)
+                ? r_lerp3(root_c, mid_c, blade_k * 2.0f)
+                : r_lerp3(mid_c, tip_c, (blade_k - 0.5f) * 2.0f);
+            float n_j = 0.09f * (r_fbm2(P_ter.x * 5.0f, P_ter.y * 5.0f) - 0.5f);
+            float bx_e = r_clamp01((fminf(P_ter.x - tp.hx0, tp.hx1 - P_ter.x) + n_j) / 0.26f);
+            float by_e = r_clamp01((fminf(P_ter.y - tp.hy0, tp.hy1 - P_ter.y) + n_j) / 0.26f);
+            float b_in = bx_e * bx_e * (3.0f - 2.0f * bx_e) * by_e * by_e * (3.0f - 2.0f * by_e);
+            alb = r_lerp3(canopy_c, inside_c, b_in * 0.72f);
+            N = r_norm(r_add(N, rf3(0.42f * (s1 - 0.5f) + 0.22f * (s3 - 0.5f), 0.42f * (s2 - 0.5f) - 0.22f * (1.0f - b_in), 0.0f)));
+            rough = 0.66f - 0.10f * blade_k;
         }
 
-        // Optional crisp path & trail overlay on ground
+        // Translucent path & trail overlays so real wheel ruts remain visible right through the guide line
         if (tp.n_path_pts >= 2 && path_xy != nullptr) {
             float d_path = r_dist_to_polyline(path_xy, tp.n_path_pts, P_ter.x, P_ter.y);
-            if (d_path < 0.012f) {
-                float aa = r_clamp01((0.012f - d_path) / 0.003f);
-                alb = r_lerp3(alb, rf3(0.95f, 0.62f, 0.12f), 0.85f * aa);
-                rough = r_lerp3(rf3(rough, 0, 0), rf3(0.4f, 0, 0), aa).x;
+            if (d_path < 0.0065f) {
+                float aa = r_clamp01((0.0065f - d_path) / 0.0022f);
+                alb = r_lerp3(alb, rf3(0.95f, 0.64f, 0.14f), 0.48f * aa);
+                rough = r_lerp3(rf3(rough, 0, 0), rf3(0.45f, 0, 0), 0.48f * aa).x;
             }
         }
         if (tp.n_trail_pts >= 2 && trail_xy != nullptr) {
             float d_tr = r_dist_to_polyline(trail_xy, tp.n_trail_pts, P_ter.x, P_ter.y);
-            if (d_tr < 0.008f) {
-                float aa = r_clamp01((0.008f - d_tr) / 0.0025f);
-                alb = r_lerp3(alb, rf3(0.14f, 0.78f, 0.92f), 0.85f * aa);
+            if (d_tr < 0.0055f) {
+                float aa = r_clamp01((0.0055f - d_tr) / 0.0020f);
+                alb = r_lerp3(alb, rf3(0.14f, 0.78f, 0.92f), 0.52f * aa);
             }
         }
 
-        float sh = r_shadow_pcf(cam, P_ter, fmaxf(r_dot(N, L), 0.0f), sh_z);
-        col = r_shade_pbr(alb, metal, rough, N, V, L, sh);
+        float sh = r_shadow_pcf(cam, P_ter, N, fmaxf(r_dot(N, L), 0.0f), px, py, sh_z);
+        float sh_hf = r_hf_self_shadow(tp, hf_cur, hf_init, P_ter, L);
+        sh *= sh_hf;
+        float ao_hf = r_hf_cavity_ao(tp, hf_cur, hf_init, P_ter.x, P_ter.y, P_ter.z);
+        float ao_c = r_robot_contact_ao(P_ter, core_x, wheel_poses);
+        float ao_tot = fmaxf(0.18f, ao_hf * ao_c);
+
+        col = r_shade_pbr(alb, metal, rough, clearcoat, ao_tot, bounce_col, N, V, L, sh);
+        if (glint > 0.0f) {
+            col = r_add(col, r_mul(rf3(2.8f, 2.4f, 1.8f), glint * sh));
+        }
     } else if (has_geom) {
         fog_dist = t_geom;
         uint32_t prim_id = (uint32_t)(key & 0xFFFFFFFFULL);
@@ -892,7 +1287,8 @@ __global__ void v2_ren_shade_kernel(
         float3 P = r_add(eye, r_mul(rd, t_geom));
         float3 N = rf3(0.0f, 0.0f, 1.0f);
         float3 alb = rf3(0.5f, 0.5f, 0.5f);
-        float metal = 0.1f, rough = 0.5f;
+        float metal = 0.1f, rough = 0.5f, clearcoat = 0.0f, ao_obj = 1.0f;
+        float3 sss_add = rf3(0.0f, 0.0f, 0.0f);
 
         if (tag == R_TAG_CAD) {
             int inst_id = (int)(payload >> 18);
@@ -902,23 +1298,44 @@ __global__ void v2_ren_shade_kernel(
             float3 v0 = r_xform(ip.R, ip.pos, rf3(proto_v[base + 0], proto_v[base + 1], proto_v[base + 2]));
             float3 v1 = r_xform(ip.R, ip.pos, rf3(proto_v[base + 3], proto_v[base + 4], proto_v[base + 5]));
             float3 v2 = r_xform(ip.R, ip.pos, rf3(proto_v[base + 6], proto_v[base + 7], proto_v[base + 8]));
-            N = r_norm(r_cross(r_sub(v1, v0), r_sub(v2, v0)));
+            float bu, bv;
+            r_tri_bary(eye, rd, v0, v1, v2, bu, bv);
+            float bw = 1.0f - bu - bv;
+            float3 nl = r_norm(rf3(
+                bw * proto_n[base + 0] + bu * proto_n[base + 3] + bv * proto_n[base + 6],
+                bw * proto_n[base + 1] + bu * proto_n[base + 4] + bv * proto_n[base + 7],
+                bw * proto_n[base + 2] + bu * proto_n[base + 5] + bv * proto_n[base + 8]
+            ));
+            N = r_norm(r_rot3(ip.R, nl));
             if (r_dot(N, V) < 0.0f) N = r_mul(N, -1.0f);
             RenderMaterial m = mats[ip.mat_id];
             alb = rf3(m.albedo[0], m.albedo[1], m.albedo[2]);
             metal = m.metallic;
             rough = m.roughness;
+            if (ip.mat_id == 11) {
+                clearcoat = 1.0f; // Optical clearcoat on LiDAR MID-360 black dome
+            }
+            // Subtle bottom-facing proximity AO near ground plane
+            float h_g = r_clamp01((P.z - tp.z_rest) / 0.065f);
+            ao_obj = 0.72f + 0.28f * h_g;
         } else if (tag == R_TAG_STRIP) {
             int base = (int)payload * 9;
             float3 v0 = rf3(strip_v[base + 0], strip_v[base + 1], strip_v[base + 2]);
             float3 v1 = rf3(strip_v[base + 3], strip_v[base + 4], strip_v[base + 5]);
             float3 v2 = rf3(strip_v[base + 6], strip_v[base + 7], strip_v[base + 8]);
-            N = r_norm(r_cross(r_sub(v1, v0), r_sub(v2, v0)));
+            float bu, bv;
+            r_tri_bary(eye, rd, v0, v1, v2, bu, bv);
+            float bw = 1.0f - bu - bv;
+            N = r_norm(rf3(
+                bw * strip_n[base + 0] + bu * strip_n[base + 3] + bv * strip_n[base + 6],
+                bw * strip_n[base + 1] + bu * strip_n[base + 4] + bv * strip_n[base + 7],
+                bw * strip_n[base + 2] + bu * strip_n[base + 5] + bv * strip_n[base + 8]
+            ));
             if (r_dot(N, V) < 0.0f) N = r_mul(N, -1.0f);
-            // Blued 65Mn spring steel ribbons (crisp dark metallic blue-gunmetal)
-            alb = rf3(0.08f, 0.11f, 0.15f);
-            metal = 0.90f;
-            rough = 0.22f;
+            // Blued 65Mn spring steel ribbons
+            alb = rf3(0.08f, 0.11f, 0.16f);
+            metal = 0.92f;
+            rough = 0.20f;
         } else if (tag == R_TAG_STONE) {
             int i = (int)payload;
             float3 c = rf3(stone_x[i * 3 + 0], stone_x[i * 3 + 1], stone_x[i * 3 + 2]);
@@ -926,7 +1343,6 @@ __global__ void v2_ren_shade_kernel(
             float q[4] = { stone_q[i * 4 + 0], stone_q[i * 4 + 1], stone_q[i * 4 + 2], stone_q[i * 4 + 3] };
             float R_s[9];
             r_qmat(q, R_s);
-            // Rotate normal into stone local frame so rolling/tumbling reveals stone speckle motion!
             float3 nl = rf3(
                 R_s[0] * N.x + R_s[3] * N.y + R_s[6] * N.z,
                 R_s[1] * N.x + R_s[4] * N.y + R_s[7] * N.z,
@@ -935,34 +1351,74 @@ __global__ void v2_ren_shade_kernel(
             float tone = r_hash1((uint32_t)i * 747796405U + 2891336453U);
             float warm = r_hash1((uint32_t)i * 2246822519U + 3266489917U);
             float speck = r_fbm2(nl.x * 5.0f + nl.z * 3.0f, nl.y * 5.0f - nl.z * 2.0f);
-            float base_v = (0.28f + 0.34f * tone) * (0.78f + 0.42f * speck);
+            float base_v = (0.14f + 0.26f * tone) * (0.76f + 0.44f * speck);
             alb = rf3(base_v * (1.02f + 0.14f * warm), base_v * (0.98f + 0.06f * warm), base_v * (0.95f - 0.10f * warm));
             metal = 0.02f;
             rough = 0.78f - 0.14f * speck;
+            float depth_ao = r_clamp01((P.z - (tp.z_rest - 0.014f)) / 0.018f);
+            ao_obj = (0.35f + 0.65f * depth_ao) * r_robot_contact_ao(P, core_x, wheel_poses);
             (void)stone_r;
         } else if (tag == R_TAG_GRASS) {
             uint32_t b_id = payload >> 3;
             uint32_t seg = payload & 7U;
             float ht = ((float)seg + 0.5f) * 0.25f;
             float hv = r_hash1(b_id * 1597334677U);
-            alb = r_lerp3(rf3(0.06f, 0.14f, 0.03f), rf3(0.24f + 0.12f * hv, 0.42f + 0.10f * hv, 0.09f), ht);
+            alb = r_lerp3(rf3(0.030f, 0.082f, 0.015f), rf3(0.118f + 0.055f * hv, 0.240f + 0.068f * hv, 0.034f), ht);
             N = r_norm(rf3(0.2f * (hv - 0.5f), -0.35f, 0.90f));
             metal = 0.0f;
-            rough = 0.62f;
+            rough = 0.60f;
+            ao_obj = 0.52f + 0.48f * ht;
+            float sss = powf(fmaxf(r_dot(V, r_mul(L, -1.0f)), 0.0f), 3.0f) * ht;
+            sss_add = r_mul(rf3(0.28f, 0.48f, 0.08f), sss * 0.42f);
         }
 
-        float sh = r_shadow_pcf(cam, P, fmaxf(r_dot(N, L), 0.0f), sh_z);
-        col = r_shade_pbr(alb, metal, rough, N, V, L, sh);
+        float sh = r_shadow_pcf(cam, P, N, fmaxf(r_dot(N, L), 0.0f), px, py, sh_z);
+        col = r_add(r_shade_pbr(alb, metal, rough, clearcoat, ao_obj, bounce_col, N, V, L, sh), sss_add);
     } else {
-        float t_sky = r_clamp01(rd.z * 1.6f + 0.05f);
-        col = r_lerp3(sky_bot, sky_top, t_sky);
+        col = r_eval_sky(rd, L, tp.kind);
     }
 
     // Distance atmospheric horizon blend
-    float fog = 1.0f - expf(-0.085f * fmaxf(fog_dist - 1.4f, 0.0f));
-    col = r_lerp3(col, sky_bot, r_clamp01(fog));
+    float fog = 1.0f - expf(-0.080f * fmaxf(fog_dist - 1.5f, 0.0f));
+    col = r_lerp3(col, fog_col, r_clamp01(fog));
 
-    float3 srgb = r_aces_srgb(col);
+    out_hdr[pix * 3 + 0] = col.x;
+    out_hdr[pix * 3 + 1] = col.y;
+    out_hdr[pix * 3 + 2] = col.z;
+}
+
+// Pass 4: 2x2 linear HDR SSAA box resolve -> subtle vignette -> ACES filmic tonemap -> sRGB uint8
+__global__ void v2_ren_resolve_ssaa_kernel(
+    int out_w,
+    int out_h,
+    const float* __restrict__ ss_hdr,
+    unsigned char* __restrict__ out_rgb
+) {
+    int pix = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = out_w * out_h;
+    if (pix >= total) return;
+
+    int oy = pix / out_w;
+    int ox = pix - oy * out_w;
+    int sw = out_w * 2;
+    int y0 = oy * 2;
+    int x0 = ox * 2;
+    int i00 = (y0 * sw + x0) * 3;
+    int i10 = (y0 * sw + x0 + 1) * 3;
+    int i01 = ((y0 + 1) * sw + x0) * 3;
+    int i11 = ((y0 + 1) * sw + x0 + 1) * 3;
+    float3 c = rf3(
+        0.25f * (ss_hdr[i00 + 0] + ss_hdr[i10 + 0] + ss_hdr[i01 + 0] + ss_hdr[i11 + 0]),
+        0.25f * (ss_hdr[i00 + 1] + ss_hdr[i10 + 1] + ss_hdr[i01 + 1] + ss_hdr[i11 + 1]),
+        0.25f * (ss_hdr[i00 + 2] + ss_hdr[i10 + 2] + ss_hdr[i01 + 2] + ss_hdr[i11 + 2])
+    );
+
+    float u = ((float)ox + 0.5f) / (float)out_w - 0.5f;
+    float v = ((float)oy + 0.5f) / (float)out_h - 0.5f;
+    float vig = 1.0f - 0.14f * (u * u + v * v) * 2.0f;
+    c = r_mul(c, fmaxf(0.80f, vig));
+
+    float3 srgb = r_aces_srgb(c);
     out_rgb[pix * 3 + 0] = (unsigned char)min(255, max(0, (int)rintf(srgb.x * 255.0f)));
     out_rgb[pix * 3 + 1] = (unsigned char)min(255, max(0, (int)rintf(srgb.y * 255.0f)));
     out_rgb[pix * 3 + 2] = (unsigned char)min(255, max(0, (int)rintf(srgb.z * 255.0f)));

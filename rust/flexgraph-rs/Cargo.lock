@@ -472,6 +472,7 @@ dependencies = [
  "fg-math",
  "fg-sdf",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

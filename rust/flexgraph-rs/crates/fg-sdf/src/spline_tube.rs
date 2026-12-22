@@ -214,7 +214,6 @@ pub struct SplineTubeSdf {
     samples: Vec<SamplePoint>,
     bvh: Bvh,
     total_len: f64,
-    max_extent: f64,
 }
 
 impl SplineTubeSdf {
@@ -305,7 +304,6 @@ impl SplineTubeSdf {
             samples,
             bvh,
             total_len: arc_s.max(1e-9),
-            max_extent: max_cross,
         }
     }
 
@@ -488,13 +486,71 @@ impl SdfField for SplineTubeSdf {
         let axial = diff.dot(tangent);
 
         // For an open InteriorCavity pipe, points strictly beyond the open entry/exit mouths
-        // are in open free space (do not trap the robot with invisible end-caps!).
+        // transition continuously into free space (Lipschitz <= 1, zero end-cap trap).
         if self.wall_mode == TubeWallMode::InteriorCavity
             && ((u <= 1e-12 && axial < 0.0) || (u >= 1.0 - 1e-12 && axial > 0.0))
         {
+            let mouth_s = if axial < 0.0 { 0.0 } else { self.total_len };
+            let (r_base, _, _) = self.radius_profile.eval(mouth_s, self.total_len);
+            let (r_fun, _, _) = self.funnel.eval(mouth_s, self.total_len);
+            let radial = diff - tangent * axial;
+            let rho = radial.norm();
+            let e_rho = if rho > 1e-15 { radial / rho } else { bishop_u };
+            let axial_out = axial.abs();
+            let ax_dir = if axial < 0.0 { -tangent } else { tangent };
+            let (phi, normal) = match self.cross_section {
+                CrossSection::Circular => {
+                    let r_loc = (r_base + r_fun).max(1e-4);
+                    if rho < r_loc {
+                        let raw_r = r_loc - rho;
+                        let dist = axial_out.hypot(raw_r);
+                        let nrm = (ax_dir * axial_out - e_rho * raw_r) / dist.max(1e-15);
+                        (dist, nrm.normalized_or(ax_dir))
+                    } else {
+                        (axial_out, ax_dir)
+                    }
+                }
+                CrossSection::RoundedRect {
+                    half_width,
+                    half_height,
+                    corner_radius,
+                } => {
+                    let hw = (half_width + r_fun).max(1e-4);
+                    let hh = (half_height + r_fun).max(1e-4);
+                    let rc = corner_radius.clamp(0.0, hw.min(hh) - 1e-5);
+                    let bx = (hw - rc).max(1e-6);
+                    let by = (hh - rc).max(1e-6);
+                    let lx = diff.dot(bishop_u);
+                    let ly = diff.dot(bishop_v);
+                    let qx = lx.abs() - bx;
+                    let qy = ly.abs() - by;
+                    let ox = qx.max(0.0);
+                    let oy = qy.max(0.0);
+                    let out2 = ox * ox + oy * oy;
+                    let (d_rect, n2_x, n2_y) = if out2 > 0.0 {
+                        let out = out2.sqrt();
+                        let sx = if lx >= 0.0 { 1.0 } else { -1.0 };
+                        let sy = if ly >= 0.0 { 1.0 } else { -1.0 };
+                        (out - rc, sx * ox / out, sy * oy / out)
+                    } else if qx >= qy {
+                        (qx - rc, if lx >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+                    } else {
+                        (qy - rc, 0.0, if ly >= 0.0 { 1.0 } else { -1.0 })
+                    };
+                    if d_rect < 0.0 {
+                        let raw_r = -d_rect;
+                        let n_out_3d = bishop_u * n2_x + bishop_v * n2_y;
+                        let dist = axial_out.hypot(raw_r);
+                        let nrm = (ax_dir * axial_out - n_out_3d * raw_r) / dist.max(1e-15);
+                        (dist, nrm.normalized_or(ax_dir))
+                    } else {
+                        (axial_out, ax_dir)
+                    }
+                }
+            };
             return SdfQuery {
-                phi: axial.abs() + self.max_extent,
-                normal: if axial < 0.0 { -tangent } else { tangent },
+                phi,
+                normal,
                 arc_s: if axial < 0.0 {
                     axial
                 } else {

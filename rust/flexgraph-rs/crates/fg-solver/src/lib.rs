@@ -38,10 +38,17 @@ pub mod featherstone;
 pub mod fluid_dfsph;
 pub mod fused_gpu_core;
 pub mod gpu_wave_engines;
+pub mod implicit_mpm;
 pub mod integrator;
+pub mod kamino;
 pub mod kernels;
 pub mod mpm_materials;
 pub mod muscle;
+pub mod newton_arch;
+pub mod newton_diff;
+pub mod newton_gpu_coupled;
+pub mod newton_gpu_v4;
+pub mod newton_serpworm_v2;
 pub mod nvrtc_driver;
 pub mod raycast_sensors;
 pub mod rom;
@@ -58,6 +65,7 @@ pub mod v2_policy_gpu;
 pub mod v2_renderer;
 pub mod v2_telemetry_gpu;
 pub mod vbd_tet;
+pub mod vbd_unified;
 pub mod world;
 
 pub use actuation::{
@@ -103,10 +111,44 @@ pub use gpu_wave_engines::{
     RustCosseratRodGpu, RustCudaPipeline, RustDeformableTerrainGpu, RustVbdTetGpu, SdfWorldBuf,
     WAVE_CCD_TOI_SRC, WAVE_COSSERAT_MEGA_SRC, WAVE_TERRAMECH_SRC, WAVE_VBD_MEGA_SRC,
 };
+pub use implicit_mpm::{
+    ImplicitMpmConfig, ImplicitMpmSolverRs, RustImplicitMpmGpu, NEWTON_IMPLICIT_MPM_SRC,
+};
 pub use integrator::{
     generalized_alpha_params, BeamFactorKind, ContactBackend, EnergyMomentumReport,
     FactoredBipartiteSystem, IntegratorKind, SolverConfig, SolverError, StepDiagnostics,
     WorldState,
+};
+pub use kamino::{KaminoConfig, KaminoSolverRs};
+pub use newton_arch::{
+    make_vec6, vec6_lin_ang, CoupledMultiSolver, HeterogeneousWorldRunner, NewtonBodySpec,
+    NewtonCableSpec, NewtonControl, NewtonJointKind, NewtonJointSpec, NewtonModel,
+    NewtonModelBuilder, NewtonMpmCloudSpec, NewtonState, NewtonStepStats, PhysicsSolver,
+    MAX_NEWTON_BODIES, MAX_NEWTON_PARTICLES,
+};
+pub use newton_diff::{
+    compute_newton_trajectory_grad, get_newton_param, kamino_active_set_adjoint_vjp,
+    kamino_active_set_ift_grad, rollout_newton, rollout_newton_series_loss, set_newton_param,
+    KaminoIftGradResult, NewtonDiffParam, NewtonKaminoVjpResult, NewtonSeriesLoss,
+    NewtonSolverSpec, NewtonSysIdConfig, NewtonSysIdOptimizer, NewtonSysIdResult,
+    NewtonTrajectoryLoss,
+};
+pub use newton_gpu_coupled::{
+    run_newton_gpu_benchmark, run_newton_gpu_full_benchmark, GpuColliderShape, GpuKaminoBodySpec,
+    GpuKaminoJointKind, GpuKaminoJointSpec, GpuKaminoStepConfig, GpuTerrainMode,
+    NewtonGpuBenchReport, NewtonGpuFullBenchReport, RustNewtonGpuKaminoBatch,
+    RustNewtonGpuMpmCoupled, RustNewtonGpuMpmGeneral, RustNewtonGpuVbdGraph,
+    NEWTON_KAMINO_GPU_SRC,
+};
+pub use newton_gpu_v4::{
+    run_newton_gpu_v4_benchmark, GpuCableAttachment, GpuMpmBodyLink, NewtonGpuV4Report,
+    RustNewtonGpuClosedLoop, RustNewtonGpuSparseMpm, NEWTON_GPU_BRIDGE_SRC,
+    NEWTON_SPARSE_MPM_SRC,
+};
+pub use newton_serpworm_v2::{
+    build_serpworm_v2_newton_model, run_serpworm_v2_hetero_batch, NewtonSerpWormV2Config,
+    NewtonSerpWormV2Rig, NewtonV2BatchEnv, NewtonV2StepTelemetry, NewtonV2TerrainPreset,
+    NewtonV2TopoSummary,
 };
 pub use mpm_materials::{
     alpha_dp_from_friction_deg, cohesion_pa_to_hencky, cuda_mpm_stress_return_source,
@@ -181,4 +223,7 @@ pub use v2_policy_gpu::GpuV2PolicyRunner;
 pub use v2_renderer::{write_rgb_png, V2CudaRenderer, V2RenderConfig, V2RenderFrameInput};
 pub use v2_telemetry_gpu::TerrainTelemetryGpu;
 pub use vbd_tet::{solve_sym3x3_ldlt, VbdTetConfig, VbdTetMesh, VbdTetSolverRs};
+pub use vbd_unified::{
+    RustVbdCableGpu, VbdCableConfig, VbdUnifiedSolverRs, VBD_CABLE_CUDA_SRC,
+};
 pub use world::FlexGraphWorld;

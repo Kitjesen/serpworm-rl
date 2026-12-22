@@ -922,7 +922,13 @@ impl CudaDeviceBuf {
             (self.api.cu_memcpy_htod)(self.ptr, src.as_ptr().cast::<c_void>(), nbytes)
         };
         if rc != 0 {
-            Err(format!("cuMemcpyHtoD_v2 failed with CUDA error {rc}"))
+            return Err(format!("cuMemcpyHtoD_v2 failed with CUDA error {rc}"));
+        }
+        let sync_rc = unsafe { (self.api.cu_stream_synchronize)(ptr::null_mut()) };
+        if sync_rc != 0 {
+            Err(format!(
+                "cuStreamSynchronize failed after cuMemcpyHtoD_v2 with CUDA error {sync_rc}"
+            ))
         } else {
             Ok(())
         }
@@ -1020,7 +1026,13 @@ impl CudaDeviceBuf {
         }
         let rc = unsafe { (self.api.cu_memcpy_dtod)(self.ptr, src.ptr, bytes) };
         if rc != 0 {
-            Err(format!("cuMemcpyDtoD_v2 failed with CUDA error {rc}"))
+            return Err(format!("cuMemcpyDtoD_v2 failed with CUDA error {rc}"));
+        }
+        let sync_rc = unsafe { (self.api.cu_stream_synchronize)(ptr::null_mut()) };
+        if sync_rc != 0 {
+            Err(format!(
+                "cuStreamSynchronize failed after cuMemcpyDtoD_v2 with CUDA error {sync_rc}"
+            ))
         } else {
             Ok(())
         }
@@ -1523,6 +1535,12 @@ impl NvrtcCudaRuntime {
         if bytes > 0 {
             unsafe {
                 buf.zero_async(ptr::null_mut())?;
+            }
+            let sync_rc = unsafe { (self.cuda.cu_stream_synchronize)(ptr::null_mut()) };
+            if sync_rc != 0 {
+                return Err(format!(
+                    "cuStreamSynchronize failed after alloc_zeros with CUDA error {sync_rc}"
+                ));
             }
         }
         Ok(buf)

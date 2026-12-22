@@ -78,11 +78,11 @@ V2_TERRAIN_LABELS_ZH: dict[str, str] = {
 # Unified with V2_TERRAIN_ANISO_MU (integrated_head_v2.py) and Rust v2_coupled_gpu.rs:
 # wheel_rolling = C_rr_tire (T_0 clutch drag added inside ARPC separately); ALL mu_lat_ratio >= 1.0.
 V2_TERRAIN_PROFILES: dict[str, tuple[float, ...]] = {
-    'sand':   (0.035, 1.6e4, 4.20, 180.0, 1.05, 0.88, 0.0015, 14.0, 10.0),
-    'soil':   (0.070, 2.0e4, 3.60, 650.0, 1.15, 0.92, 0.0020, 11.0, 12.0),
-    'mud':    (0.120, 9.0e3, 4.60, 420.0, 1.05, 0.58, 0.0022,  9.0, 11.0),
-    'gravel': (0.095, 3.8e4, 1.80,  60.0, 1.10, 0.80, 0.0075, 30.0, 26.0),
-    'grass':  (0.025, 2.8e4, 1.15, 260.0, 1.10, 0.95, 0.0016, 12.0, 12.0),
+    'sand':   (0.065, 1.6e4, 4.00, 180.0, 1.05, 0.68, 0.0015, 14.0, 10.0),
+    'soil':   (0.085, 1.9e4, 3.60, 620.0, 1.12, 0.74, 0.0020, 11.0, 12.0),
+    'mud':    (0.115, 9.5e3, 4.40, 420.0, 1.05, 0.56, 0.0022,  9.0, 11.0),
+    'gravel': (0.115, 3.5e4, 1.80,  70.0, 1.10, 0.66, 0.0065, 30.0, 26.0),
+    'grass':  (0.028, 2.8e4, 1.15, 260.0, 1.10, 0.94, 0.0016, 12.0, 12.0),
 }
 
 # Exact left<->right tendon swap indices within 12 tendons (6 segments x [L, R])
@@ -962,9 +962,15 @@ class V2MultiTerrainRLEnv:
         if self.domain_rand and alpha > 0.0:
             jitter = 1.0 + (0.12 * alpha) * (2.0 * torch.rand((self.n, 9), generator=self.rng, device=self.device, dtype=self.dtype) - 1.0)
             if self.dr_mode == 'full':
-                wr_lo = 1.0 + (0.85 - 1.0) * alpha
+                wr_lo = 1.0 + (0.80 - 1.0) * alpha
                 wr_hi = 1.0 + (1.45 - 1.0) * alpha
                 jitter[:, 0] = self._rand_u((self.n,), wr_lo, wr_hi)
+                ml_lo = 1.0 + (0.55 - 1.0) * alpha
+                ml_hi = 1.0 + (1.12 - 1.0) * alpha
+                jitter[:, 4] = self._rand_u((self.n,), ml_lo, ml_hi)
+                mu_lo = 1.0 + (0.80 - 1.0) * alpha
+                mu_hi = 1.0 + (1.15 - 1.0) * alpha
+                jitter[:, 5] = self._rand_u((self.n,), mu_lo, mu_hi)
             self.dr_terr_scale.copy_(torch.where(m2, jitter, self.dr_terr_scale))
             if self.dr_mode == 'full':
                 lo_m, hi_m = self.dr_cfg.mass_scale_range
@@ -1482,7 +1488,7 @@ class V2MultiTerrainRLEnv:
                 torch.ones_like(vx_eff),
             )
             r_vx = (
-                turn_comp * (3.20 * vx_gauss + 0.50 * (vx_eff / vx_cmd.clamp_min(0.06)).clamp(-0.5, 1.0))
+                turn_comp * (3.20 * vx_gauss + 1.20 * (vx_eff / vx_cmd.clamp_min(0.06)).clamp(-0.5, 1.0))
                 - 8.0 * vx_err.abs().clamp_max(0.25)
                 - 10.0 * vx_over.clamp_max(0.20)
             )
@@ -1511,20 +1517,35 @@ class V2MultiTerrainRLEnv:
             vx_for_cot = torch.minimum(vx_eff, vx_cmd).clamp_min(0.04)
             cot_inst = (power_w / (self.env_weight_n * vx_for_cot)).clamp(0.0, 12.0)
             p_clamped = power_w.clamp(0.0, 45.0)
+            cot_gate = ((vx_eff - 0.035) / 0.065).clamp(0.0, 1.0)
             r_cot = torch.where(
                 is_stop,
                 -0.020 * p_clamped,
-                -0.30 * cot_inst - 0.010 * p_clamped,
+                -0.22 * cot_gate * cot_inst - (0.001 + 0.005 * cot_gate) * p_clamped,
             )
             r_slip = torch.where(is_stop, torch.zeros_like(slip_ratio), -0.35 * slip_ratio)
-            sat_ex = ((a_eff.abs() - 0.78) / 0.22).clamp_min(0.0)
+            ten_act = a_eff[:, :12]
+            ten_slack_pen = (0.14 - ten_act.mean(dim=-1)).clamp_min(0.0).square()
+            ten_mod_bonus = torch.where(
+                vx_cmd > 0.05,
+                ten_act.std(dim=-1).clamp_max(0.45),
+                torch.zeros_like(vx_cmd),
+            )
+            r_syn = torch.where(
+                is_stop,
+                torch.zeros_like(vx_eff),
+                -0.65 * ten_slack_pen + 0.35 * ten_mod_bonus,
+            )
+            sat_ex = ((a_eff.abs() - 0.85) / 0.15).clamp_min(0.0)
             sat_pen = sat_ex.square().mean(dim=-1) + 0.35 * sat_ex.square().max(dim=-1).values
+            min_up_z = R_h[:, :, 2, 2].min(dim=-1).values
             r_reg = (
                 -0.14 * act_delta_sq
-                - 1.60 * sat_pen
-                - 0.60 * (1.0 - up_z).clamp_min(0.0)
+                - 1.20 * sat_pen
+                - 2.80 * (1.0 - up_z).clamp_min(0.0)
+                - 0.80 * (1.0 - min_up_z).clamp_min(0.0)
             )
-            reward = (0.25 * (r_task + r_vy + r_cot + r_slip + r_reg + 0.20)).float()
+            reward = (0.25 * (r_task + r_vy + r_cot + r_slip + r_syn + r_reg + 0.20)).float()
         elif self.reward_mode == 'min_cot':
             cot_inst = (power_w / (self.env_weight_n * vx_fwd.clamp_min(0.05))).clamp(0.0, 12.0)
             cot_pen = torch.where(vx_fwd > 0.03, cot_inst, torch.full_like(cot_inst, 6.0))
@@ -1698,6 +1719,7 @@ class V2RLTrainConfig:
     vx_max_m_s: float = 0.25
     wz_max_rad_s: float = 0.32
     track_ramp_rollouts: int = 25
+    bc_warmup_steps: int = 0
 
 
 def _policy_action(model: nn.Module, obs: torch.Tensor, hm: torch.Tensor | None = None) -> torch.Tensor:
@@ -2490,6 +2512,180 @@ def evaluate_v2_4terrains(
     return out_eval
 
 
+def _pretrain_v2_tracking_cpg_bc(
+    model: ProprioceptiveEstimatorActorCritic,
+    env: V2MultiTerrainRLEnv,
+    cfg: V2RLTrainConfig,
+    obs_p_t: torch.Tensor,
+    obs_s_t: torch.Tensor,
+    priv_s_t: torch.Tensor,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Closed-loop behavioral cloning warm-start on a command-conditioned +seg CPG teacher."""
+    dev = env.device
+    t_bc = int(cfg.bc_warmup_steps)
+    n_env = int(cfg.envs)
+    t_start = time.perf_counter()
+
+    env.set_dr_scale(0.5 if cfg.dr_mode == 'full' else 0.0)
+    env.set_track_ramp(1.0)
+    obs, priv, est_tgt = env.reset()
+
+    bc_obs = torch.empty((t_bc, n_env, env.history_len, env.frame_size), device=dev, dtype=torch.float32)
+    bc_priv = torch.empty((t_bc, n_env, env.privileged_size), device=dev, dtype=torch.float32)
+    bc_est = torch.empty((t_bc, n_env, env.est_size), device=dev, dtype=torch.float32)
+    bc_act = torch.empty((t_bc, n_env, env.action_size), device=dev, dtype=torch.float32)
+    bc_rew = torch.empty((t_bc, n_env), device=dev, dtype=torch.float32)
+    bc_done = torch.empty((t_bc, n_env), device=dev, dtype=torch.float32)
+
+    phi = torch.zeros(n_env, device=dev, dtype=env.dtype)
+    seg_phases = torch.arange(6, device=dev, dtype=env.dtype) * (math.pi / 3.0)
+    yaw_phases = torch.arange(5, device=dev, dtype=env.dtype) * (2.0 * math.pi / 5.0)
+    yaw_amp_rad = math.radians(24.0)
+    inv_delta = 1.0 / max(float(env.delta_step_scale), 1e-4)
+
+    with torch.no_grad():
+        for t in range(t_bc):
+            vx_cmd = env.cmd[:, 0]
+            wz_cmd = env.cmd[:, 1]
+            is_stop = env.cmd[:, 2] > 0.5
+            v_ratio = (vx_cmd / 0.16).clamp(0.35, 1.25)
+            freq_hz = 1.10 + 1.00 * v_ratio
+            amp_s = (vx_cmd / 0.16).clamp(0.45, 1.05)
+            dphi = (2.0 * math.pi * env.policy_dt) * torch.where(is_stop, torch.zeros_like(freq_hz), freq_hz)
+            phi = phi + dphi
+
+            u_des = torch.zeros((n_env, env.action_size), device=dev, dtype=env.dtype)
+            deg_s = 90.0 + amp_s[:, None] * (28.0 + 32.0 * torch.sin(phi[:, None] + seg_phases[None, :]))
+            u_t = ((deg_s - 90.0) / 64.0).clamp(-0.92, 0.92)
+            u_des[:, 0:12:2] = u_t
+            u_des[:, 1:12:2] = u_t
+
+            y_rad = (
+                amp_s[:, None] * yaw_amp_rad * torch.sin(phi[:, None] + yaw_phases[None, :])
+                + 1.15 * wz_cmd[:, None]
+            )
+            u_des[:, 12:17] = (y_rad / env.yaw_span).clamp(-0.92, 0.92)
+            u_des = torch.where(is_stop[:, None], torch.zeros_like(u_des), u_des)
+
+            a_tgt = ((u_des - env.prev_action) * inv_delta).clamp(-0.92, 0.92).float()
+            noise_a = torch.where(is_stop[:, None], torch.zeros_like(a_tgt), 0.05 * torch.randn_like(a_tgt))
+            a_exec = (a_tgt + noise_a).clamp(-0.98, 0.98)
+
+            obs_last = obs[:, -1, :]
+            m_obs_last = obs_last.index_select(-1, obs_p_t) * obs_s_t
+            m_priv_cur = priv * priv_s_t
+            model.obs_norm.update(torch.cat((obs_last, m_obs_last), dim=0))
+            model.priv_norm.update(torch.cat((priv, m_priv_cur), dim=0))
+
+            bc_obs[t].copy_(obs)
+            bc_priv[t].copy_(priv)
+            bc_est[t].copy_(est_tgt)
+            bc_act[t].copy_(a_tgt)
+
+            obs, priv, est_tgt, rew, term, trunc, _ = env.step(a_exec)
+            done_b = term | trunc
+            bc_rew[t].copy_(rew)
+            bc_done[t].copy_(done_b.float())
+            phi = torch.where(done_b, torch.zeros_like(phi), phi)
+
+    gamma = float(cfg.gamma)
+    bc_ret = torch.empty_like(bc_rew)
+    running = (bc_rew[-1] / max(1.0 - gamma, 1e-4)).clamp(-15.0, 35.0)
+    for t in range(t_bc - 1, -1, -1):
+        running = bc_rew[t] + gamma * (1.0 - bc_done[t]) * running
+        bc_ret[t].copy_(running)
+
+    f_obs = bc_obs.reshape(-1, env.history_len, env.frame_size)
+    f_priv = bc_priv.reshape(-1, env.privileged_size)
+    f_est = bc_est.reshape(-1, env.est_size)
+    f_act = bc_act.reshape(-1, env.action_size)
+    f_ret = bc_ret.reshape(-1)
+    m_obs, m_priv, m_est, m_act = mirror_v2_batch(f_obs, f_priv, f_est, f_act)
+
+    all_obs = torch.cat((f_obs, m_obs), dim=0)
+    all_priv = torch.cat((f_priv, m_priv), dim=0)
+    all_est = torch.cat((f_est, m_est), dim=0)
+    all_act = torch.cat((f_act, m_act), dim=0)
+    all_ret = torch.cat((f_ret, f_ret), dim=0)
+
+    bc_epochs = 30
+    bc_mb = 2048
+    m_tot = int(all_obs.shape[0])
+    bc_opt = torch.optim.Adam(model.parameters(), lr=1.0e-3, eps=1e-5, fused=(dev.type == 'cuda'))
+    bc_sched = torch.optim.lr_scheduler.CosineAnnealingLR(bc_opt, T_max=bc_epochs, eta_min=1.0e-4)
+    model.train()
+    last_l_act = 0.0
+    last_l_est = 0.0
+    for _ in range(bc_epochs):
+        perm = torch.randperm(m_tot, device=dev)
+        acc_act = 0.0
+        acc_est = 0.0
+        n_b = 0
+        for s0 in range(0, m_tot, bc_mb):
+            idx = perm[s0 : s0 + bc_mb]
+            with torch.amp.autocast('cuda', dtype=torch.bfloat16):
+                act_p, est_p = model.action_with_estimate(all_obs[idx])
+                val_p = model.value(all_obs[idx], all_priv[idx])
+                l_act = F.mse_loss(act_p, all_act[idx])
+                l_est = F.mse_loss(est_p, all_est[idx])
+                l_val = F.huber_loss(val_p, all_ret[idx], delta=5.0)
+                loss = l_act + 1.5 * l_est + 0.10 * l_val
+            bc_opt.zero_grad(set_to_none=True)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            bc_opt.step()
+            acc_act += float(l_act.detach().item())
+            acc_est += float(l_est.detach().item())
+            n_b += 1
+        bc_sched.step()
+        last_l_act = acc_act / max(n_b, 1)
+        last_l_est = acc_est / max(n_b, 1)
+
+    model.logstd.data.fill_(math.log(0.26))
+    wall_s = time.perf_counter() - t_start
+    torch.save(
+        {
+            'model_state_dict': model.state_dict(),
+            'rollout': 0,
+            'bc_warmup_steps': t_bc,
+            'bc_loss_act': last_l_act,
+            'bc_loss_est': last_l_est,
+            'frame_size': env.frame_size,
+            'history_len': env.history_len,
+            'privileged_size': env.privileged_size,
+            'est_size': env.est_size,
+            'action_size': env.action_size,
+            'mean_bound': cfg.mean_bound,
+            'policy_dt_s': env.policy_dt,
+            'action_mode': env.action_mode,
+            'delta_step_scale': env.delta_step_scale,
+            'yaw_action_limit_deg': float(cfg.yaw_action_limit_deg),
+            'servo_filter_tau_s': float(env.hw.servo_filter_tau_s),
+            'servo_slew_rad_s': float(env.hw.servo_slew_rad_s),
+            'yaw_filter_tau_s': float(env.hw.yaw_filter_tau_s),
+            'yaw_slew_rad_s': float(env.hw.yaw_slew_rad_s),
+            'reward_mode': str(cfg.reward_mode),
+            'rigid_only': bool(cfg.rigid_only),
+            'terrain_names': list(env.terrain_names),
+            'dr_mode': str(cfg.dr_mode),
+            'heterogeneous_train': bool(cfg.heterogeneous_train),
+            'segmented_est': bool(cfg.segmented_est),
+            'physics_backend': str(cfg.physics_backend),
+            'use_lidar': False,
+            'compound_obstacles': bool(cfg.compound_obstacles),
+            'modality_mode': str(cfg.modality_mode),
+            'lidar_grid_shape': list(env.lidar_grid_shape),
+            'tracking_mode': bool(cfg.tracking_mode),
+            'vx_max_m_s': float(cfg.vx_max_m_s),
+            'wz_max_rad_s': float(cfg.wz_max_rad_s),
+        },
+        out_dir / 'bc_init.pt',
+    )
+    print(f'[BC Warmup] loss_act={last_l_act:.5f} loss_est={last_l_est:.5f} wall_s={wall_s:.1f}s', flush=True)
+    return {'loss_act': round(last_l_act, 6), 'loss_est': round(last_l_est, 6), 'wall_s': round(wall_s, 1)}
+
+
 def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
     out_dir = Path(cfg.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2573,6 +2769,128 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
         model.logstd.data.clamp_min_(math.log(0.32))
         print(f'[InitWeights] Warm-started from {cfg.init_weights} (logstd >= log(0.32))', flush=True)
 
+    obs_p_t, obs_s_t, priv_s_t, _, _, _ = _get_v2_mirror_tables(
+        dev,
+        n_terrains=env.n_terrains,
+        est_size=env.est_size,
+        extra_priv=10 if env.est_size == 11 else 0,
+        frame_size=env.frame_size,
+    )
+    obs_s_t = obs_s_t.to(dtype=torch.float32)
+    priv_s_t = priv_s_t.to(dtype=torch.float32)
+
+    if (
+        int(cfg.bc_warmup_steps) > 0
+        and cfg.tracking_mode
+        and (not use_lidar)
+        and (not cfg.resume)
+        and (not cfg.init_weights)
+        and isinstance(model, ProprioceptiveEstimatorActorCritic)
+    ):
+        bc_stats = _pretrain_v2_tracking_cpg_bc(model, env, cfg, obs_p_t, obs_s_t, priv_s_t, out_dir)
+        if cmd_eval_cache is None:
+            cmd_eval_cache = V2MultiTerrainRLEnv(
+                n=len(t_names) * 5, device=dev, episode_seconds=12.0,
+                yaw_action_limit_deg=cfg.yaw_action_limit_deg,
+                reward_mode=cfg.reward_mode, terrain_names=t_names,
+                domain_rand=False, dr_mode='none',
+                segmented_est=bool(cfg.segmented_est),
+                physics_backend='gpu_core', use_lidar=use_lidar,
+                tracking_mode=True, vx_max_m_s=float(cfg.vx_max_m_s),
+                wz_max_rad_s=float(cfg.wz_max_rad_s),
+                noise=False, seed=101,
+            )
+        if path_eval_cache is None:
+            path_eval_cache = V2MultiTerrainRLEnv(
+                n=3 + len(t_names), device=dev, episode_seconds=26.0,
+                yaw_action_limit_deg=cfg.yaw_action_limit_deg,
+                reward_mode=cfg.reward_mode, terrain_names=t_names,
+                domain_rand=False, dr_mode='none',
+                segmented_est=bool(cfg.segmented_est),
+                physics_backend='gpu_core', use_lidar=use_lidar,
+                tracking_mode=True, vx_max_m_s=float(cfg.vx_max_m_s),
+                wz_max_rad_s=float(cfg.wz_max_rad_s),
+                noise=False, seed=102,
+            )
+        ev_bc = evaluate_v2_tracking_and_paths(
+            model, device=dev, terrain_names=t_names,
+            yaw_action_limit_deg=cfg.yaw_action_limit_deg,
+            vx_max_m_s=float(cfg.vx_max_m_s),
+            wz_max_rad_s=float(cfg.wz_max_rad_s),
+            physics_backend='gpu_core',
+            cmd_eval_env=cmd_eval_cache,
+            path_eval_env=path_eval_cache,
+        )
+        cmd_s = ev_bc['cmd_tracking']
+        path_s = ev_bc['path_tracking']
+        turn_sep = float(cmd_s['turn_left_wz']) - float(cmd_s['turn_right_wz'])
+        score_bc = (
+            float(path_s['mean_progress_pct'])
+            - 3.5 * float(cmd_s['vx_mae_cm_s'])
+            - 60.0 * float(cmd_s['wz_mae_rad_s'])
+            - 2.0 * float(cmd_s['stop_vx_cm_s'])
+            - 1.5 * float(path_s['mean_cte_cm'])
+            - 8.0 * max(0.0, float(cmd_s['mean_cot']) - 0.8)
+        )
+        if turn_sep < 0.08:
+            score_bc -= 50.0
+        print(
+            f"[BC Eval] vxMAE={cmd_s['vx_mae_cm_s']:.2f} wzMAE={cmd_s['wz_mae_rad_s']:.3f} "
+            f"L/R=({cmd_s['turn_left_wz']:+.2f},{cmd_s['turn_right_wz']:+.2f}) "
+            f"stop={cmd_s['stop_vx_cm_s']:.2f} CoT={cmd_s['mean_cot']:.2f} "
+            f"sat={cmd_s['sat_pct']:.1f}%(T{cmd_s['sat_ten_pct']:.0f}/Y{cmd_s['sat_yaw_pct']:.0f}) | "
+            f"Path prog={path_s['mean_progress_pct']:.1f}% cte={path_s['mean_cte_cm']:.2f}cm "
+            f"(score={score_bc:6.2f})",
+            flush=True,
+        )
+        history_log.append({
+            'rollout': 0,
+            'bc_stats': bc_stats,
+            'score': round(score_bc, 3),
+            'eval': ev_bc,
+        })
+        if score_bc >= best_score:
+            best_score = score_bc
+            torch.save(
+                {
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': opt.state_dict(),
+                    'rollout': 0,
+                    'best_score': best_score,
+                    'eval': ev_bc,
+                    'frame_size': env.frame_size,
+                    'history_len': env.history_len,
+                    'privileged_size': env.privileged_size,
+                    'est_size': env.est_size,
+                    'action_size': env.action_size,
+                    'mean_bound': cfg.mean_bound,
+                    'policy_dt_s': env.policy_dt,
+                    'action_mode': env.action_mode,
+                    'delta_step_scale': env.delta_step_scale,
+                    'yaw_action_limit_deg': float(cfg.yaw_action_limit_deg),
+                    'servo_filter_tau_s': float(env.hw.servo_filter_tau_s),
+                    'servo_slew_rad_s': float(env.hw.servo_slew_rad_s),
+                    'yaw_filter_tau_s': float(env.hw.yaw_filter_tau_s),
+                    'yaw_slew_rad_s': float(env.hw.yaw_slew_rad_s),
+                    'reward_mode': str(cfg.reward_mode),
+                    'rigid_only': bool(cfg.rigid_only),
+                    'terrain_names': list(t_names),
+                    'dr_mode': str(cfg.dr_mode),
+                    'heterogeneous_train': bool(cfg.heterogeneous_train),
+                    'segmented_est': bool(cfg.segmented_est),
+                    'physics_backend': str(cfg.physics_backend),
+                    'use_lidar': use_lidar,
+                    'compound_obstacles': bool(cfg.compound_obstacles),
+                    'modality_mode': str(cfg.modality_mode),
+                    'lidar_grid_shape': list(env.lidar_grid_shape),
+                    'tracking_mode': bool(cfg.tracking_mode),
+                    'vx_max_m_s': float(cfg.vx_max_m_s),
+                    'wz_max_rad_s': float(cfg.wz_max_rad_s),
+                },
+                out_dir / 'best.pt',
+            )
+        write_json(prog_path, {'best_score': best_score, 'best_mean_vx_cm_s': float(cmd_s['vx_mae_cm_s']), 'history': history_log})
+
     obs, priv, est_tgt = env.reset()
     hmap = env.get_heightmap() if use_lidar else None
     t0 = time.perf_counter()
@@ -2594,13 +2912,6 @@ def train_v2_multiterrain_rl(cfg: V2RLTrainConfig) -> dict[str, Any]:
     b_term = torch.empty((T, N), device=dev, dtype=torch.bool)
     b_trunc = torch.empty((T, N), device=dev, dtype=torch.bool)
 
-    obs_p_t, obs_s_t, priv_s_t, _, _, _ = _get_v2_mirror_tables(
-        dev,
-        n_terrains=env.n_terrains,
-        est_size=env.est_size,
-        extra_priv=10 if env.est_size == 11 else 0,
-        frame_size=env.frame_size,
-    )
     obs_s_t = obs_s_t.to(dtype=obs.dtype)
     priv_s_t = priv_s_t.to(dtype=priv.dtype)
 
@@ -2937,6 +3248,7 @@ def main() -> None:
     ap.add_argument('--vx-max-m-s', type=float, default=0.25)
     ap.add_argument('--wz-max-rad-s', type=float, default=0.32)
     ap.add_argument('--track-ramp-rollouts', type=int, default=25)
+    ap.add_argument('--bc-warmup-steps', type=int, default=0)
     ap.add_argument('--eval-every', type=int, default=20)
     args = ap.parse_args()
     cfg = V2RLTrainConfig(
@@ -2964,6 +3276,7 @@ def main() -> None:
         vx_max_m_s=float(args.vx_max_m_s),
         wz_max_rad_s=float(args.wz_max_rad_s),
         track_ramp_rollouts=int(args.track_ramp_rollouts),
+        bc_warmup_steps=int(args.bc_warmup_steps),
     )
     train_v2_multiterrain_rl(cfg)
 

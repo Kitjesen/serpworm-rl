@@ -209,7 +209,7 @@ impl TerrainTelemetryGpu {
         let (y0, y1) = y_range;
         let dx_h = (x1 - x0) / (self.nx as f64);
         let dy_h = (y1 - y0) / (self.ny as f64);
-        let r_grain = (0.75 * mpm_dx).max(0.90 * dx_h.max(dy_h));
+        let r_grain = (0.68 * mpm_dx).max(1.15 * dx_h.max(dy_h));
 
         let mut np_i = n_particles as i32;
         let mut p_x = d_x_ptr;

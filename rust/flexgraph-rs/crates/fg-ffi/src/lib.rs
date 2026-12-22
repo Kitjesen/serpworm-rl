@@ -30,6 +30,8 @@ mod wave_gpu_abi;
 pub use wave_gpu_abi::*;
 mod core_v4_abi;
 pub use core_v4_abi::*;
+mod newton_v5_abi;
+pub use newton_v5_abi::*;
 
 use fg_contact::{ArpcSiteState, LcpSolverConfig, LcpSolverMethod};
 use fg_ir::schema::GraphRomSpec;

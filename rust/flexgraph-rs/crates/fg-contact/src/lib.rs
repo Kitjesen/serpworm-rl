@@ -34,6 +34,7 @@ pub mod filter;
 pub mod ipc;
 pub mod lcp;
 pub mod narrowphase;
+pub mod pipeline;
 pub mod spd;
 pub mod tight_inclusion;
 
@@ -79,6 +80,10 @@ pub use lcp::{
 pub use narrowphase::{
     detect_manifolds_batch, detect_pair_manifold, NpContactManifold, NpContactPoint, NpPairResult,
     NpQueryPair, NpShape, NP_MAX_MANIFOLD_POINTS,
+};
+pub use pipeline::{
+    CollisionPipeline, ContactPointRs, ContactsBuffer, PipelineCollider, PipelineMaterial,
+    PipelineSdfCollider, PipelineSdfSpec,
 };
 pub use spd::{project_spd_n, sym_eigen_n};
 

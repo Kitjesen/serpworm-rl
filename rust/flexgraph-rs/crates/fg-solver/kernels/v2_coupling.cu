@@ -523,6 +523,7 @@ __device__ __forceinline__ void v2_floor_pt_accum(
     const double* __restrict__ pv,
     double z_floor,
     double weight,
+    double mu_iso,
     double& fx, double& fy, double& fz,
     double& tx, double& ty, double& tz
 ) {
@@ -537,9 +538,58 @@ __device__ __forceinline__ void v2_floor_pt_accum(
     double fn = fmax(5000.0 * pen - 40.0 * vz, 0.0);
     if (fn <= 0.0) return;
     double vh = sqrt(vx * vx + vy * vy);
-    double scale_t = fmin(20.0, (0.35 * fn) / fmax(vh, 1e-6));
+    double scale_t = fmin(20.0, (mu_iso * fn) / fmax(vh, 1e-6));
     double pfx = weight * (-scale_t * vx);
     double pfy = weight * (-scale_t * vy);
+    double pfz = weight * fn;
+    fx += pfx;
+    fy += pfy;
+    fz += pfz;
+    tx += ry * pfz - rz * pfy;
+    ty += rz * pfx - rx * pfz;
+    tz += rx * pfy - ry * pfx;
+}
+
+__device__ __forceinline__ void v2_floor_wheel_pt_accum(
+    double pt_x, double pt_y, double pt_z,
+    const double* __restrict__ px,
+    const double* __restrict__ pv,
+    const double R[9],
+    double z_floor,
+    double weight,
+    double& fx, double& fy, double& fz,
+    double& tx, double& ty, double& tz
+) {
+    double pen = z_floor - pt_z;
+    if (pen <= 0.0) return;
+    double rx = pt_x - px[0];
+    double ry = pt_y - px[1];
+    double rz = pt_z - px[2];
+    double vx = pv[0] + (pv[4] * rz - pv[5] * ry);
+    double vy = pv[1] + (pv[5] * rx - pv[3] * rz);
+    double vz = pv[2] + (pv[3] * ry - pv[4] * rx);
+    double fn = fmax(5000.0 * pen - 40.0 * vz, 0.0);
+    if (fn <= 0.0) return;
+    double un = hypot(R[0], R[3]);
+    double ux = (un > 1e-9) ? (R[0] / un) : 1.0;
+    double uy = (un > 1e-9) ? (R[3] / un) : 0.0;
+    double lx = -uy;
+    double ly = ux;
+    double v_x = vx * ux + vy * uy;
+    double v_y = vx * lx + vy * ly;
+    // Forward travel is -local_x (v_x < 0): low needle-clutch drag forward, locked ratchet reverse.
+    double mu_x = (v_x < 0.0) ? 0.04 : 0.80;
+    double mu_y = 0.85;
+    double tx_f = -20.0 * v_x;
+    double ty_f = -20.0 * v_y;
+    double rad = hypot(tx_f / fmax(mu_x * fn, 1e-12), ty_f / fmax(mu_y * fn, 1e-12));
+    if (rad > 1.0) {
+        double inv_rad = 1.0 / rad;
+        tx_f *= inv_rad;
+        ty_f *= inv_rad;
+    }
+    double pfx = weight * (tx_f * ux + ty_f * lx);
+    double pfy = weight * (tx_f * uy + ty_f * ly);
     double pfz = weight * fn;
     fx += pfx;
     fy += pfy;
@@ -555,13 +605,14 @@ __device__ __forceinline__ void v2_floor_local_pt_accum(
     const double R[9],
     const double* __restrict__ pv,
     double z_floor,
+    double mu_iso,
     double& fx, double& fy, double& fz,
     double& tx, double& ty, double& tz
 ) {
     double wpt_x = px[0] + R[0] * loc[0] + R[1] * loc[1] + R[2] * loc[2];
     double wpt_y = px[1] + R[3] * loc[0] + R[4] * loc[1] + R[5] * loc[2];
     double wpt_z = px[2] + R[6] * loc[0] + R[7] * loc[1] + R[8] * loc[2];
-    v2_floor_pt_accum(wpt_x, wpt_y, wpt_z, px, pv, z_floor, 1.0, fx, fy, fz, tx, ty, tz);
+    v2_floor_pt_accum(wpt_x, wpt_y, wpt_z, px, pv, z_floor, 1.0, mu_iso, fx, fy, fz, tx, ty, tz);
 }
 
 // Transfer 24-body terrain wrench to 12 plates, apply stability-bounded eccentric spatial impulse to `core_v[0..12]`,
@@ -694,30 +745,30 @@ __global__ void v2_transfer_and_apply_wrench_kernel(
         for (int side = 0; side < 2; ++side) {
             int wid = seg * 2 + side;
             const float* wp = wp12 + wid * 7;
-            v2_floor_pt_accum(
+            v2_floor_wheel_pt_accum(
                 (double)wp[0], (double)wp[1], (double)wp[2] - wheel_radius_m,
-                px, pv, bed_floor_z, 0.5, ffx, ffy, ffz, ftx, fty, ftz
+                px, pv, R, bed_floor_z, 0.5, ffx, ffy, ffz, ftx, fty, ftz
             );
         }
         if (p == 11) {
             if (caster_pts_loc != nullptr) {
                 for (int k = 0; k < 2; ++k) {
-                    v2_floor_local_pt_accum(caster_pts_loc + k * 3, px, R, pv, bed_floor_z, ffx, ffy, ffz, ftx, fty, ftz);
+                    v2_floor_local_pt_accum(caster_pts_loc + k * 3, px, R, pv, bed_floor_z, 0.02, ffx, ffy, ffz, ftx, fty, ftz);
                 }
             }
             if (head_pts_loc != nullptr) {
                 for (int k = 0; k < 6; ++k) {
-                    v2_floor_local_pt_accum(head_pts_loc + k * 3, px, R, pv, bed_floor_z, ffx, ffy, ffz, ftx, fty, ftz);
+                    v2_floor_local_pt_accum(head_pts_loc + k * 3, px, R, pv, bed_floor_z, 0.35, ffx, ffy, ffz, ftx, fty, ftz);
                 }
             }
         } else if (p == 0) {
             if (tail_pts_loc != nullptr) {
                 for (int k = 0; k < 3; ++k) {
-                    v2_floor_local_pt_accum(tail_pts_loc + k * 3, px, R, pv, bed_floor_z, ffx, ffy, ffz, ftx, fty, ftz);
+                    v2_floor_local_pt_accum(tail_pts_loc + k * 3, px, R, pv, bed_floor_z, 0.35, ffx, ffy, ffz, ftx, fty, ftz);
                 }
             }
         } else if (mid_hull_bot_loc != nullptr) {
-            v2_floor_local_pt_accum(mid_hull_bot_loc, px, R, pv, bed_floor_z, ffx, ffy, ffz, ftx, fty, ftz);
+            v2_floor_local_pt_accum(mid_hull_bot_loc, px, R, pv, bed_floor_z, 0.35, ffx, ffy, ffz, ftx, fty, ftz);
         }
         if ((ffx * ffx + ffy * ffy + ffz * ffz + ftx * ftx + fty * fty + ftz * ftz) > 0.0) {
             v2_apply_wrench_impulse(

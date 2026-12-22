@@ -219,25 +219,41 @@ impl GpuV2PolicyRunner {
         let sensor_dt_s = if m.sensor_dt_s.is_finite() && m.sensor_dt_s > 0.0 { m.sensor_dt_s } else { 0.02 };
         let policy_dt_s = if m.policy_dt_s.is_finite() && m.policy_dt_s > 0.0 { m.policy_dt_s } else { 0.06 };
 
+        let d_weights = rt.alloc_slice(&blob)?;
+        let d_cmd_3 = rt.alloc_slice(&[0.18_f64, 0.0, 0.0])?;
+        let d_prev_action = rt.alloc_zeros(17 * 8)?;
+        let d_servo_des = rt.alloc_slice(&vec![ten_neutral; 12])?;
+        let d_yaw_des = rt.alloc_zeros(5 * 8)?;
+        let d_prev_ten = rt.alloc_slice(&vec![ten_neutral; 12])?;
+        let d_prev_yaw = rt.alloc_zeros(5 * 8)?;
+        let d_dq_ten = rt.alloc_zeros(12 * 8)?;
+        let d_dq_yaw = rt.alloc_zeros(5 * 8)?;
+        let d_just_reset = rt.alloc_slice(&[1_i32])?;
+        let d_frame_scratch = rt.alloc_zeros(f * 4)?;
+        let d_history = rt.alloc_zeros(h * f * 4)?;
+        let d_dbg_action = rt.alloc_zeros(act * 4)?;
+        let d_dbg_est = rt.alloc_zeros(est.max(1) * 4)?;
+        rt.synchronize()?;
+
         Ok(Self {
             _module: module,
             fn_build_obs,
             fn_infer,
             fn_step_act,
-            d_weights: rt.alloc_slice(&blob)?,
-            d_cmd_3: rt.alloc_slice(&[0.18_f64, 0.0, 0.0])?,
-            d_prev_action: rt.alloc_zeros(17 * 8)?,
-            d_servo_des: rt.alloc_slice(&vec![ten_neutral; 12])?,
-            d_yaw_des: rt.alloc_zeros(5 * 8)?,
-            d_prev_ten: rt.alloc_slice(&vec![ten_neutral; 12])?,
-            d_prev_yaw: rt.alloc_zeros(5 * 8)?,
-            d_dq_ten: rt.alloc_zeros(12 * 8)?,
-            d_dq_yaw: rt.alloc_zeros(5 * 8)?,
-            d_just_reset: rt.alloc_slice(&[1_i32])?,
-            d_frame_scratch: rt.alloc_zeros(f * 4)?,
-            d_history: rt.alloc_zeros(h * f * 4)?,
-            d_dbg_action: rt.alloc_zeros(act * 4)?,
-            d_dbg_est: rt.alloc_zeros(est.max(1) * 4)?,
+            d_weights,
+            d_cmd_3,
+            d_prev_action,
+            d_servo_des,
+            d_yaw_des,
+            d_prev_ten,
+            d_prev_yaw,
+            d_dq_ten,
+            d_dq_yaw,
+            d_just_reset,
+            d_frame_scratch,
+            d_history,
+            d_dbg_action,
+            d_dbg_est,
             rt,
             meta: m.clone(),
             tracking_mode,
@@ -284,7 +300,10 @@ impl GpuV2PolicyRunner {
 
     pub fn set_command_async(&self, vx_cmd: f64, wz_cmd: f64, stop_flag: f64, stream: *mut c_void) -> Result<(), String> {
         let arr = [vx_cmd, wz_cmd, stop_flag];
-        unsafe { self.d_cmd_3.copy_from_host_async(&arr, stream) }
+        unsafe {
+            self.rt.synchronize_stream(stream)?;
+        }
+        self.d_cmd_3.copy_from_host(&arr)
     }
 
     pub fn reset_async(
@@ -298,12 +317,13 @@ impl GpuV2PolicyRunner {
         let one = [1_i32];
         unsafe {
             self.d_prev_action.zero_async(stream)?;
-            self.d_servo_des.copy_from_host_async(&neu12, stream)?;
             self.d_yaw_des.zero_async(stream)?;
             self.d_dq_ten.zero_async(stream)?;
             self.d_dq_yaw.zero_async(stream)?;
-            self.d_just_reset.copy_from_host_async(&one, stream)?;
+            self.rt.synchronize_stream(stream)?;
         }
+        self.d_servo_des.copy_from_host(&neu12)?;
+        self.d_just_reset.copy_from_host(&one)?;
         self.launch_build_obs(core_x_ptr, core_v_ptr, core_servo_ptr, false, true, false, stream)?;
         self.sensor_acc = 0.0;
         self.policy_acc = 0.0;
@@ -519,8 +539,9 @@ impl GpuV2PolicyRunner {
             self.active_started = true;
             let one = [1_i32];
             unsafe {
-                self.d_just_reset.copy_from_host_async(&one, stream)?;
+                self.rt.synchronize_stream(stream)?;
             }
+            self.d_just_reset.copy_from_host(&one)?;
             self.launch_build_obs(core_x_ptr, core_v_ptr, core_servo_ptr, false, true, false, stream)?;
             self.launch_infer(stream)?;
             self.sensor_acc = 0.0;

@@ -181,29 +181,50 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
     const bool is_sphere = (box_h[0] > R(0.0))
         && (r_abs(box_h[0] - box_h[1]) <= R(1e-6) * r_max(box_h[0], R(1.0)))
         && (r_abs(box_h[0] - box_h[2]) <= R(1e-6) * r_max(box_h[0], R(1.0)));
+    const real_t housing_h = R(0.022);
+    bool on_upper_housing = false;
     if (is_sphere) {
         real_t R_sph = box_h[0];
-        real_t d_c = norm3(pl);
-        if (!r_isfinite(d_c) || d_c >= R_sph + r_i) return false;
-        if (d_c > EPS_PIVOT) {
-            real_t inv_dc = R(1.0) / d_c;
-            nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+        if (pl[2] > housing_h) return false;
+        if (pl[2] > R(0.0)) {
+            on_upper_housing = true;
+            real_t rho_xy = r_sqrt(pl[0] * pl[0] + pl[1] * pl[1]);
+            if (!r_isfinite(rho_xy) || rho_xy >= R_sph + r_i) return false;
+            if (rho_xy > EPS_PIVOT) {
+                real_t inv_r = R(1.0) / rho_xy;
+                nl[0] = pl[0] * inv_r; nl[1] = pl[1] * inv_r; nl[2] = R(0.0);
+            } else {
+                nl[0] = R(1.0); nl[1] = R(0.0); nl[2] = R(0.0);
+            }
+            ql_surf[0] = R_sph * nl[0];
+            ql_surf[1] = R_sph * nl[1];
+            ql_surf[2] = pl[2];
+            pen = R_sph + r_i - rho_xy;
         } else {
-            nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(1.0);
+            real_t d_c = norm3(pl);
+            if (!r_isfinite(d_c) || d_c >= R_sph + r_i) return false;
+            if (d_c > EPS_PIVOT) {
+                real_t inv_dc = R(1.0) / d_c;
+                nl[0] = pl[0] * inv_dc; nl[1] = pl[1] * inv_dc; nl[2] = pl[2] * inv_dc;
+            } else {
+                nl[0] = R(0.0); nl[1] = R(0.0); nl[2] = R(-1.0);
+            }
+            ql_surf[0] = R_sph * nl[0];
+            ql_surf[1] = R_sph * nl[1];
+            ql_surf[2] = R_sph * nl[2];
+            pen = R_sph + r_i - d_c;
         }
-        ql_surf[0] = R_sph * nl[0];
-        ql_surf[1] = R_sph * nl[1];
-        ql_surf[2] = R_sph * nl[2];
-        pen = R_sph + r_i - d_c;
     } else if (box_h[2] >= box_h[0]) {
         real_t R_arc = box_h[0];
         real_t z_ax = -box_h[2] + R_arc;
+        if (pl[2] > z_ax + housing_h) return false;
         real_t cx_s = R(0.0);
         real_t dx_c = pl[0];
-        real_t dz_c = pl[2] - z_ax;
+        if (pl[2] > z_ax) on_upper_housing = true;
+        real_t dz_c = (pl[2] > z_ax) ? R(0.0) : (pl[2] - z_ax);
         real_t rho = r_sqrt(dx_c * dx_c + dz_c * dz_c);
-        real_t rx_u = (rho > EPS_SAFE) ? (dx_c / rho) : R(0.0);
-        real_t rz_u = (rho > EPS_SAFE) ? (dz_c / rho) : R(-1.0);
+        real_t rx_u = (rho > EPS_SAFE) ? (dx_c / rho) : ((pl[0] >= R(0.0)) ? R(1.0) : R(-1.0));
+        real_t rz_u = (pl[2] > z_ax) ? R(0.0) : ((rho > EPS_SAFE) ? (dz_c / rho) : R(-1.0));
         real_t sd_xz = rho - R_arc;
         real_t sd_y = r_abs(pl[1]) - box_h[1];
         if (sd_xz > R(0.0) || sd_y > R(0.0)) {
@@ -222,7 +243,7 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
             }
             ql_surf[0] = (sd_xz > R(0.0)) ? (cx_s + R_arc * rx_u) : pl[0];
             ql_surf[1] = r_clamp(pl[1], -box_h[1], box_h[1]);
-            ql_surf[2] = (sd_xz > R(0.0)) ? (z_ax + R_arc * rz_u) : pl[2];
+            ql_surf[2] = (pl[2] > z_ax) ? pl[2] : ((sd_xz > R(0.0)) ? (z_ax + R_arc * rz_u) : pl[2]);
             pen = r_i - d;
         } else {
             real_t d_tread = -sd_xz;
@@ -230,7 +251,8 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
             real_t sy = (pl[1] >= R(0.0)) ? R(1.0) : R(-1.0);
             if (d_tread <= d_side) {
                 nl[0] = rx_u; nl[1] = R(0.0); nl[2] = rz_u;
-                ql_surf[0] = cx_s + R_arc * rx_u; ql_surf[1] = pl[1]; ql_surf[2] = z_ax + R_arc * rz_u;
+                ql_surf[0] = cx_s + R_arc * rx_u; ql_surf[1] = pl[1];
+                ql_surf[2] = (pl[2] > z_ax) ? pl[2] : (z_ax + R_arc * rz_u);
                 pen = r_i + d_tread;
             } else {
                 nl[0] = R(0.0); nl[1] = sy; nl[2] = R(0.0);
@@ -301,6 +323,10 @@ __device__ __forceinline__ bool eval_rigid_obb_aniso_contact_impulse(
         real_t k_eff = r_min(k_user, k_cap);
         real_t c_eff = (c_user >= R(0.0)) ? r_min(c_user, R(0.8) * m_eff / r_max(dt, R(1e-9)))
                                           : (R(1.2) * r_sqrt(k_eff * m_eff));
+        if (on_upper_housing) {
+            k_eff *= R(0.15);
+            c_eff *= R(0.25);
+        }
         real_t fn = k_eff * pen - c_eff * vn;
         if (fn > R(0.0)) Jn = fn * dt;
     } else {
@@ -949,6 +975,24 @@ extern "C" __global__ void dem_couple_bodies_kernel(
                 pw[0] += dL[0] * inv_I;
                 pw[1] += dL[1] * inv_I;
                 pw[2] += dL[2] * inv_I;
+            }
+            if (has_box_aniso && pn > EPS_SAFE) {
+                real_t jn_mag = r_max((J[0] * push[0] + J[1] * push[1] + J[2] * push[2]) / pn, R(0.0));
+                real_t w_rel[3] = {pw[0] - bv[3], pw[1] - bv[4], pw[2] - bv[5]};
+                real_t wr_mag = norm3(w_rel);
+                if (wr_mag > EPS_SAFE && jn_mag > R(0.0)) {
+                    real_t I_stone = R(0.4) * mi * ri * ri;
+                    real_t dL_r_mag = r_min(R(0.65) * ri * jn_mag, R(0.55) * I_stone * wr_mag);
+                    real_t sr = -dL_r_mag / wr_mag;
+                    real_t dL_r[3] = {sr * w_rel[0], sr * w_rel[1], sr * w_rel[2]};
+                    pw[0] += dL_r[0] * inv_I;
+                    pw[1] += dL_r[1] * inv_I;
+                    pw[2] += dL_r[2] * inv_I;
+                    real_t* wdst_r = body_wrench + b_idx * 6;
+                    atomic_add_real(wdst_r + 3, -dL_r[0] * inv_dt_w);
+                    atomic_add_real(wdst_r + 4, -dL_r[1] * inv_dt_w);
+                    atomic_add_real(wdst_r + 5, -dL_r[2] * inv_dt_w);
+                }
             }
             real_t neg_F[3] = {-J[0] * inv_dt_w, -J[1] * inv_dt_w, -J[2] * inv_dt_w};
             real_t tau[3];

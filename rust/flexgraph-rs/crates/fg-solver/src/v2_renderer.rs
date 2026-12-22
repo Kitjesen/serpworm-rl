@@ -45,7 +45,7 @@ impl Default for V2RenderConfig {
             mp4_path: None,
             keyframe_prefix: None,
             show_hud: true,
-            shadow_res: 1024,
+            shadow_res: 2048,
         }
     }
 }
@@ -194,18 +194,18 @@ fn default_num_segments() -> usize {
 fn build_material_palette() -> (Vec<RenderMaterial>, HashMap<&'static str, i32>) {
     let entries: &[(&'static str, [f32; 3], f32, f32)] = &[
         ("plate_blk", [0.10, 0.11, 0.13], 0.28, 0.35),
-        ("carbon_fiber", [0.09, 0.10, 0.12], 0.18, 0.40),
+        ("carbon_fiber", [0.065, 0.072, 0.085], 0.14, 0.34),
         ("servo_violet", [0.11, 0.08, 0.16], 0.55, 0.28),
-        ("alu_silver", [0.76, 0.79, 0.83], 0.90, 0.22),
+        ("alu_silver", [0.80, 0.83, 0.87], 0.92, 0.20),
         ("brass", [0.82, 0.62, 0.22], 0.92, 0.20),
         ("stainless", [0.84, 0.86, 0.90], 0.94, 0.16),
-        ("rubber", [0.14, 0.15, 0.16], 0.00, 0.82),
+        ("rubber", [0.09, 0.095, 0.105], 0.00, 0.80),
         ("battery", [0.06, 0.08, 0.11], 0.10, 0.42),
         ("strap", [0.03, 0.032, 0.036], 0.02, 0.78),
         ("pcb_rdk", [0.05, 0.16, 0.11], 0.22, 0.38),
-        ("mid360_body", [0.58, 0.61, 0.66], 0.82, 0.24),
-        ("mid360_dome", [0.015, 0.022, 0.034], 0.16, 0.05),
-        ("pa12_nylon", [0.068, 0.072, 0.078], 0.04, 0.62),
+        ("mid360_body", [0.64, 0.68, 0.73], 0.88, 0.22),
+        ("mid360_dome", [0.012, 0.018, 0.028], 0.08, 0.04),
+        ("pa12_nylon", [0.075, 0.080, 0.088], 0.03, 0.56),
         ("spacer_blk", [0.045, 0.048, 0.054], 0.35, 0.42),
         ("cy15a_housing", [0.78, 0.81, 0.85], 0.92, 0.22),
         ("cy15a_ball", [0.92, 0.94, 0.97], 0.98, 0.06),
@@ -224,7 +224,7 @@ fn build_material_palette() -> (Vec<RenderMaterial>, HashMap<&'static str, i32>)
     (mats, map)
 }
 
-fn load_binary_stl_verts(path: &Path) -> Result<(Vec<f32>, usize), String> {
+fn load_binary_stl_verts(path: &Path) -> Result<(Vec<f32>, Vec<f32>, usize), String> {
     let bytes = fs::read(path).map_err(|e| format!("read STL {}: {e}", path.display()))?;
     if bytes.len() < 84 {
         return Err(format!("STL too short: {}", path.display()));
@@ -241,20 +241,73 @@ fn load_binary_stl_verts(path: &Path) -> Result<(Vec<f32>, usize), String> {
         ));
     }
     let mut verts = Vec::with_capacity(tri_count * 9);
+    let mut face_n_unit = vec![[0.0_f32; 3]; tri_count];
+    let mut adj: HashMap<[i64; 3], Vec<(usize, [f32; 3])>> = HashMap::new();
+    let quant = |x: f32, y: f32, z: f32| -> [i64; 3] {
+        [
+            (x * 20000.0).round() as i64,
+            (y * 20000.0).round() as i64,
+            (z * 20000.0).round() as i64,
+        ]
+    };
     for t in 0..tri_count {
         let base = 84 + t * 50 + 12; // skip 3*f32 face normal
+        let mut tv = [0.0_f32; 9];
         for c in 0..9 {
             let off = base + c * 4;
             let v = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            tv[c] = v;
             verts.push(v);
         }
+        let e1 = [tv[3] - tv[0], tv[4] - tv[1], tv[5] - tv[2]];
+        let e2 = [tv[6] - tv[0], tv[7] - tv[1], tv[8] - tv[2]];
+        let fn_aw = v3_cross(e1, e2); // area-weighted face normal
+        let len = (fn_aw[0] * fn_aw[0] + fn_aw[1] * fn_aw[1] + fn_aw[2] * fn_aw[2]).sqrt();
+        let fn_u = if len > 1e-12 {
+            [fn_aw[0] / len, fn_aw[1] / len, fn_aw[2] / len]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        face_n_unit[t] = fn_u;
+        for c in 0..3 {
+            let key = quant(tv[c * 3], tv[c * 3 + 1], tv[c * 3 + 2]);
+            adj.entry(key).or_default().push((t, fn_aw));
+        }
     }
-    Ok((verts, tri_count))
+    let mut normals = Vec::with_capacity(tri_count * 9);
+    const COS_CREASE: f32 = 0.788; // cos(38 deg)
+    for t in 0..tri_count {
+        let fn_t = face_n_unit[t];
+        let b = t * 9;
+        for c in 0..3 {
+            let key = quant(verts[b + c * 3], verts[b + c * 3 + 1], verts[b + c * 3 + 2]);
+            let mut sum = [0.0_f32; 3];
+            if let Some(list) = adj.get(&key) {
+                for &(ot, fn_o) in list {
+                    let on = face_n_unit[ot];
+                    let dp = fn_t[0] * on[0] + fn_t[1] * on[1] + fn_t[2] * on[2];
+                    if dp >= COS_CREASE {
+                        sum[0] += fn_o[0];
+                        sum[1] += fn_o[1];
+                        sum[2] += fn_o[2];
+                    }
+                }
+            }
+            let sl = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+            if sl > 1e-12 {
+                normals.extend_from_slice(&[sum[0] / sl, sum[1] / sl, sum[2] / sl]);
+            } else {
+                normals.extend_from_slice(&fn_t);
+            }
+        }
+    }
+    Ok((verts, normals, tri_count))
 }
 
 struct LoadedCadAssembly {
     mats: Vec<RenderMaterial>,
     proto_v: Vec<f32>,
+    proto_n: Vec<f32>,
     descs: Vec<CadInstanceDesc>,
     tri_inst_id: Vec<i32>,
     tri_local_idx: Vec<i32>,
@@ -269,6 +322,7 @@ fn load_v2_cad_assembly(assets_dir: &Path) -> Result<LoadedCadAssembly, String> 
 
     let (mats, role_map) = build_material_palette();
     let mut proto_v = Vec::<f32>::new();
+    let mut proto_n = Vec::<f32>::new();
     let mut mesh_ranges: HashMap<String, (i32, i32)> = HashMap::new();
     let mut descs = Vec::<CadInstanceDesc>::new();
     let mut tri_inst_id = Vec::<i32>::new();
@@ -279,12 +333,13 @@ fn load_v2_cad_assembly(assets_dir: &Path) -> Result<LoadedCadAssembly, String> 
             return Ok(pair);
         }
         let path = assets_dir.join(stl_name);
-        let (verts, tc) = load_binary_stl_verts(&path)?;
+        let (verts, norms, tc) = load_binary_stl_verts(&path)?;
         if tc > 0x3FFFF {
             return Err(format!("STL {stl_name} has {tc} tris > 262143 visibility pack limit"));
         }
         let start = (proto_v.len() / 9) as i32;
         proto_v.extend_from_slice(&verts);
+        proto_n.extend_from_slice(&norms);
         let pair = (start, tc as i32);
         mesh_ranges.insert(stl_name.to_string(), pair);
         Ok(pair)
@@ -374,6 +429,7 @@ fn load_v2_cad_assembly(assets_dir: &Path) -> Result<LoadedCadAssembly, String> 
     Ok(LoadedCadAssembly {
         mats,
         proto_v,
+        proto_n,
         descs,
         tri_inst_id,
         tri_local_idx,
@@ -422,8 +478,9 @@ fn build_camera(
     let aspect = (w as f32) / (h.max(1) as f32);
     let tan_half_x = tan_half_y * aspect;
 
-    // Warm crisp directional key light from front-left-above so robot + wake ruts read clearly
-    let sun_dir = v3_norm([-0.55_f32, -0.62, 0.92]);
+    // Cross-raking 3/4 golden-hour key light from upper-left (27.4 deg elev, 76 deg cross angle)
+    // so robot casts sculpted shadows to screen-right and wheel trenches show strong 3D relief
+    let sun_dir = v3_norm([-0.72_f32, 0.52, 0.46]);
     let sh_fwd = [-sun_dir[0], -sun_dir[1], -sun_dir[2]];
     let sh_right = v3_norm(v3_cross(sh_fwd, world_up));
     let sh_up = v3_norm(v3_cross(sh_right, sh_fwd));
@@ -444,8 +501,8 @@ fn build_camera(
         sh_right,
         sh_up,
         sh_fwd,
-        sh_half_ext: 1.05,
-        sh_z_range: 2.8,
+        sh_half_ext: 1.15,
+        sh_z_range: 2.0,
     }
 }
 
@@ -789,6 +846,7 @@ pub struct V2CudaRenderer {
     fn_raster_stones: CudaFunction,
     fn_raster_grass: CudaFunction,
     fn_shade: CudaFunction,
+    fn_resolve_ssaa: CudaFunction,
 
     cfg: V2RenderConfig,
     n_inst: usize,
@@ -797,14 +855,17 @@ pub struct V2CudaRenderer {
     // Persistent GPU scene buffers
     d_mats: CudaDeviceBuf,
     d_proto_v: CudaDeviceBuf,
+    d_proto_n: CudaDeviceBuf,
     d_inst_descs: CudaDeviceBuf,
     d_inst_poses: CudaDeviceBuf,
     d_tri_inst_id: CudaDeviceBuf,
     d_tri_local_idx: CudaDeviceBuf,
     d_strip_nodes: CudaDeviceBuf,
     d_strip_v: CudaDeviceBuf,
+    d_strip_n: CudaDeviceBuf,
     d_vis: CudaDeviceBuf,
     d_sh_z: CudaDeviceBuf,
+    d_ss_hdr: CudaDeviceBuf,
     d_out_rgb: CudaDeviceBuf,
     d_path_xy: Option<CudaDeviceBuf>,
     d_trail_xy: Option<CudaDeviceBuf>,
@@ -859,8 +920,10 @@ impl V2CudaRenderer {
         let fn_raster_stones = module.get_function("v2_ren_raster_stones_kernel")?;
         let fn_raster_grass = module.get_function("v2_ren_raster_grass_kernel")?;
         let fn_shade = module.get_function("v2_ren_shade_kernel")?;
+        let fn_resolve_ssaa = module.get_function("v2_ren_resolve_ssaa_kernel")?;
 
         let n_pix = (width as usize) * (height as usize);
+        let n_ss_pix = ((width * 2) as usize) * ((height * 2) as usize);
         let n_sh = (shadow_res as usize) * (shadow_res as usize);
 
         let encoder = match &cfg_even.mp4_path {
@@ -878,16 +941,20 @@ impl V2CudaRenderer {
             fn_raster_stones,
             fn_raster_grass,
             fn_shade,
+            fn_resolve_ssaa,
             d_mats: rt.alloc_slice(&cad.mats)?,
             d_proto_v: rt.alloc_slice(&cad.proto_v)?,
+            d_proto_n: rt.alloc_slice(&cad.proto_n)?,
             d_inst_descs: rt.alloc_slice(&cad.descs)?,
             d_inst_poses: rt.alloc_zeros(n_inst * 64)?,
             d_tri_inst_id: rt.alloc_slice(&cad.tri_inst_id)?,
             d_tri_local_idx: rt.alloc_slice(&cad.tri_local_idx)?,
             d_strip_nodes: rt.alloc_slice(&strip_flat)?,
             d_strip_v: rt.alloc_zeros(48 * 8 * 2 * 9 * 4)?,
-            d_vis: rt.alloc_zeros(n_pix * 8)?,
+            d_strip_n: rt.alloc_zeros(48 * 8 * 2 * 9 * 4)?,
+            d_vis: rt.alloc_zeros(n_ss_pix * 8)?,
             d_sh_z: rt.alloc_zeros(n_sh * 4)?,
+            d_ss_hdr: rt.alloc_zeros(n_ss_pix * 3 * 4)?,
             d_out_rgb: rt.alloc_zeros(n_pix * 3)?,
             d_path_xy: None,
             d_trail_xy: None,
@@ -915,7 +982,10 @@ impl V2CudaRenderer {
         let t0 = std::time::Instant::now();
         let w = self.cfg.width;
         let h = self.cfg.height;
+        let ss_w = w * 2;
+        let ss_h = h * 2;
         let n_pix = (w as usize) * (h as usize);
+        let n_ss_pix = (ss_w as usize) * (ss_h as usize);
         let n_sh = (self.cfg.shadow_res as usize) * (self.cfg.shadow_res as usize);
 
         // Track robot center smoothly in 3/4 isometric studio view (front is -X).
@@ -930,7 +1000,7 @@ impl V2CudaRenderer {
         let inv12 = 1.0_f32 / 12.0;
         let target = [cx * inv12 - 0.04, cy * inv12, cz * inv12 - 0.01];
         let eye = [target[0] - 0.78, target[1] - 0.96, target[2] + 0.56];
-        let cam = build_camera(w, h, self.cfg.shadow_res, target, eye, 38.0);
+        let cam = build_camera(ss_w, ss_h, self.cfg.shadow_res, target, eye, 38.0);
 
         // Upload optional path/trail polylines (tiny).
         let mut n_path = 0i32;
@@ -965,9 +1035,9 @@ impl V2CudaRenderer {
             n_trail_pts: n_trail,
         };
 
-        // 1. Clear visibility & shadow buffers
-        let n_max = n_pix.max(n_sh);
-        let mut np_i = n_pix as i32;
+        // 1. Clear 2x2 SSAA visibility & shadow buffers
+        let n_max = n_ss_pix.max(n_sh);
+        let mut np_i = n_ss_pix as i32;
         let mut ns_i = n_sh as i32;
         let mut p_vis = self.d_vis.device_ptr();
         let mut p_shz = self.d_sh_z.device_ptr();
@@ -1012,15 +1082,17 @@ impl V2CudaRenderer {
             )?;
         }
 
-        // 3. Build 48 bowed spring-steel ribbons (768 tris)
+        // 3. Build 48 bowed spring-steel ribbons (768 tris) + smooth vertex normals
         let mut p_sn = self.d_strip_nodes.device_ptr();
         let mut hw = 0.010_f32;
         let mut p_sv = self.d_strip_v.device_ptr();
-        let mut args_st: [*mut c_void; 4] = [
+        let mut p_stn = self.d_strip_n.device_ptr();
+        let mut args_st: [*mut c_void; 5] = [
             (&mut p_cx as *mut u64).cast(),
             (&mut p_sn as *mut u64).cast(),
             (&mut hw as *mut f32).cast(),
             (&mut p_sv as *mut u64).cast(),
+            (&mut p_stn as *mut u64).cast(),
         ];
         unsafe {
             self.rt.launch_kernel(
@@ -1137,23 +1209,28 @@ impl V2CudaRenderer {
             }
         }
 
-        // 8. Full-screen visibility resolve + PBR shade + ACES tonemap
+        // 8. Full-screen 2x2 SSAA visibility resolve + linear HDR PBR shade
+        let mut p_pn = self.d_proto_n.device_ptr();
         let mut p_mats = self.d_mats.device_ptr();
         let mut p_sx = inp.stone_x_ptr;
         let mut p_sq = inp.stone_q_ptr;
         let mut p_sr = inp.stone_r_ptr;
         let mut p_hfc = inp.hf_cur_ptr;
         let mut p_hfi = inp.hf_init_ptr;
-        let mut p_out = self.d_out_rgb.device_ptr();
-        let mut args_sh: [*mut c_void; 16] = [
+        let mut p_hdr = self.d_ss_hdr.device_ptr();
+        let mut args_sh: [*mut c_void; 20] = [
             (&mut cam_arg as *mut RenderCamera).cast(),
             (&mut tp as *mut TerrainRenderParams).cast(),
             (&mut p_vis as *mut u64).cast(),
             (&mut p_shz as *mut u64).cast(),
             (&mut p_ip as *mut u64).cast(),
             (&mut p_pv as *mut u64).cast(),
+            (&mut p_pn as *mut u64).cast(),
             (&mut p_mats as *mut u64).cast(),
             (&mut p_sv as *mut u64).cast(),
+            (&mut p_stn as *mut u64).cast(),
+            (&mut p_cx as *mut u64).cast(),
+            (&mut p_wp as *mut u64).cast(),
             (&mut p_sx as *mut u64).cast(),
             (&mut p_sq as *mut u64).cast(),
             (&mut p_sr as *mut u64).cast(),
@@ -1161,16 +1238,37 @@ impl V2CudaRenderer {
             (&mut p_hfi as *mut u64).cast(),
             (&mut p_path as *mut u64).cast(),
             (&mut p_trail as *mut u64).cast(),
-            (&mut p_out as *mut u64).cast(),
+            (&mut p_hdr as *mut u64).cast(),
         ];
         unsafe {
             self.rt.launch_kernel(
                 self.fn_shade,
-                [(n_pix as u32).div_ceil(256), 1, 1],
+                [(n_ss_pix as u32).div_ceil(256), 1, 1],
                 [256, 1, 1],
                 0,
                 stream,
                 &mut args_sh,
+            )?;
+        }
+
+        // 9. 2x2 linear HDR box downsample + vignette + ACES filmic tonemap + sRGB encode
+        let mut ow_i = w as i32;
+        let mut oh_i = h as i32;
+        let mut p_out = self.d_out_rgb.device_ptr();
+        let mut args_ss: [*mut c_void; 4] = [
+            (&mut ow_i as *mut i32).cast(),
+            (&mut oh_i as *mut i32).cast(),
+            (&mut p_hdr as *mut u64).cast(),
+            (&mut p_out as *mut u64).cast(),
+        ];
+        unsafe {
+            self.rt.launch_kernel(
+                self.fn_resolve_ssaa,
+                [(n_pix as u32).div_ceil(256), 1, 1],
+                [256, 1, 1],
+                0,
+                stream,
+                &mut args_ss,
             )?;
             self.rt.synchronize_stream(stream)?;
         }
@@ -1287,6 +1385,7 @@ mod tests {
             "v2_ren_raster_stones_kernel",
             "v2_ren_raster_grass_kernel",
             "v2_ren_shade_kernel",
+            "v2_ren_resolve_ssaa_kernel",
         ] {
             module.get_function(sym).expect(sym);
         }

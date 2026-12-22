@@ -10,6 +10,8 @@ pub const V2_COUPLING_SRC: &str = include_str!("../kernels/v2_coupling.cu");
 pub const TERRAIN_TELEMETRY_SRC: &str = include_str!("../kernels/terrain_telemetry.cu");
 pub const POLICY_INFER_GPU_SRC: &str = include_str!("../kernels/policy_infer_gpu.cu");
 pub const V2_PBR_RENDER_SRC: &str = include_str!("../kernels/v2_pbr_render.cu");
+pub const NEWTON_IMPLICIT_MPM_SRC: &str = include_str!("../kernels/newton_implicit_mpm.cu");
+pub const NEWTON_VBD_CABLE_SRC: &str = include_str!("../kernels/newton_vbd_cable.cu");
 
 /// Full NVRTC CUDA C++ source for `fused_physics.cu` (`external_kernel_v3` + `segment_solve_kernel_v3_*`).
 pub fn build_fused_physics_source() -> &'static str {
@@ -34,6 +36,16 @@ pub fn build_policy_infer_gpu_source() -> &'static str {
 /// NVRTC CUDA C source for pure-Rust CUDA visibility-buffer PBR rendering.
 pub fn build_v2_pbr_render_source() -> &'static str {
     V2_PBR_RENDER_SRC
+}
+
+/// NVRTC CUDA C++ source for Newton v5 implicit large-step MLS-MPM (`newton_implicit_mpm.cu`).
+pub fn build_newton_implicit_mpm_source() -> &'static str {
+    NEWTON_IMPLICIT_MPM_SRC
+}
+
+/// NVRTC CUDA C++ source for Newton v5 colored VBD cable solver (`newton_vbd_cable.cu`).
+pub fn build_newton_vbd_cable_source() -> &'static str {
+    NEWTON_VBD_CABLE_SRC
 }
 
 /// Empty SDF evaluator (`sdf_empty`) used by GrassTurf and empty-world tests.

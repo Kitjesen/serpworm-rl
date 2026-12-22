@@ -281,12 +281,13 @@ def _init_v2_rig(
 
     # Twin front CY-15A omni ball casters (短档 + 1 mm shim, Ø15.875 mm spheres, r=0.0079375 m)
     caster_r = float(manifest.get('front_caster_radius_m', V2_CASTER_RADIUS_M))
+    caster_r_eff = max(caster_r, 0.0125)  # CY-15A steel flange housing + ball bearing footprint
     caster_centers = manifest.get(
         'front_casters_rel_p11_m',
         [[-0.11120, +0.03000, -0.070607], [-0.11120, -0.03000, -0.070607]],
     )
     caster_bot_z = float(manifest.get('front_caster_bot_z_rel_plate_m', -0.078545))
-    front_caster_box_z = caster_bot_z + caster_r
+    front_caster_box_z = caster_bot_z + caster_r_eff
     front_box_off = torch.tensor(
         [
             [float(caster_centers[0][0]), float(caster_centers[0][1]), front_caster_box_z],
@@ -300,9 +301,9 @@ def _init_v2_rig(
          torch.tensor([11, 11], device=device, dtype=torch.int32)),
         dim=0,
     ).contiguous()
-    # Equal hx=hy=hz=0.0079375 flags exact sphere SDF colliders for the twin CY-15A omni casters
+    # Equal hx=hy=hz=caster_r_eff flags sphere + vertical flange SDF colliders for twin CY-15A casters
     box_half_14 = torch.tensor(
-        [wheel_half_extents] * 12 + [(caster_r, caster_r, caster_r)] * 2,
+        [wheel_half_extents] * 12 + [(caster_r_eff, caster_r_eff, caster_r_eff)] * 2,
         device=device, dtype=torch.float32,
     ).contiguous()
     box_aniso_14 = torch.tensor(
@@ -694,6 +695,9 @@ def _apply_bed_floor_contact(
         p_pl: torch.Tensor,
         v_lin_pl: torch.Tensor,
         v_ang_pl: torch.Tensor,
+        *,
+        mu_iso: float = mu_floor,
+        plate_q: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         pen = zf - p_pts[..., 2]
         mask = pen > 0.0
@@ -704,17 +708,42 @@ def _apply_bed_floor_contact(
         vz = v_pt[..., 2]
         fz = torch.where(mask, (kn_floor * pen - cn_floor * vz).clamp_min(0.0), torch.zeros_like(pen))
         v_h = v_pt[..., :2]
-        vh_norm = torch.linalg.vector_norm(v_h, dim=-1, keepdim=True)
-        scale_t = torch.minimum(
-            torch.full_like(vh_norm, 20.0),
-            mu_floor * fz[..., None] / vh_norm.clamp_min(1e-6),
-        )
-        f_xy = torch.where(mask[..., None] & (fz[..., None] > 0.0), -scale_t * v_h, torch.zeros_like(v_h))
+        if plate_q is not None:
+            qx, qy, qz, qw = plate_q[..., 0], plate_q[..., 1], plate_q[..., 2], plate_q[..., 3]
+            r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+            r10 = 2.0 * (qx * qy + qz * qw)
+            un = torch.hypot(r00, r10)
+            ux = torch.where(un > 1e-9, r00 / un.clamp_min(1e-9), torch.ones_like(r00))
+            uy = torch.where(un > 1e-9, r10 / un.clamp_min(1e-9), torch.zeros_like(r10))
+            lx, ly = -uy, ux
+            v_x = v_h[..., 0] * ux + v_h[..., 1] * uy
+            v_y = v_h[..., 0] * lx + v_h[..., 1] * ly
+            mu_x = torch.where(v_x < 0.0, torch.full_like(v_x, 0.04), torch.full_like(v_x, 0.80))
+            mu_y = torch.full_like(v_y, 0.85)
+            tx_f = -20.0 * v_x
+            ty_f = -20.0 * v_y
+            rad = torch.hypot(
+                tx_f / (mu_x * fz).clamp_min(1e-12),
+                ty_f / (mu_y * fz).clamp_min(1e-12),
+            )
+            inv_rad = torch.where(rad > 1.0, 1.0 / rad.clamp_min(1e-12), torch.ones_like(rad))
+            tx_f = tx_f * inv_rad
+            ty_f = ty_f * inv_rad
+            fx = tx_f * ux + ty_f * lx
+            fy = tx_f * uy + ty_f * ly
+            f_xy = torch.where(mask[..., None] & (fz[..., None] > 0.0), torch.stack((fx, fy), dim=-1), torch.zeros_like(v_h))
+        else:
+            vh_norm = torch.linalg.vector_norm(v_h, dim=-1, keepdim=True)
+            scale_t = torch.minimum(
+                torch.full_like(vh_norm, 20.0),
+                mu_iso * fz[..., None] / vh_norm.clamp_min(1e-6),
+            )
+            f_xy = torch.where(mask[..., None] & (fz[..., None] > 0.0), -scale_t * v_h, torch.zeros_like(v_h))
         f_vec = torch.cat((f_xy, fz[..., None]), dim=-1)
         tau_vec = torch.cross(arm, f_vec, dim=-1)
         return f_vec, tau_vec
 
-    # 1. 12 strip wheel bottoms (split 50/50 onto adjacent even/odd plates)
+    # 1. 12 strip wheel bottoms (split 50/50 onto adjacent even/odd plates) with anisotropic ratchet friction
     p_wh_bot = wheel_poses[:, :, :3].to(core.dtype).clone()
     p_wh_bot[..., 2].sub_(float(rig['wheel_radius_m']))
     if bool((p_wh_bot[..., 2] < zf).any()):
@@ -726,6 +755,7 @@ def _apply_bed_floor_contact(
                 core.x[:, pl_idx, :3][:, :, None, :],
                 core.v[:, pl_idx, :3][:, :, None, :],
                 core.v[:, pl_idx, 3:6][:, :, None, :],
+                plate_q=core.x[:, pl_idx, 3:7][:, :, None, :],
             )
             if res is not None:
                 f_v, t_v = res
@@ -733,17 +763,34 @@ def _apply_bed_floor_contact(
                 w_floor[:, pl_idx, 3:6].add_(0.5 * t_v.sum(dim=2))
                 has_hit = True
 
-    # 2. Plate 11 casters + head underside hull
-    head_pts_loc = torch.cat((rig['caster_pts_loc'], rig['head_pts_loc']), dim=0)
-    nh = int(head_pts_loc.shape[0])
+    # 2. Plate 11 casters (low isotropic friction 0.02) + head underside hull (0.35)
+    c_pts_loc = rig['caster_pts_loc']
+    nc = int(c_pts_loc.shape[0])
     p11 = core.x[:, 11:12, :3]
-    q11 = core.x[:, 11:12, 3:7].expand(B, nh, 4)
-    w_head = p11 + quat_rotate(q11, head_pts_loc[None].expand(B, nh, 3))
+    q11_c = core.x[:, 11:12, 3:7].expand(B, nc, 4)
+    w_cast = p11 + quat_rotate(q11_c, c_pts_loc[None].expand(B, nc, 3))
+    res_c = _accum_points(
+        w_cast,
+        p11.expand(B, nc, 3),
+        core.v[:, 11:12, :3].expand(B, nc, 3),
+        core.v[:, 11:12, 3:6].expand(B, nc, 3),
+        mu_iso=0.02,
+    )
+    if res_c is not None:
+        w_floor[:, 11, :3].add_(res_c[0].sum(dim=1))
+        w_floor[:, 11, 3:6].add_(res_c[1].sum(dim=1))
+        has_hit = True
+
+    h_pts_loc = rig['head_pts_loc']
+    nh = int(h_pts_loc.shape[0])
+    q11_h = core.x[:, 11:12, 3:7].expand(B, nh, 4)
+    w_head = p11 + quat_rotate(q11_h, h_pts_loc[None].expand(B, nh, 3))
     res_h = _accum_points(
         w_head,
         p11.expand(B, nh, 3),
         core.v[:, 11:12, :3].expand(B, nh, 3),
         core.v[:, 11:12, 3:6].expand(B, nh, 3),
+        mu_iso=0.35,
     )
     if res_h is not None:
         w_floor[:, 11, :3].add_(res_h[0].sum(dim=1))
@@ -1259,15 +1306,15 @@ class V2SandCfg:
     z_top: float = 0.002
     dx: float = 0.0125
     density: float = 1650.0
-    youngs_modulus: float = 4.5e5
+    youngs_modulus: float = 8.5e5
     poisson_ratio: float = 0.28
     friction_angle_deg: float = 35.0
     cohesion_pa: float = 0.0
     cohesion: float = 0.0002
-    grid_damp: float = 5.5
+    grid_damp: float = 6.5
     sdf_mu: float = 0.90
-    body_k: float | None = 180.0
-    body_c: float | None = 1.6
+    body_k: float | None = 760.0
+    body_c: float | None = 4.5
     wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
     aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['sand']
     strip_capsule_radius_m: float = 0.0015
@@ -1280,10 +1327,10 @@ class V2SandCfg:
     rope_phase_deg: float = 60.0
     settle_s: float = 0.14
     ramp_s: float = 0.28
-    mesh_hf_nx: int = 320
-    mesh_hf_ny: int = 124
+    mesh_hf_nx: int = 560
+    mesh_hf_ny: int = 180
     loose_grain_count: int = 16000
-    settle_mpm_ticks: int = 32
+    settle_mpm_ticks: int = 36
     apply_servo_filter: bool = False
     device: str = 'cuda'
 
@@ -1300,16 +1347,18 @@ class V2CohesiveSoilCfg(V2SandCfg):
 
     terrain_kind: str = 'soil'
     mpm_substeps: int = 10
-    density: float = 1850.0
+    z_bottom: float = -0.068
+    dx: float = 0.0125
+    density: float = 1820.0
     youngs_modulus: float = 1.3e5
-    poisson_ratio: float = 0.33
-    friction_angle_deg: float = 23.0
+    poisson_ratio: float = 0.34
+    friction_angle_deg: float = 22.0
     cohesion_pa: float = 600.0
     cohesion: float = 0.0
-    grid_damp: float = 5.2
+    grid_damp: float = 6.5
     sdf_mu: float = 0.95
-    body_k: float | None = 160.0
-    body_c: float | None = 1.4
+    body_k: float | None = 480.0
+    body_c: float | None = 3.8
     wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
     aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['soil']
     strip_mu: float = 0.03
@@ -1322,16 +1371,18 @@ class V2MudCfg(V2SandCfg):
 
     terrain_kind: str = 'mud'
     mpm_substeps: int = 14
+    z_bottom: float = -0.068
+    dx: float = 0.0125
     density: float = 1720.0
-    youngs_modulus: float = 7.8e4
+    youngs_modulus: float = 1.6e5
     poisson_ratio: float = 0.40
-    friction_angle_deg: float = 14.0
-    cohesion_pa: float = 680.0
+    friction_angle_deg: float = 18.0
+    cohesion_pa: float = 950.0
     cohesion: float = 0.0
-    grid_damp: float = 8.8
+    grid_damp: float = 9.5
     sdf_mu: float = 0.85
-    body_k: float | None = 140.0
-    body_c: float | None = 1.8
+    body_k: float | None = 620.0
+    body_c: float | None = 4.5
     wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
     aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['mud']
     strip_mu: float = 0.055
@@ -1671,23 +1722,23 @@ class V2GravelCfg:
     dem_substeps: int = 18
     bed_x_range: tuple[float, float] = (-2.55, 0.30)
     bed_y_range: tuple[float, float] = (-0.42, 0.42)
-    bed_z_bottom: float = -0.0365
-    n_layers: int = 3
-    xy_spacing_m: float = 0.0168
-    z_spacing_m: float = 0.0132
-    radius_range_m: tuple[float, float] = (0.0062, 0.0082)
+    bed_z_bottom: float = -0.0180
+    n_layers: int = 2
+    xy_spacing_m: float = 0.0126
+    z_spacing_m: float = 0.0092
+    radius_range_m: tuple[float, float] = (0.0044, 0.0058)
     density: float = 2600.0
     youngs_modulus: float = 2.4e6
     poisson_ratio: float = 0.25
     restitution: float = 0.22
-    mu: float = 0.86
-    mu_roll: float = 0.60
-    mu_wall: float = 0.90
-    linear_damp: float = 1.60
-    angular_damp: float = 2.40
+    mu: float = 0.95
+    mu_roll: float = 0.95
+    mu_wall: float = 0.98
+    linear_damp: float = 2.00
+    angular_damp: float = 5.00
     body_mu: float = 0.65
-    body_k: float | None = 3000.0
-    body_c: float | None = 24.0
+    body_k: float | None = 3600.0
+    body_c: float | None = 28.0
     strip_mu: float = 0.03
     wheel_half_extents: tuple[float, float, float] = V2_WHEEL_HALF_EXTENTS
     aniso_mu: tuple[float, float, float] = V2_TERRAIN_ANISO_MU['gravel']
@@ -1700,7 +1751,7 @@ class V2GravelCfg:
     rope_phase_deg: float = 60.0
     settle_s: float = 0.14
     ramp_s: float = 0.28
-    settle_dem_ticks: int = 200
+    settle_dem_ticks: int = 260
     apply_servo_filter: bool = False
     seed: int = 2039
     device: str = 'cuda'
