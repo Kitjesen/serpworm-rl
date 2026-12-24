@@ -21,7 +21,7 @@ from matplotlib import font_manager
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +61,6 @@ from record_4terrain_interaction import (
 from record_v5_wood_sim2real_video import (
     _configure_cjk_mpl,
     _hex_to_rgb,
-    _load_pil_font,
     aligned_to_world_xy,
     load_rep_5point_aligned,
 )
@@ -111,12 +110,6 @@ WARMUP_ENV_FRAMES = int(round(1.0 / ENV_DT))       # 100
 N_VID_PER_GAIT = ACTIVE_ENV_FRAMES // FRAME_STRIDE  # 200 -> 32.0 s total
 MAX_TRAIL_SEGS = N_VID_PER_GAIT - 1                 # 199
 
-GAIT_TITLE_ZH = {
-    'F30': '直线 30° · 跨日留出',
-    'F40': '直线 40° · 时序留出',
-    'L30': '左转 30° · 时序留出',
-    'R30': '右转 30° · 零样本镜像',
-}
 GAIT_SHORT_ZH = {
     'F30': '直线 30°',
     'F40': '直线 40°',
@@ -540,31 +533,6 @@ def _draw_panel_overlay(
     return np.asarray(im)
 
 
-def _draw_scene_hud(
-    rgb: np.ndarray,
-    g: str,
-    t_cur: float,
-    v_nom: float,
-    yr_nom: float,
-    accent_rgb: tuple[int, int, int],
-    font_title: ImageFont.FreeTypeFont,
-    font_meta: ImageFont.FreeTypeFont,
-) -> np.ndarray:
-    im = Image.fromarray(rgb)
-    dr = ImageDraw.Draw(im, 'RGBA')
-    dr.rounded_rectangle((18, 16, 486, 84), radius=10, fill=(255, 255, 255, 224), outline=(209, 213, 219, 225), width=1)
-    dr.rounded_rectangle((28, 28, 34, 72), radius=3, fill=(*accent_rgb, 255))
-    dr.text((46, 22), GAIT_TITLE_ZH[g], fill=(17, 24, 39, 255), font=font_title)
-    dr.text((46, 52), f'六节一体头架  |  {t_cur:04.1f} s  |  速度 {v_nom:.3f} m/s  |  偏航 {yr_nom:+.2f} °/s', fill=(55, 65, 81, 255), font=font_meta)
-
-    dr.rounded_rectangle((954, 16, 1262, 74), radius=10, fill=(255, 255, 255, 224), outline=(209, 213, 219, 225), width=1)
-    dr.ellipse((970, 29, 982, 41), fill=(31, 41, 55, 255), outline=(107, 114, 128, 255), width=1)
-    dr.text((990, 25), '六节样机：开环仿真', fill=(17, 24, 39, 255), font=font_meta)
-    dr.ellipse((970, 50, 982, 62), fill=(245, 158, 11, 255), outline=(146, 64, 14, 255), width=1)
-    dr.text((990, 46), '琥珀标点：五节实测参考', fill=(17, 24, 39, 255), font=font_meta)
-    return np.asarray(im)
-
-
 def main() -> None:
     t_all = time.perf_counter()
     _configure_cjk_mpl()
@@ -637,8 +605,6 @@ def main() -> None:
         ambient_scale=0.62, exposure=1.06, fog_density=0.0,
     )
 
-    font_title = _load_pil_font(22, bold=True)
-    font_meta = _load_pil_font(15, bold=False)
     keyframes: list[np.ndarray] = []
     kf_starts: list[np.ndarray] = []
 
@@ -754,9 +720,6 @@ def main() -> None:
                 cp = look_at_pose(eye, tuple(float(v) for v in look_s), device=dev).reshape(1, 7)
                 cam.render(body_t, cp, deform_verts=deform_t)
                 scene_rgb = _grab_rgb_u8(cam)
-                scene_rgb = _draw_scene_hud(
-                    scene_rgb, g, ei * ENV_DT, float(mg['nom_v']), float(mg['nom_yr']), c_rgb, font_title, font_meta,
-                )
                 panel_rgb = _draw_panel_overlay(
                     bg_img, mappers, ei, real_com_al, sim_com_al, real_wz, sim_wz, c_rgb,
                 )

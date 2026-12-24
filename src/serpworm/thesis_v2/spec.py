@@ -139,7 +139,7 @@ class V2ThesisTaskConfig:
         0.10, 0.08, 0.08, 0.08, 0.08, 0.08, 0.07, 0.08, 0.07, 0.28,
     )
     # Pipe geometry ranges calibrated for the 6-segment LiDAR envelope
-    pipe_entry_ahead_range_m: tuple[float, float] = (0.35, 0.70)
+    pipe_entry_ahead_range_m: tuple[float, float] = (0.08, 0.28)
     pipe_k_wall_range: tuple[float, float] = (2800.0, 3800.0)
     pipe_z_center_m: float = 0.125
     pipe_duct_height_m: float = 0.260
@@ -156,6 +156,7 @@ class V2ThesisTaskConfig:
     rigid_only: bool = False
     reward_mode: str = 'min_cot'
     collect_imu_6seg: bool = False
+    wood_calibrated: bool = False
 
 
 def load_v2_robot_spec(elements_per_strip: int = 8) -> V2RobotSpec:
@@ -226,16 +227,16 @@ def make_v2_wood_calibrated_hardware(
 ) -> HardwareConfig:
     """Return wood-board calibrated ``HardwareConfig`` for 6-segment ``integrated_head_v2``."""
     params: dict[str, Any] = {
-        'wheel_mu': 0.315704,
-        'wheel_mu_lat_ratio': 1.143415,
-        'wheel_rolling': 0.039181,
-        'wheel_clutch_drag_nm': 0.000697,
+        'wheel_mu': 0.385100,
+        'wheel_mu_lat_ratio': 0.949904,
+        'wheel_rolling': 0.035444,
+        'wheel_clutch_drag_nm': 0.000778,
         'wheel_patch_radius_m': 0.003200,
-        'yaw_kp': 13.760492,
-        'yaw_kd': 0.029875,
-        'yaw_torque_limit_nm': 1.212812,
-        'yaw_speed_limit_rad_s': 6.527635,
-        'servo_neutral_deg': 103.024580,
+        'yaw_kp': 17.833624,
+        'yaw_kd': 0.058975,
+        'yaw_torque_limit_nm': 1.115886,
+        'yaw_speed_limit_rad_s': 6.766687,
+        'servo_neutral_deg': 104.702740,
     }
     rp = Path(report_path) if report_path is not None else (
         Path(__file__).resolve().parents[3] / 'runs' / 'v2_wood_sim2real' / 'calibration_report_v2_wood.json'

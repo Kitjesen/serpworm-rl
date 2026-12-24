@@ -1291,14 +1291,47 @@ def mirror_world_model_chunks(
 ) -> dict[str, torch.Tensor]:
     """Exact Z2 (y -> -y) left-right reflection of multi-step world-model sequence chunks.
 
-    Mirrors ``obs_seq_chunks [M, K+1, H, F]``, ``actions [M, K, 14]``, optional
-    ``det_actions [M, K, 14]``, and ``est_targets [M, K+1, 7]``; preserves Z2-invariant
+    Mirrors ``obs_seq_chunks [M, K+1, H, F]``, ``actions [M, K, 14|17]``, optional
+    ``det_actions [M, K, 14|17]``, and ``est_targets [M, K+1, 7]``; preserves Z2-invariant
     ``risk_targets``, ``next_risk_targets``, ``rew_targets``, ``valid_mask``, and ``valid_incl_term``.
     """
     obs = chunks['obs_seq_chunks']
     act = chunks['actions']
     est = chunks['est_targets']
     dev = obs.device
+    act_dim = int(act.shape[-1])
+    if act_dim == 17:
+        from serpworm.thesis_v2.obs import get_frame_dim, get_v2_thesis_mirror_tables
+
+        obs_dim = int(obs.shape[-1])
+        layout_map = {
+            60: (False, False),
+            64: (False, True),
+            77: (True, False),
+            81: (True, True),
+        }
+        if obs_dim in layout_map:
+            inc_qe, inc_po = layout_map[obs_dim]
+        else:
+            inc_qe, inc_po = bool(include_q_err), bool(include_path_obs)
+            exp_dim = get_frame_dim(include_q_err=inc_qe, include_path_obs=inc_po)
+            if obs_dim != exp_dim:
+                raise ValueError(f'6-segment obs_dim={obs_dim} does not match expected {exp_dim}')
+        obs_p, obs_s, _, _, est_s, lat_p, lat_s = get_v2_thesis_mirror_tables(
+            dev, include_q_err=inc_qe, include_path_obs=inc_po
+        )
+        m_obs = obs.index_select(-1, obs_p) * obs_s.to(dtype=obs.dtype)
+        m_act = act.index_select(-1, lat_p) * lat_s.to(dtype=act.dtype)
+        m_est = est * est_s.to(dtype=est.dtype)
+        out = dict(chunks)
+        out['obs_seq_chunks'] = m_obs
+        out['actions'] = m_act
+        out['est_targets'] = m_est
+        if 'det_actions' in chunks and chunks['det_actions'] is not None:
+            da = chunks['det_actions']
+            out['det_actions'] = da.index_select(-1, lat_p) * lat_s.to(dtype=da.dtype)
+        return out
+
     p10 = torch.tensor(_WM_PAIR_SWAP_10, device=dev, dtype=torch.long)
 
     m_obs = obs.clone()
@@ -1351,7 +1384,7 @@ def build_autonomous_model_from_ckpt(
     ckpt: dict,
     device: str | torch.device = 'cpu',
 ) -> ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic:
-    """Instantiate and load either legacy EstNet (v6-v8) or FlexWM (v9.0 / v9.1) model from a checkpoint dict."""
+    """Instantiate and load EstNet (v6-v8), HIM-DreamWaQ, or FlexWM (v9.0 / v9.1) from a checkpoint dict."""
     arch = str(ckpt.get('arch', 'estnet')).lower()
     if arch == 'flexwm' or ckpt.get('wm_config') is not None:
         wm_raw = dict(ckpt.get('wm_config') or {})
@@ -1367,13 +1400,27 @@ def build_autonomous_model_from_ckpt(
             wm_raw['actor_expert_dim'] = int(state_dict['actor_moe.w_out'].shape[1])
         valid_fields = {f.name for f in dc_fields(WorldModelConfig)}
         wm_cfg = WorldModelConfig(**{k: v for k, v in wm_raw.items() if k in valid_fields})
-        model: ProprioceptiveEstimatorActorCritic | ProprioWorldModelActorCritic = ProprioWorldModelActorCritic(
+        model: nn.Module = ProprioWorldModelActorCritic(
             frame_size=int(ckpt['frame_size']),
             history_len=int(ckpt['history_len']),
             privileged_size=int(ckpt['privileged_size']),
             est_size=int(ckpt.get('est_size', 7)),
             action_size=int(ckpt['action_size']),
             config=wm_cfg,
+        ).to(device)
+    elif arch == 'him_dreamwaq' or ckpt.get('him_config') is not None:
+        from serpworm.rl.him_dreamwaq import HIMDreamWaQActorCritic, HIMDreamWaQConfig
+
+        him_raw = dict(ckpt.get('him_config') or {})
+        valid_fields = {f.name for f in dc_fields(HIMDreamWaQConfig)}
+        him_cfg = HIMDreamWaQConfig(**{k: v for k, v in him_raw.items() if k in valid_fields})
+        model = HIMDreamWaQActorCritic(
+            frame_size=int(ckpt['frame_size']),
+            history_len=int(ckpt['history_len']),
+            privileged_size=int(ckpt['privileged_size']),
+            est_size=int(ckpt.get('est_size', 7)),
+            action_size=int(ckpt['action_size']),
+            config=him_cfg,
         ).to(device)
     else:
         model = ProprioceptiveEstimatorActorCritic(

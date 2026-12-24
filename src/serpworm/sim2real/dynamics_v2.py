@@ -47,7 +47,7 @@ V2_ELS = 8
 V2_SUBSTEPS_PER_FRAME = int(round(ENV_DT / V2_SIM_DT))  # 20
 V2_FIXED_TENDON_SLACK_M = 0.0
 V2_FIXED_PATCH_RADIUS_M = 0.0032
-V2_FIXED_WAVE_AMP_NOM_M = 0.00004
+V2_FIXED_WAVE_AMP_NOM_M = 0.0
 V2_NEUTRAL_REF_DEG = 90.0
 V2_ACTIVE_IDX: tuple[int, ...] = (0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
 V2_MARKER_PLATE_OFFSET = 0  # even plates 0,2,4,6,8,10
@@ -75,13 +75,13 @@ V2_PARAM_NAMES: tuple[str, ...] = (
 )
 
 V2_PARAM_BOUNDS_LO = np.array([
-    0.30,    # 0: wheel_mu (coupled wheel_pivot_mu == wheel_mu)
+    0.38,    # 0: wheel_mu (coupled wheel_pivot_mu == wheel_mu; authentic rubber-on-birch floor)
     0.85,    # 1: wheel_mu_lat_ratio
-    0.008,   # 2: wheel_rolling
+    0.012,   # 2: wheel_rolling
     0.0001,  # 3: wheel_clutch_drag_nm
     0.0012,  # 4: wheel_patch_radius_m (fixed to V2_FIXED_PATCH_RADIUS_M in 14D LM)
     10.0,    # 5: yaw_kp
-    0.025,   # 6: yaw_kd
+    0.055,   # 6: yaw_kd (authentic damped bus servo)
     0.72,    # 7: yaw_torque_limit_nm
     4.5,     # 8: yaw_speed_limit_rad_s
     92.0,    # 9: servo_neutral_deg (> 90 deg neutral ref -> live tendon preload!)
@@ -99,7 +99,7 @@ V2_PARAM_BOUNDS_HI = np.array([
     0.0028,
     0.0080,
     34.0,
-    0.35,
+    0.32,
     1.85,
     9.5,
     122.0,
@@ -111,21 +111,21 @@ V2_PARAM_BOUNDS_HI = np.array([
 ], dtype=np.float64)
 
 V2_PARAM_SEED_INIT = np.array([
-    0.34,    # wheel_mu
-    1.12,    # wheel_mu_lat_ratio
-    0.036,   # wheel_rolling
-    0.00075, # wheel_clutch_drag_nm
+    0.44,    # wheel_mu
+    0.98,    # wheel_mu_lat_ratio
+    0.035,   # wheel_rolling
+    0.00082, # wheel_clutch_drag_nm
     V2_FIXED_PATCH_RADIUS_M,  # wheel_patch_radius_m (fixed during 14D LM)
     15.5,    # yaw_kp
-    0.08,    # yaw_kd
-    1.20,    # yaw_torque_limit_nm
-    6.8,     # yaw_speed_limit_rad_s
-    103.0,   # servo_neutral_deg
-    138.0,   # phi_start_deg
+    0.10,    # yaw_kd
+    1.04,    # yaw_torque_limit_nm
+    6.4,     # yaw_speed_limit_rad_s
+    103.5,   # servo_neutral_deg
+    148.0,   # phi_start_deg
     +0.12,   # b_0_oct28_deg
     +0.60,   # b_0_nov3_deg
-    1.75,    # s_L_scale
-    -1.80,   # b_L_unif_deg
+    1.90,    # s_L_scale
+    -1.60,   # b_L_unif_deg
 ], dtype=np.float64)
 
 
@@ -142,11 +142,11 @@ class V2WoodDynamicsConfig:
 
     sim_dt: float = V2_SIM_DT
     elements_per_strip: int = V2_ELS
-    n_lm_iters_fast: int = 5
+    n_lm_iters_fast: int = 6
     fast_rollout_s: float = 6.5
-    n_lm_iters_full: int = 2
+    n_lm_iters_full: int = 3
     full_rollout_s: float = 10.0
-    reg_weight: float = 0.12
+    reg_weight: float = 0.14
     mc_warmup_s: float = 1.0
     mc_record_s: float = 10.0
     seed: int = 202612226
@@ -464,6 +464,11 @@ def _batch_metrics_v2(
     c3, *_ = np.linalg.lstsq(X3, WZ_act[:, :, 2], rcond=None)
     w3_s3 = np.hypot(c3[0], c3[1])
 
+    # Velocity stationarity drift (late window minus early window) to penalize runaway acceleration
+    i_e0, i_e1 = max(0, int(0.10 * T)), max(1, int(0.45 * T))
+    i_l0, i_l1 = max(i_e1, int(0.55 * T)), max(i_e1 + 1, int(0.90 * T))
+    v_drift = v_fwd_t[i_l0:i_l1].mean(axis=0) - v_fwd_t[i_e0:i_e1].mean(axis=0)
+
     wz6_rms = np.sqrt(np.mean(WZ_act * WZ_act, axis=0))
     return {
         'x_al': x_al,
@@ -471,6 +476,7 @@ def _batch_metrics_v2(
         'hdg_deg': hdg_deg,
         'v_fwd_t': v_fwd_t,
         'v_fwd': v_fwd_t.mean(axis=0),
+        'v_drift': v_drift,
         'v_lat_rms': np.sqrt(np.mean(v_lat_t * v_lat_t, axis=0)),
         'yaw_rate': yaw_rate,
         'hdg_1f_deg': hdg_1f,
@@ -594,6 +600,24 @@ def _eval_v2_train3_batch(
     return m
 
 
+def _compute_train_v_drift_targets(data: dict[str, Any]) -> dict[str, float]:
+    """Compute steady-state velocity drift targets strictly from training splits."""
+    targets: dict[str, float] = {}
+    for g in ('F30', 'F40', 'L30'):
+        drifts: list[float] = []
+        for tr in data['gaits'][g].get('train_trials', []):
+            vt = np.asarray(tr.get('v_fwd_t', []), dtype=np.float64)[:901]
+            n = len(vt)
+            if n >= 200:
+                i_e0, i_e1 = max(0, int(0.10 * n)), max(1, int(0.45 * n))
+                i_l0, i_l1 = max(i_e1, int(0.55 * n)), max(i_e1 + 1, int(0.90 * n))
+                e_seg, l_seg = vt[i_e0:i_e1], vt[i_l0:i_l1]
+                if np.all(np.isfinite(e_seg)) and np.all(np.isfinite(l_seg)):
+                    drifts.append(float(l_seg.mean() - e_seg.mean()))
+        targets[g] = float(np.mean(drifts)) if drifts else 0.0
+    return targets
+
+
 def _compute_v2_train3_residuals(
     m: dict[str, np.ndarray],
     X_pop: np.ndarray,
@@ -602,16 +626,19 @@ def _compute_v2_train3_residuals(
     tr_l30: dict[str, Any],
     *,
     reg_weight: float = 0.06,
+    v_drift_targets: dict[str, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute exact 39-D physical residual matrix [N, 39] on F30/F40/L30 early-10 ONLY."""
+    """Compute exact 42-D physical residual matrix [N, 42] on F30/F40/L30 early-10 ONLY."""
     N = X_pop.shape[0]
     cols: list[np.ndarray] = []
+    vd_tgts = v_drift_targets or {}
     for gi, gname, tr in ((0, 'F30', tr_f30), (1, 'F40', tr_f40), (2, 'L30', tr_l30)):
         sl = slice(gi * N, (gi + 1) * N)
         dphi = ((m['phi0_deg'][sl] - tr['phi0_mean_deg'] + 180.0) % 360.0) - 180.0
         w3_wt = math.sqrt(2.8 if gname == 'F40' else 1.8)
         cols.extend([
             math.sqrt(4.5) * (m['v_fwd'][sl] - tr['v_fwd_mean']) / 0.014,
+            math.sqrt(3.0) * (m['v_drift'][sl] - float(vd_tgts.get(gname, 0.0))) / 0.025,
             math.sqrt(0.25) * (m['v_lat_rms'][sl] - tr['v_lat_rms_mean']) / 0.010,
             math.sqrt(4.0) * (m['yaw_rate'][sl] - tr['yaw_rate_mean']) / 0.35,
             math.sqrt(0.25) * (m['hdg_1f_deg'][sl] - tr['hdg_1f_mean']) / 0.65,
@@ -649,6 +676,7 @@ def _run_v2_identifiability_audit(
     tr_f40: dict[str, Any],
     tr_l30: dict[str, Any],
     cfg: V2WoodDynamicsConfig,
+    v_drift_targets: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     act = list(V2_ACTIVE_IDX)
     active_names = [V2_PARAM_NAMES[i] for i in act]
@@ -668,7 +696,7 @@ def _run_v2_identifiability_audit(
         h_used[d] = 0.5 * (X_fd[2 * d, d] - X_fd[2 * d + 1, d])
 
     n_chunk = core.batch // 3
-    res_pm = np.zeros((2 * dim, 39), dtype=np.float64)
+    res_pm: np.ndarray | None = None
     ok_pm = np.zeros(2 * dim, dtype=bool)
     for start in range(0, 2 * dim, n_chunk):
         end = min(start + n_chunk, 2 * dim)
@@ -680,12 +708,17 @@ def _run_v2_identifiability_audit(
             core, X_pad15, rollout_s=cfg.fast_rollout_s, stride=2, pivot_mu=float(x_best14[0]),
         )
         R_c, _, ok_c = _compute_v2_train3_residuals(
-            m_c, X_pad15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
+            m_c, X_pad15, tr_f30, tr_f40, tr_l30,
+            reg_weight=cfg.reg_weight, v_drift_targets=v_drift_targets,
         )
+        if res_pm is None:
+            res_pm = np.zeros((2 * dim, R_c.shape[1]), dtype=np.float64)
         res_pm[start:end] = R_c[:k_act]
         ok_pm[start:end] = ok_c[:k_act]
 
-    J = np.zeros((39, dim), dtype=np.float64)
+    assert res_pm is not None
+    n_res = int(res_pm.shape[1])
+    J = np.zeros((n_res, dim), dtype=np.float64)
     for d in range(dim):
         if ok_pm[2 * d] and ok_pm[2 * d + 1]:
             step_norm = (2.0 * h_used[d]) / max(span[d], 1e-12)
@@ -776,6 +809,7 @@ def _diag_v2_4gaits_nominal(
         ve = 100.0 * abs(m['v_fwd'][gi] - te['v_fwd_mean']) / max(abs(te['v_fwd_mean']), 1e-9)
         print(
             f"  {g}: v={m['v_fwd'][gi]:.3f} (real {te['v_fwd_mean']:.3f}, {ve:.1f}%) "
+            f"dv={m['v_drift'][gi]:+.3f} "
             f"vl={m['v_lat_rms'][gi]:.3f} ({te['v_lat_rms_mean']:.3f}) "
             f"yr={m['yaw_rate'][gi]:+.2f} ({te['yaw_rate_mean']:+.2f}) "
             f"h1={m['hdg_1f_deg'][gi]:.1f} ({te['hdg_1f_mean']:.1f}) "
@@ -796,6 +830,8 @@ def run_v2_wood_calibration(
     tr_f30 = data['gaits']['F30']['train']
     tr_f40 = data['gaits']['F40']['train']
     tr_l30 = data['gaits']['L30']['train']
+    v_drift_targets = _compute_train_v_drift_targets(data)
+    print(f"[V2 Wood Train Drift Targets] { {k: round(v, 4) for k, v in v_drift_targets.items()} }", flush=True)
     act = list(V2_ACTIVE_IDX)
     dim = len(act)  # 14 free params (wheel_patch_radius_m fixed to V2_FIXED_PATCH_RADIUS_M)
     assert dim == 14
@@ -817,15 +853,19 @@ def run_v2_wood_calibration(
 
     X_init14 = lo[None, :] + (0.12 + 0.76 * _halton(N, dim)) * span[None, :]
     # 14 active cols: [mu, mu_lat, rr, t0, kp, kd, tlim, slim, neu, phi0, b0_oct, b0_nov, s_L, b_L]
-    X_init14[0] = np.array([0.32, 1.15, 0.040, 0.00073, 15.2, 0.06, 1.22, 6.8, 102.7, 125.0, 0.12, 0.60, 1.75, -1.80], dtype=np.float64)
-    X_init14[1] = np.array([0.35, 1.12, 0.036, 0.00075, 15.8, 0.08, 1.18, 7.0, 103.5, 138.0, 0.12, 0.58, 1.50, -1.70], dtype=np.float64)
-    X_init14[2] = np.array([0.38, 1.06, 0.032, 0.00078, 16.5, 0.11, 1.12, 7.1, 104.5, 148.0, 0.10, 0.55, 1.95, -1.90], dtype=np.float64)
-    X_init14[3] = np.array([0.42, 1.02, 0.028, 0.00080, 17.0, 0.14, 1.08, 7.2, 105.5, 160.0, 0.10, 0.50, 2.15, -2.00], dtype=np.float64)
+    X_init14[0] = np.array([0.40, 1.05, 0.036, 0.00078, 15.0, 0.09, 1.12, 6.6, 103.0, 145.0, 0.12, 0.62, 1.85, -1.50], dtype=np.float64)
+    X_init14[1] = np.array([0.44, 0.98, 0.035, 0.00082, 15.5, 0.10, 1.04, 6.4, 103.5, 148.0, 0.12, 0.60, 1.90, -1.60], dtype=np.float64)
+    X_init14[2] = np.array([0.46, 0.95, 0.036, 0.00085, 16.0, 0.11, 1.10, 6.5, 103.0, 148.0, 0.12, 0.60, 1.95, -1.50], dtype=np.float64)
+    X_init14[3] = np.array([0.48, 0.94, 0.034, 0.00080, 17.0, 0.12, 0.98, 6.3, 104.0, 152.0, 0.10, 0.58, 1.80, -1.70], dtype=np.float64)
+    X_init14[4] = np.array([0.52, 0.92, 0.030, 0.00085, 18.0, 0.14, 0.95, 6.5, 104.5, 158.0, 0.10, 0.55, 1.70, -1.80], dtype=np.float64)
     X_init14 = np.clip(X_init14, s_lo, s_hi)
     X_init15 = _expand_14_to_15(X_init14)
 
     m0 = _eval_v2_train3_batch(core, X_init15, rollout_s=cfg.fast_rollout_s, stride=2)
-    _, loss0, ok0 = _compute_v2_train3_residuals(m0, X_init15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight)
+    _, loss0, ok0 = _compute_v2_train3_residuals(
+        m0, X_init15, tr_f30, tr_f40, tr_l30,
+        reg_weight=cfg.reg_weight, v_drift_targets=v_drift_targets,
+    )
     best_idx = int(np.argmin(loss0))
     if not bool(ok0[best_idx]):
         raise RuntimeError('All integrated_head_v2 warm multi-start seeds failed!')
@@ -866,13 +906,14 @@ def run_v2_wood_calibration(
 
             m_j = _eval_v2_train3_batch(core, X_jac15, rollout_s=roll_s, stride=stride, pivot_mu=float(x_best14[0]))
             R_j, loss_j, ok_j = _compute_v2_train3_residuals(
-                m_j, X_jac15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
+                m_j, X_jac15, tr_f30, tr_f40, tr_l30,
+                reg_weight=cfg.reg_weight, v_drift_targets=v_drift_targets,
             )
             if not bool(ok_j[0]):
                 raise RuntimeError(f'V2 LM base point failed at {phase_name} iter {it + 1}!')
             base_loss_eval = float(loss_j[0])
             r0 = R_j[0]
-            J = np.zeros((39, dim), dtype=np.float64)
+            J = np.zeros((R_j.shape[1], dim), dtype=np.float64)
             for d in range(dim):
                 if ok_j[1 + d] and abs(du_fd[d]) > 1e-9:
                     J[:, d] = (R_j[1 + d] - r0) / du_fd[d]
@@ -913,7 +954,8 @@ def run_v2_wood_calibration(
 
             m_t = _eval_v2_train3_batch(core, X_try15, rollout_s=roll_s, stride=stride, pivot_mu=float(x_best14[0]))
             _, loss_t, ok_t = _compute_v2_train3_residuals(
-                m_t, X_try15, tr_f30, tr_f40, tr_l30, reg_weight=cfg.reg_weight,
+                m_t, X_try15, tr_f30, tr_f40, tr_l30,
+                reg_weight=cfg.reg_weight, v_drift_targets=v_drift_targets,
             )
             best_t = int(np.argmin(loss_t))
             prev_ref = cur_loss if phase_name == 'FAST' else (base_loss_eval if it == 0 else cur_loss)
@@ -956,7 +998,7 @@ def run_v2_wood_calibration(
     lm_full_hist.extend(_run_lm_phase('FULL', cfg.n_lm_iters_full, cfg.full_rollout_s, 1, 0.06))
 
     ident = (
-        _run_v2_identifiability_audit(core, x_best14, tr_f30, tr_f40, tr_l30, cfg)
+        _run_v2_identifiability_audit(core, x_best14, tr_f30, tr_f40, tr_l30, cfg, v_drift_targets=v_drift_targets)
         if cfg.run_identifiability_audit else {}
     )
     del core
@@ -1094,40 +1136,40 @@ def sample_v2_mc_params(
 
     si = slice(1, B)
     out['slope_x'][si] = _anti_normal(0.0008, (n_mc,))
-    out['slope_y'][si] = _anti_normal(0.0014, (n_mc,))
-    out['wave_amp'][si] = _anti_uniform(0.00001, 0.00007, (n_mc,))
+    out['slope_y'][si] = _anti_normal(0.0018, (n_mc,))
+    out['wave_amp'][si] = _anti_uniform(0.0, 0.00004, (n_mc,))
     out['wave_kx'][si] = _anti_uniform(4.0, 8.0, (n_mc,))
     out['wave_ky'][si] = _anti_uniform(4.0, 8.0, (n_mc,))
     out['wave_phase_x'][si] = _anti_phase()
     out['wave_phase_y'][si] = _anti_phase()
 
-    out['wheel_mu'][si] = np.clip(x_nom[0] * (1.0 + _anti_normal(0.008, (n_mc,))), 0.18, 0.88)
+    out['wheel_mu'][si] = np.clip(x_nom[0] * (1.0 + _anti_normal(0.008, (n_mc,))), 0.18, 0.92)
     out['grain_mult'][si] = np.clip(1.0 + _anti_normal(0.009, (n_mc, 12)), 0.96, 1.04)
-    out['mu_lat_ratio'][si] = np.clip(x_nom[1] * (1.0 + _anti_normal(0.012, (n_mc,))), 0.80, 1.45)
-    out['wheel_rolling'][si] = np.clip(x_nom[2] * (1.0 + _anti_normal(0.020, (n_mc,))), 0.004, 0.080)
-    out['clutch_drag_nm'][si] = np.clip(x_nom[3] * (1.0 + _anti_normal(0.025, (n_mc,))), 0.00005, 0.0040)
-    out['patch_radius_m'][si] = np.clip(x_nom[4] * (1.0 + _anti_normal(0.025, (n_mc,))), 0.0008, 0.010)
+    out['mu_lat_ratio'][si] = np.clip(x_nom[1] * (1.0 + _anti_normal(0.010, (n_mc,))), 0.65, 1.60)
+    out['wheel_rolling'][si] = np.clip(x_nom[2] * (1.0 + _anti_normal(0.018, (n_mc,))), 0.004, 0.090)
+    out['clutch_drag_nm'][si] = np.clip(x_nom[3] * (1.0 + _anti_normal(0.020, (n_mc,))), 0.00002, 0.0045)
+    out['patch_radius_m'][si] = np.clip(x_nom[4] * (1.0 + _anti_normal(0.025, (n_mc,))), 0.0005, 0.012)
 
     out['backlash_deg'][si] = np.clip(FIXED_BACKLASH_DEG + _anti_normal(0.22, (n_mc,)), 0.90, 2.70)
     out['static_mu_ratio'][si] = np.clip(FIXED_STATIC_MU_RATIO + _anti_normal(0.025, (n_mc,)), 1.06, 1.24)
     out['plate_masses'][si] = pm0[None, :] * np.clip(1.0 + _anti_normal(0.012, (n_mc, 12)), 0.96, 1.04)
     out['rayleigh_beta'][si] = np.clip(FIXED_RAYLEIGH_BETA * (1.0 + _anti_normal(0.08, (n_mc,))), 0.00025, 0.0009)
-    out['servo_neutral_deg'][si] = np.clip(x_nom[9] + _anti_normal(0.65, (n_mc,)), 90.5, 130.0)
-    out['tendon_slack_m'][si] = np.clip(V2_FIXED_TENDON_SLACK_M + _anti_normal(0.0003, (n_mc,)), -0.001, 0.001)
+    out['servo_neutral_deg'][si] = np.clip(x_nom[9] + _anti_normal(0.40, (n_mc,)), 90.2, 130.0)
+    out['tendon_slack_m'][si] = np.clip(V2_FIXED_TENDON_SLACK_M + _anti_normal(0.00018, (n_mc,)), -0.0008, 0.0008)
     out['capstan_mt'][si] = _anti_uniform(0.16, 0.20, (n_mc,))
 
-    out['yaw_kp'][si] = np.clip(x_nom[5] * (1.0 + _anti_normal(0.018, (n_mc,))), 8.0, 40.0)
-    out['yaw_kd'][si] = np.clip(x_nom[6] * (1.0 + _anti_normal(0.025, (n_mc,))), 0.04, 0.42)
-    out['yaw_tlim'][si] = np.clip(x_nom[7] * (1.0 + _anti_normal(0.015, (n_mc,))), 0.55, 2.10)
-    out['yaw_slim'][si] = np.clip(x_nom[8] * (1.0 + _anti_normal(0.020, (n_mc,))), 4.0, 11.5)
+    out['yaw_kp'][si] = np.clip(x_nom[5] * (1.0 + _anti_normal(0.014, (n_mc,))), 6.0, 44.0)
+    out['yaw_kd'][si] = np.clip(x_nom[6] * (1.0 + _anti_normal(0.020, (n_mc,))), 0.02, 0.45)
+    out['yaw_tlim'][si] = np.clip(x_nom[7] * (1.0 + _anti_normal(0.010, (n_mc,))), 0.45, 2.30)
+    out['yaw_slim'][si] = np.clip(x_nom[8] * (1.0 + _anti_normal(0.012, (n_mc,))), 3.0, 12.5)
     out['yaw_sf_nm'][si] = np.clip(FIXED_YAW_SF_NM + _anti_normal(0.005, (n_mc,)), 0.018, 0.052)
     out['servo_db_deg'][si] = _anti_uniform(0.35, 0.65, (n_mc,))
     out['tau_s'][si] = _anti_uniform(0.027, 0.033, (n_mc,))
 
-    out['bias_jitter_deg'][si] = _anti_normal(0.055, (n_mc, 1)) + _anti_normal(0.035, (n_mc, 5))
+    out['bias_jitter_deg'][si] = _anti_normal(0.14, (n_mc, 1)) + _anti_normal(0.05, (n_mc, 5))
     out['amp_mult'][si] = np.clip(1.0 + _anti_normal(0.007, (n_mc, 5)), 0.96, 1.04)
     out['phase_jitter_deg'][si] = _anti_normal(0.8, (n_mc, 5))
-    out['init_yaw_deg'][si] = _anti_normal(1.4, (n_mc,))
+    out['init_yaw_deg'][si] = _anti_normal(1.6, (n_mc,))
     out['init_rplay_frac'][si] = _anti_uniform(0.0, 1.0, (n_mc,))
     return out
 

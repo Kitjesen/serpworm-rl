@@ -309,11 +309,16 @@ def test_v2_wood_equilibrium_and_live_preload() -> None:
 
 
 def test_v2_mc_antithetic_centering() -> None:
-    from serpworm.sim2real.dynamics_v2 import V2_PARAM_SEED_INIT, sample_v2_mc_params
+    from serpworm.sim2real.dynamics_v2 import (
+        V2_PARAM_BOUNDS_HI,
+        V2_PARAM_BOUNDS_LO,
+        V2_PARAM_SEED_INIT,
+        sample_v2_mc_params,
+    )
 
     cal_stub = {'params15': V2_PARAM_SEED_INIT.tolist()}
     mc = sample_v2_mc_params(cal_stub, n_mc=64, seed=2026)
-    assert math.isclose(float(mc['wave_amp'][0]), float(mc['wave_amp'][1:].mean()), abs_tol=1e-12)
+    assert mc['wave_amp'][0] == 0.0
     assert mc['slope_x'][0] == 0.0
     assert mc['slope_y'][0] == 0.0
     assert float(mc['wheel_mu'][0]) == float(V2_PARAM_SEED_INIT[0])
@@ -324,6 +329,17 @@ def test_v2_mc_antithetic_centering() -> None:
     assert abs(float(mc['init_yaw_deg'][1:].mean())) < 1e-12
     assert abs(float(mc['bias_jitter_deg'][1:].mean())) < 1e-12
 
+    # Ensure zero asymmetric clipping anywhere across [V2_PARAM_BOUNDS_LO, V2_PARAM_BOUNDS_HI]
+    checked_keys = (
+        'wheel_mu', 'mu_lat_ratio', 'wheel_rolling', 'clutch_drag_nm', 'patch_radius_m',
+        'yaw_kp', 'yaw_kd', 'yaw_tlim', 'yaw_slim', 'servo_neutral_deg',
+    )
+    for bound_vec in (V2_PARAM_BOUNDS_LO, V2_PARAM_BOUNDS_HI):
+        mc_b = sample_v2_mc_params({'params15': bound_vec.tolist()}, n_mc=64, seed=2027)
+        for k in checked_keys:
+            err = abs(float(mc_b[k][1:].mean()) - float(mc_b[k][0]))
+            assert err < 1e-9, f'Asymmetric MC clipping on {k} at bound: mean={mc_b[k][1:].mean()}, nom={mc_b[k][0]}'
+
 
 def test_v2_wood_report_invariants() -> None:
     if not V2_WOOD_REPORT_PATH.is_file():
@@ -332,9 +348,12 @@ def test_v2_wood_report_invariants() -> None:
     assert report['robot_model'] == 'integrated_head_v2'
     assert report['num_segments'] == 6
     assert report['provenance']['git_sha'] != 'unknown'
+    assert report['summary_4gait']['max_abs_mc_nom_z'] < 2.2
     cal = report['calibrated_params']
     assert cal['wheel_pivot_mu'] == cal['wheel_mu']
     assert cal['rest_tendon_tension_n'] > 0.1
+    assert cal['identifiability']['jacobian_cond'] < 800.0
+    assert len(cal['identifiability']['clamped_params']) == 0
     assert report['metrics']['R30']['mc_yr_mean'] > 0.0
     assert report['metrics']['L30']['mc_yr_mean'] < 0.0
     for g in GAIT_ORDER:

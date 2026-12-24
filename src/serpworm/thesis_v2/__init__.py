@@ -26,6 +26,7 @@ from serpworm.thesis_v2.spec import (
     build_v2_terrain_table,
     load_v2_robot_spec,
     make_v2_thesis_hardware,
+    make_v2_wood_calibrated_hardware,
 )
 
 __all__ = [
@@ -52,5 +53,6 @@ __all__ = [
     'get_v2_thesis_mirror_tables',
     'load_v2_robot_spec',
     'make_v2_thesis_hardware',
+    'make_v2_wood_calibrated_hardware',
     'mirror_v2_thesis_batch',
 ]

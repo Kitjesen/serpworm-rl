@@ -9,6 +9,7 @@ robot state resident in warp-private shared memory across all substeps and senso
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import numpy as np
 import torch
@@ -85,6 +86,7 @@ class RomCore:
             self.tendon_damping = float(getattr(hardware, 'tendon_damping_ns_m', 0.5))
             self.tendon_y_m = float(getattr(hardware, 'tendon_y_m', 0.0285))
             self.tendon_rest_base = float(getattr(hardware, 'tendon_rest_base_m', 0.101))
+            self.tendon_neutral_ref_rad = float(getattr(hardware, 'tendon_neutral_ref_rad', 0.0))
             self.wheel_radius = float(getattr(hardware, 'wheel_radius_m', 0.018))
             self.contact_model = str(getattr(hardware, 'contact_model', 'kelvin'))
             self.implicit_contact = bool(getattr(hardware, 'implicit_contact', False))
@@ -121,6 +123,7 @@ class RomCore:
             self.horn_radius, self.guide_dist, self.tendon_slack = 0.0235, 0.035, 0.0
             self.tendon_stiffness, self.tendon_damping, self.tendon_y_m = 2000.0, 0.5, 0.0285
             self.tendon_rest_base, self.wheel_radius = 0.101, 0.018
+            self.tendon_neutral_ref_rad = 0.0
             self.contact_model, self.implicit_contact = 'kelvin', False
             self.ground_kn, self.ground_cn = 5000.0, 8.0
             self.ground_hc_k, self.ground_hc_alpha, self.ground_soil_exp = 1.6e5, 3.5, 1.5
@@ -298,6 +301,26 @@ class RomCore:
     def _get_gravity_z(self) -> float:
         """Return vertical gravitational acceleration matching ROM CUDA kernels (-9.81 m/s^2)."""
         return -9.81
+
+    def _takeup_raw_scalar(self, sv: float) -> float:
+        g = float(self.guide_dist)
+        r = float(self.horn_radius)
+        sv_f = max(float(sv), 0.0)
+        chord = math.sqrt(max(g * g + r * r - 2.0 * g * r * math.cos(sv_f), 1e-24))
+        if self.tendon_crank_mode:
+            return chord - (g - r)
+        rg = max(-1.0, min(1.0, r / max(g, 1e-9)))
+        alpha = math.acos(rg)
+        tbase = math.sqrt(max(g * g - r * r, 0.0))
+        return (chord if sv_f <= alpha else (tbase + r * (sv_f - alpha))) - (g - r)
+
+    @property
+    def _tendon_rest_base_effective(self) -> float:
+        """Rest-base length shifted by takeup(tendon_neutral_ref_rad) so kernels using raw takeup match GPUCore._takeup_rel."""
+        sv_ref = max(float(self.tendon_neutral_ref_rad), 0.0)
+        if sv_ref > 0.0:
+            return float(self.tendon_rest_base) + self._takeup_raw_scalar(sv_ref)
+        return float(self.tendon_rest_base)
 
     def capture(self, steps: int = 1) -> None:
         """No-op: persistent warp-SMEM CUDA kernel already executes all substeps in 1 launch."""

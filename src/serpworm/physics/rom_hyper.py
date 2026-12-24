@@ -201,11 +201,11 @@ class RomHyperCore(RomCore):
         state_floats, param_floats = _hyper_layout_sizes(self.count)
         self._soa_stride = ((self.batch + 31) // 32) * 32
         dev = self.device
-        self._st_soa = torch.empty((state_floats, self._soa_stride), device=dev, dtype=torch.float32)
-        self._pr_soa = torch.empty((param_floats, self._soa_stride), device=dev, dtype=torch.float32)
-        self._step_snap_soa = torch.empty((_SNAP_FLOATS, self._soa_stride), device=dev, dtype=torch.float32)
-        self._chol_ws = torch.empty((90 * self.count, self._soa_stride), device=dev, dtype=torch.float32)
-        self._scratch_ws = torch.empty((6 * (self.P - 2), self._soa_stride), device=dev, dtype=torch.float32)
+        self._st_soa = torch.zeros((state_floats, self._soa_stride), device=dev, dtype=torch.float32)
+        self._pr_soa = torch.zeros((param_floats, self._soa_stride), device=dev, dtype=torch.float32)
+        self._step_snap_soa = torch.zeros((_SNAP_FLOATS, self._soa_stride), device=dev, dtype=torch.float32)
+        self._chol_ws = torch.zeros((90 * self.count, self._soa_stride), device=dev, dtype=torch.float32)
+        self._scratch_ws = torch.zeros((6 * (self.P - 2), self._soa_stride), device=dev, dtype=torch.float32)
 
         self._const_tag = 0
         self._rom_consts_packed = torch.empty(0, device=dev, dtype=torch.float32)
@@ -369,7 +369,7 @@ class RomHyperCore(RomCore):
             ctypes.c_float(float(self.rayleigh_alpha)),
             ctypes.c_int(1 if self.strip_node_contact else 0),
             ctypes.c_float(float(self.wheel_mass_kg)), ctypes.c_float(float(self.rom.L_rest)),
-            ctypes.c_float(float(self.wheel_radius)), ctypes.c_float(float(self.tendon_rest_base)),
+            ctypes.c_float(float(self.wheel_radius)), ctypes.c_float(float(self._tendon_rest_base_effective)),
             _ptr_val(self._st_soa), _ptr_val(self._pr_soa),
             _ptr_val(self._chol_ws), _ptr_val(self._scratch_ws),
             _ptr_val(self.failed),
@@ -460,7 +460,7 @@ class RomHyperCore(RomCore):
             ctypes.c_float(float(self.rayleigh_alpha)),
             ctypes.c_int(1 if self.strip_node_contact else 0),
             ctypes.c_float(float(self.wheel_mass_kg)), ctypes.c_float(float(self.rom.L_rest)),
-            ctypes.c_float(float(self.wheel_radius)), ctypes.c_float(float(self.tendon_rest_base)),
+            ctypes.c_float(float(self.wheel_radius)), ctypes.c_float(float(self._tendon_rest_base_effective)),
             _ptr_val(self._st_soa), _ptr_val(self._pr_soa),
             _ptr_val(self._chol_ws), _ptr_val(self._scratch_ws),
             _ptr_val(self.failed),

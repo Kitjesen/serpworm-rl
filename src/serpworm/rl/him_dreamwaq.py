@@ -59,6 +59,7 @@ __all__ = [
 ]
 
 _PAIR_SWAP_10 = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8)
+_PAIR_SWAP_12 = (1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10)
 
 
 class ContextOutput(NamedTuple):
@@ -268,7 +269,7 @@ class HIMDreamWaQActorCritic(nn.Module):
         self.contrast_dim = self.cfg.contrast_dim
         self.num_prototypes = self.cfg.num_prototypes
         self.mean_bound = self.cfg.mean_bound
-        self.cmd_dim = 7 if self.frame_size in (55, 69) else (3 if self.frame_size > 3 else 0)
+        self.cmd_dim = 7 if self.frame_size in (55, 64, 69, 81) else (3 if self.frame_size > 3 else 0)
         # Predict pure proprioceptive sensor channels (excluding trailing exogenous command / path features)
         self.sensor_dim = int(sensor_dim) if sensor_dim is not None else (
             self.frame_size - self.cmd_dim if self.frame_size > self.cmd_dim else self.frame_size
@@ -687,17 +688,29 @@ def build_obs_mirror_spec(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build exact y -> -y reflection involution ``(perm_idx, sign_vec)`` for any SerpWorm obs layout.
 
-    Supported layouts (matching ``autonomous_env.py`` and ``unified_env.py`` identically):
+    Supported layouts (matching ``autonomous_env.py``, ``unified_env.py``, and ``thesis_v2/obs.py`` identically):
       - ``autonomous_51`` (``frame_size=51``): ``q(14), dq(14), gyro(3), proj_g(3), prev_act(14), cmd(3)``
       - ``autonomous_55`` (``frame_size=55``): ``autonomous_51 + path(4) [cte, herr, look_herr, active]``
       - ``autonomous_65`` (``frame_size=65``): ``q(14), dq(14), q_err(14), gyro(3), proj_g(3), prev_act(14), cmd(3)``
       - ``autonomous_69`` (``frame_size=69``): ``autonomous_65 + path(4) [cte, herr, look_herr, active]``
       - ``unified_54`` (``frame_size=54``): ``q(14), dq(14), gyro(3), proj_g(3), prev_act(14), mode(3), cmd(3)``
       - ``unified_49`` (``frame_size=49``): ``q(14), dq(14), gyro(3), proj_g(3), prev_act(9), mode(3), cmd(3)``
+      - ``v2_60`` (``frame_size=60``): ``q(17), dq(17), gyro(3), proj_g(3), prev_act(17), cmd(3)``
+      - ``v2_64`` (``frame_size=64``): ``v2_60 + path(4) [cte, herr, look_herr, active]``
+      - ``v2_77`` (``frame_size=77``): ``q(17), dq(17), q_err(17), gyro(3), proj_g(3), prev_act(17), cmd(3)``
+      - ``v2_81`` (``frame_size=81``): ``v2_77 + path(4) [cte, herr, look_herr, active]``
     """
     f = int(frame_size)
     if layout == 'auto':
-        if f == 69 or (include_q_err is True and include_path_obs is True and f == 69):
+        if f == 81:
+            resolved = 'v2_81'
+        elif f == 77:
+            resolved = 'v2_77'
+        elif f == 64:
+            resolved = 'v2_64'
+        elif f == 60:
+            resolved = 'v2_60'
+        elif f == 69 or (include_q_err is True and include_path_obs is True and f == 69):
             resolved = 'autonomous_69'
         elif f == 65 or (include_q_err is True and f == 65):
             resolved = 'autonomous_65'
@@ -711,7 +724,8 @@ def build_obs_mirror_spec(
             resolved = 'unified_49'
         else:
             raise ValueError(
-                f'Unsupported frame_size={f} for automatic Z2 mirror spec; expected one of (49, 51, 54, 55, 65, 69).'
+                f'Unsupported frame_size={f} for automatic Z2 mirror spec; '
+                'expected one of (49, 51, 54, 55, 60, 64, 65, 69, 77, 81).'
             )
     else:
         resolved = layout
@@ -725,7 +739,41 @@ def build_obs_mirror_spec(
         for i in range(10, 14):
             sign[start + i] = -1.0
 
-    # q(0:14) and dq(14:28) are identical across all layouts
+    def _apply_17d_block(start: int) -> None:
+        for i, src_i in enumerate(_PAIR_SWAP_12):
+            perm[start + i] = start + src_i
+        for i in range(12, 17):
+            sign[start + i] = -1.0
+
+    if resolved.startswith('v2_'):
+        # 6-segment 17-DoF layouts: q(17), dq(17), [q_err(17)], gyro(3), proj_g(3), prev_act(17), cmd(3), [path(4)]
+        _apply_17d_block(0)
+        _apply_17d_block(17)
+        off = 34
+        if resolved in ('v2_77', 'v2_81'):
+            _apply_17d_block(off)
+            off += 17
+        # Gyro (wx, wy, wz) -> (-, +, -), proj_g (gx, gy, gz) -> (+, -, +)
+        sign[off + 0] = -1.0
+        sign[off + 2] = -1.0
+        sign[off + 4] = -1.0
+        off += 6
+        _apply_17d_block(off)
+        off += 17
+        if off + 3 > f:
+            raise ValueError(f'Layout {resolved!r} offset mismatch: expected <= {f}, reached {off + 3}')
+        sign[off + 1] = -1.0
+        off += 3
+        if resolved in ('v2_64', 'v2_81') or off + 4 == f:
+            sign[off + 0] = -1.0
+            sign[off + 1] = -1.0
+            sign[off + 2] = -1.0
+            off += 4
+        if off != f:
+            raise ValueError(f'Layout {resolved!r} offset mismatch: expected {f}, reached {off}')
+        return torch.tensor(perm, dtype=torch.long), torch.tensor(sign, dtype=torch.float32)
+
+    # q(0:14) and dq(14:28) are identical across all 5-segment layouts
     _apply_14d_block(0)
     _apply_14d_block(14)
 
@@ -776,14 +824,17 @@ def build_obs_mirror_spec(
 def build_action_mirror_spec(action_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Build exact y -> -y action reflection involution ``K_g`` (``K_g^{-1} = K_g``)."""
     a = int(action_size)
-    if a == 14:
+    if a == 17:
+        perm = list(_PAIR_SWAP_12) + [12, 13, 14, 15, 16]
+        sign = [1.0] * 12 + [-1.0] * 5
+    elif a == 14:
         perm = list(_PAIR_SWAP_10) + [10, 11, 12, 13]
         sign = [1.0] * 10 + [-1.0] * 4
     elif a == 9:
         perm = list(range(9))
         sign = [1.0] * 5 + [-1.0] * 4
     else:
-        raise ValueError(f'Unsupported action_size={a}; expected 14 (independent_10d) or 9 (paired_5d).')
+        raise ValueError(f'Unsupported action_size={a}; expected 17 (6-seg), 14 (independent_10d), or 9 (paired_5d).')
     return torch.tensor(perm, dtype=torch.long), torch.tensor(sign, dtype=torch.float32)
 
 
@@ -852,7 +903,7 @@ class GroupEquivariantPolicyWrapper(nn.Module):
         self.frame_size = f_sz
         self.action_size = a_sz
         self.est_size = e_sz
-        self.cmd_dim = int(getattr(policy, 'cmd_dim', 7 if f_sz in (55, 69) else 3))
+        self.cmd_dim = int(getattr(policy, 'cmd_dim', 7 if f_sz in (55, 64, 69, 81) else 3))
         self._context_est_tail_size = e_sz if (hasattr(policy, 'f_wm_dim') and e_sz > 0) else 0
         self.has_estimator = e_sz > 0 and hasattr(policy, 'action_with_estimate')
         self.has_context = hasattr(policy, 'action_with_context')

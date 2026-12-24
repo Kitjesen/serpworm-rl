@@ -1246,6 +1246,7 @@ __device__ __forceinline__ void rom_hyper_substep_1t(
             float inv_d[12];
             if (!chol_factor_and_solve_smem_soa(smem_S, tid, inv_d, rhs)) {
                 env_failed = true;
+                seg_mode[s] |= 0x80000000u;
             } else {
                 if (save_cache) {
                     #pragma unroll
@@ -2757,6 +2758,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) rom_hyper_selective_reset_v
 
     auto ST = [&](int off, float val) { st[(int64_t)off * S + b] = val; };
     auto SP = [&](int off, float val) { pr[(int64_t)off * S + b] = val; };
+    SP(PO_USE_PT, 0.0f);
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) SP(PO_OBS + i, 0.0f);
 
     // 1. Reset SoA physics state + env tracking buffers
     float xb[70];

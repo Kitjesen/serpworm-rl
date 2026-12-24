@@ -223,3 +223,211 @@ def test_six_segment_imu_telemetry() -> None:
     acc_norm = torch.linalg.vector_norm(last['accel_body'], dim=-1)
     assert float((acc_norm - 9.81).abs().max().item()) < 0.5, f'Unexpected rest accel norm: {acc_norm}'
     assert bool(last['stance_gt'].all()), f'Expected all 6 segments static at rest, speeds={last["speed_norm"]}'
+
+
+def test_v2_wood_calibrated_env_and_dr() -> None:
+    from serpworm.config import DomainRandConfig
+
+    task = V2ThesisTaskConfig(
+        stage=1, domain_rand=False, noise=False, episode_seconds=5.0, wood_calibrated=True
+    )
+    env = V2ThesisEnv(n=2, task=task, device=DEVICE, plate_solver=SOLVER, seed=51)
+    assert math.isclose(float(env.core.wheel_pivot_mu), float(env.hw.wheel_mu), rel_tol=1e-9)
+    assert float(env.core.tension[0].mean().item()) > 0.2
+
+    obs, priv, est = env.reset()
+    assert torch.isfinite(obs).all() and torch.isfinite(priv).all() and torch.isfinite(est).all()
+    z0 = env.core.x[:, :12, 2].clone()
+    zero_act = torch.zeros((2, ACTION_DIM), device=env.device)
+    for _ in range(10):
+        obs, priv, est, rew, done, _ = env.step(zero_act, auto_reset=False)
+    z1 = env.core.x[:, :12, 2]
+    max_dz = float((z1 - z0).abs().max().item())
+    assert max_dz < 0.003, f'Wood-calibrated rest z drift too large: {max_dz * 1000:.2f} mm'
+    assert torch.isfinite(obs).all() and torch.isfinite(priv).all() and torch.isfinite(rew).all()
+    assert not bool(done.any())
+
+    dr = DomainRandConfig.v2_wood_calibrated(enabled=True)
+    assert dr.wheel_mu_range[0] < env.hw.wheel_mu < dr.wheel_mu_range[1]
+    assert dr.wheel_rolling_range[0] < env.hw.wheel_rolling < dr.wheel_rolling_range[1]
+    assert dr.wheel_mu_lat_ratio_range[0] < env.hw.wheel_mu_lat_ratio < dr.wheel_mu_lat_ratio_range[1]
+    assert dr.wheel_patch_radius_range[0] < env.hw.wheel_patch_radius_m < dr.wheel_patch_radius_range[1]
+    assert dr.clutch_drag_nm_range[0] < env.hw.wheel_clutch_drag_nm < dr.clutch_drag_nm_range[1]
+
+
+@pytest.mark.parametrize(
+    'include_q_err,include_path_obs,expected_dim,cmd_d',
+    [
+        (False, False, 60, 3),
+        (True, False, 77, 3),
+        (True, True, 81, 7),
+    ],
+)
+def test_v2_z2_equivariant_wrapper_all_archs(
+    include_q_err: bool, include_path_obs: bool, expected_dim: int, cmd_d: int
+) -> None:
+    from serpworm.rl.him_dreamwaq import GroupEquivariantPolicyWrapper, HIMDreamWaQActorCritic
+
+    gen = torch.Generator(device=DEVICE).manual_seed(77)
+    obs = torch.randn((6, 12, expected_dim), generator=gen, device=DEVICE)
+
+    models = [
+        ProprioceptiveEstimatorActorCritic(expected_dim, 12, PRIVILEGED_DIM, EST_DIM, ACTION_DIM).to(DEVICE),
+        HIMDreamWaQActorCritic(expected_dim, 12, PRIVILEGED_DIM, EST_DIM, ACTION_DIM).to(DEVICE),
+        ProprioWorldModelActorCritic(
+            expected_dim, 12, PRIVILEGED_DIM, EST_DIM, ACTION_DIM,
+            config=WorldModelConfig(cmd_dim=cmd_d, imagine_horizon=4, plan_horizon=2),
+        ).to(DEVICE),
+    ]
+    for m in models:
+        m.eval()
+        eq = GroupEquivariantPolicyWrapper(
+            m, frame_size=expected_dim, action_size=ACTION_DIM, est_size=EST_DIM,
+            batched=False, saddle_break_tol=0.0,
+        ).to(DEVICE).eval()
+        m_obs = eq.mirror_obs(obs)
+        with torch.inference_mode():
+            a1, e1 = eq.action_with_estimate(obs)
+            a2, e2 = eq.action_with_estimate(m_obs)
+        assert float((a2 - eq.mirror_action(a1)).abs().max().item()) == 0.0
+        assert float((e2 - eq.mirror_est(e1)).abs().max().item()) == 0.0
+
+
+@pytest.mark.parametrize(
+    'include_q_err,include_path_obs,expected_dim',
+    [
+        (False, False, 60),
+        (True, False, 77),
+        (True, True, 81),
+    ],
+)
+def test_v2_mirror_world_model_chunks_involution(
+    include_q_err: bool, include_path_obs: bool, expected_dim: int
+) -> None:
+    from serpworm.rl.world_model import mirror_world_model_chunks
+
+    gen = torch.Generator(device=DEVICE).manual_seed(99)
+    chunks = {
+        'obs_seq_chunks': torch.randn((4, 5, 6, expected_dim), generator=gen, device=DEVICE),
+        'actions': torch.randn((4, 4, ACTION_DIM), generator=gen, device=DEVICE),
+        'det_actions': torch.randn((4, 4, ACTION_DIM), generator=gen, device=DEVICE),
+        'est_targets': torch.randn((4, 5, EST_DIM), generator=gen, device=DEVICE),
+        'risk_targets': torch.rand((4, 5, 3), generator=gen, device=DEVICE),
+        'rew_targets': torch.randn((4, 4), generator=gen, device=DEVICE),
+        'valid_mask': torch.ones((4, 4), device=DEVICE),
+    }
+    m1 = mirror_world_model_chunks(chunks, include_q_err=include_q_err, include_path_obs=include_path_obs)
+    m2 = mirror_world_model_chunks(m1, include_q_err=include_q_err, include_path_obs=include_path_obs)
+    for k in ('obs_seq_chunks', 'actions', 'det_actions', 'est_targets'):
+        assert float((chunks[k] - m2[k]).abs().max().item()) < 1e-6
+
+
+def test_v2_three_zone_pipe_soil_transition() -> None:
+    task = V2ThesisTaskConfig(stage=3, domain_rand=False, noise=False, episode_seconds=12.0)
+    env = V2ThesisEnv(n=1, task=task, device=DEVICE, plate_solver=SOLVER, seed=61)
+    env.reset()
+    zones = env.set_three_zone_pipe_soil(pipe_len=1.0, r_in=0.118, x_soil_gap=0.08, soil_terrain='soil')
+    assert zones['x_soil_start'] < zones['x_pipe_exit'] < zones['x_pipe_entry']
+    assert float(env.terrain_weights[0, 0].item()) > 0.99  # starts on hard floor
+
+    # Shift body past soil boundary and confirm smooth transition to soil weight=1.0
+    dx = (zones['x_soil_start'] - 0.80) - float(env.core.x[0, :12, 0].mean().item())
+    env.core.x[0, :, 0].add_(dx)
+    env._update_three_zone_weights()
+    assert float(env.terrain_weights[0, 2].item()) > 0.99
+
+    zero_act = torch.zeros((1, ACTION_DIM), device=env.device)
+    obs, priv, est, rew, done, _ = env.step(zero_act, auto_reset=False)
+    assert torch.isfinite(obs).all() and torch.isfinite(priv).all() and torch.isfinite(rew).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='RomHyperCore requires CUDA')
+def test_v2_rom_hyper_backend_smoke() -> None:
+    task = V2ThesisTaskConfig(stage=3, domain_rand=False, noise=False, episode_seconds=10.0)
+    env = V2ThesisEnv(n=4, task=task, device='cuda', plate_solver='rom_hyper', seed=71)
+    assert math.isclose(env.core.tendon_neutral_ref_rad, math.radians(90.0), abs_tol=1e-6)
+    span = float(env._settled_x0[11, 0].item() - env._settled_x0[0, 0].item())
+    assert -0.93 < span < -0.84, f'Unexpected rom_hyper rest span {span:.4f} m (expected ~ -0.888 m)'
+    obs, priv, est = env.reset()
+    assert obs.shape == (4, task.history_len, 77)
+    assert priv.shape == (4, PRIVILEGED_DIM)
+    assert est.shape == (4, EST_DIM)
+
+    x_head = float(env.core.x[0, 11, 0].item())
+    x_tail = float(env.core.x[0, 0, 0].item())
+    p_tight = make_straight_pipe(
+        x_entry=x_tail + 0.30, x_exit=x_head - 0.60, r_in=0.105, y0=0.0, z_center=0.118, k_wall=3500.0
+    )
+    env.core.pipe_cfg[0] = torch.tensor(p_tight, device=env.device, dtype=env.dtype)
+    max_wall = 0.0
+    for k in range(15):
+        act = torch.zeros((4, ACTION_DIM), device=env.device)
+        act[:, 12:17] = 0.85 * (1.0 if (k // 5) % 2 == 0 else -1.0)
+        obs, priv, est, rew, done, info = env.step(act, auto_reset=False)
+        assert torch.isfinite(obs).all() and torch.isfinite(priv).all() and torch.isfinite(rew).all()
+        max_wall = max(max_wall, float(info['wall_max_n'][0].item()))
+    assert not bool(env.core.failed.item()), 'Expected rom_hyper core.failed to remain False'
+    assert max_wall > 0.05, f'Expected positive pipe wall contact on rom_hyper, got {max_wall}'
+
+
+@pytest.mark.parametrize(
+    'arch,include_q_err',
+    [
+        ('estnet', False),
+        ('estnet', True),
+        ('him_dreamwaq', True),
+        ('flexwm', True),
+    ],
+)
+def test_v2_thesis_smoke_train_reload_and_wrap(tmp_path, arch: str, include_q_err: bool) -> None:
+    from serpworm.rl.him_dreamwaq import GroupEquivariantPolicyWrapper
+    from serpworm.rl.world_model import build_autonomous_model_from_ckpt
+    from serpworm.thesis_v2.train import V2ThesisTrainConfig, train_v2_thesis
+
+    solver = 'rom_hyper' if torch.cuda.is_available() else 'segment_lu'
+    out_dir = tmp_path / f'{arch}_{int(include_q_err)}'
+    cfg = V2ThesisTrainConfig(
+        arch=arch,
+        out_dir=str(out_dir),
+        device=DEVICE,
+        plate_solver=solver,
+        amp_bf16=False,
+        include_q_err=include_q_err,
+        envs=8,
+        horizon=8,
+        rollouts=2,
+        epochs=1,
+        minibatches=2,
+        stage2_rollout=0,
+        stage3_rollout=0,
+        wm_horizon=4,
+        plan_horizon=2,
+        wm_epochs=1,
+        wm_chunks=16,
+        wm_mb_size=16,
+        him_epochs=1,
+        him_mb_size=16,
+        eval_every=0,
+        save_every=1,
+        seed=123,
+    )
+    res = train_v2_thesis(cfg)
+    assert res['rollouts'] == 2
+    ckpt_path = out_dir / 'latest.pt'
+    assert ckpt_path.is_file()
+    ckpt = torch.load(ckpt_path, map_location=DEVICE, weights_only=False)
+    model = build_autonomous_model_from_ckpt(ckpt, device=DEVICE)
+    eq = GroupEquivariantPolicyWrapper(
+        model,
+        frame_size=int(ckpt['frame_size']),
+        action_size=ACTION_DIM,
+        est_size=EST_DIM,
+        batched=False,
+        saddle_break_tol=0.0,
+    ).to(DEVICE).eval()
+    obs = torch.randn((2, int(ckpt['history_len']), int(ckpt['frame_size'])), device=DEVICE)
+    with torch.inference_mode():
+        a1, e1 = eq.action_with_estimate(obs)
+        a2, e2 = eq.action_with_estimate(eq.mirror_obs(obs))
+    assert float((a2 - eq.mirror_action(a1)).abs().max().item()) == 0.0
+    assert float((e2 - eq.mirror_est(e1)).abs().max().item()) == 0.0

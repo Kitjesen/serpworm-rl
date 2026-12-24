@@ -534,20 +534,20 @@ def _render_v2_wood_fig2_imu_and_ablation(
     ]
     max_val_c = 0.0
     for idx_v, (vk, vl, vc) in enumerate(ver_cfg):
-        vals = [ab.get(vk, {}).get(g, {}).get('v_lat_err_pct', np.nan) for g in GAIT_ORDER]
+        vals = [ab.get(vk, {}).get(g, {}).get('wz5_mae', np.nan) for g in GAIT_ORDER]
         fin_vals = [float(v) for v in vals if np.isfinite(v)]
         if fin_vals:
             max_val_c = max(max_val_c, max(fin_vals))
         bars = ax_c.bar(x + (idx_v - 1.0) * bw, vals, width=bw, color=vc, edgecolor='white', lw=0.5, label=vl)
         for b, val in zip(bars, vals):
             if np.isfinite(val):
-                ax_c.text(b.get_x() + b.get_width() / 2, val + 1.0, f'{val:.1f}', ha='center', va='bottom', fontsize=6.8)
+                ax_c.text(b.get_x() + b.get_width() / 2, val + 0.012, f'{val:.2f}', ha='center', va='bottom', fontsize=6.8)
     if max_val_c > 0.0:
         ax_c.set_ylim(0.0, max_val_c * 1.28)
     ax_c.set_xticks(x)
     ax_c.set_xticklabels([TICK_LABELS_ZH[g] for g in GAIT_ORDER])
-    ax_c.set_ylabel('侧滑 $v_{\\mathrm{lat}}$ 相对误差 (%)', fontsize=9.5)
-    ax_c.set_title('(c) 同口径留出测试集侧滑误差（越小越好）', fontsize=10.3, fontweight='bold')
+    ax_c.set_ylabel('S1–S5 $\\omega_z$ MAE (rad/s)', fontsize=9.5)
+    ax_c.set_title('(c) 同口径留出测试集五节角速度 MAE（越小越好）', fontsize=10.3, fontweight='bold')
     ax_c.grid(True, axis='y', color='#E5E7EB', lw=0.6)
     ax_c.legend(ncol=2, fontsize=7.6, loc='upper right', frameon=True, facecolor='white', framealpha=0.88)
 

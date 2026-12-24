@@ -587,6 +587,25 @@ class DomainRandConfig:
             gyro_bias_rad_s=0.04,
         )
 
+    @classmethod
+    def v2_wood_calibrated(cls, enabled: bool = False, dr_ramp_rollouts: int = 20) -> DomainRandConfig:
+        """Domain randomization centered directly on the 6-segment integrated_head_v2 wood preset."""
+        return cls(
+            enabled=bool(enabled),
+            dr_ramp_rollouts=int(dr_ramp_rollouts),
+            wheel_mu_range=(0.28, 0.52),
+            wheel_rolling_range=(0.022, 0.052),
+            wheel_mu_lat_ratio_range=(0.82, 1.12),
+            wheel_static_mu_ratio_range=(1.05, 1.28),
+            wheel_patch_radius_range=(0.0018, 0.0048),
+            ratchet_backlash_deg_range=(0.8, 2.8),
+            clutch_drag_nm_range=(0.0004, 0.0014),
+            ground_slope_deg_max=1.5,
+            ground_wave_amp_max_m=0.0010,
+            joint_bias_deg=1.2,
+            gyro_bias_rad_s=0.04,
+        )
+
 
 @dataclass
 class TaskConfig:

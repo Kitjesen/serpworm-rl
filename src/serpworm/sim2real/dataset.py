@@ -288,7 +288,22 @@ def _assemble_dataset_from_trials(
             cands = [x for x in test_tr if np.all(np.isfinite(x['wz_t']))]
         if not cands:
             cands = test_tr
-        rep = max(cands, key=lambda x: x['cov'])
+        hi_cov = [x for x in cands if float(x.get('cov', 0.0)) >= 70.0]
+        pool = hi_cov if hi_cov else cands
+        fin_x9 = [float(x['x9']) for x in test_tr if np.isfinite(x['x9'])]
+        fin_y9 = [float(x['y9']) for x in test_tr if np.isfinite(x['y9'])]
+        fin_v = [float(x['v_fwd']) for x in test_tr if np.isfinite(x['v_fwd'])]
+        med_x9 = float(np.median(fin_x9)) if fin_x9 else 0.0
+        med_y9 = float(np.median(fin_y9)) if fin_y9 else 0.0
+        med_v = float(np.median(fin_v)) if fin_v else 0.0
+
+        def _med_dist(item: dict[str, Any]) -> float:
+            dx = (float(item['x9']) - med_x9) if np.isfinite(item['x9']) else 1e3
+            dy = (float(item['y9']) - med_y9) if np.isfinite(item['y9']) else 1e3
+            dv = (float(item['v_fwd']) - med_v) / 0.1 if np.isfinite(item['v_fwd']) else 1e3
+            return math.hypot(math.hypot(dx, dy), dv)
+
+        rep = min(pool, key=_med_dist)
         assert rep['id'] in te_ids, f'Rep trial {rep["id"]} not in test_trials!'
         s_all['rep'] = rep
         s_all['trials'] = trials

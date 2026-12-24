@@ -1,6 +1,7 @@
 """Unified 6-segment 17-DoF LiDAR robot RL & evaluation environment (V2ThesisEnv)."""
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from typing import Any
 
@@ -19,7 +20,9 @@ from serpworm.physics.pipe_geometry import (
     eval_pipe_arc_progress_torch,
     eval_pipe_membership_torch,
     make_off_pipe,
+    make_straight_pipe,
 )
+from serpworm.physics.rom_hyper import RomHyperCore
 from serpworm.rl.world_model import compute_risk_targets
 from serpworm.thesis_v2.obs import (
     ACTION_DIM,
@@ -44,6 +47,7 @@ from serpworm.thesis_v2.spec import (
     build_v2_terrain_table,
     load_v2_robot_spec,
     make_v2_thesis_hardware,
+    make_v2_wood_calibrated_hardware,
 )
 
 __all__ = ['V2ThesisEnv']
@@ -64,6 +68,7 @@ class V2ThesisEnv:
         *,
         device: str | torch.device = 'cuda',
         plate_solver: str | None = None,
+        cuda_graph: bool = False,
         seed: int = 2026,
         forced_regime: int | str | None = None,
         forced_terrain: int | str | None = None,
@@ -71,13 +76,26 @@ class V2ThesisEnv:
     ) -> None:
         self.n = int(n)
         self.device = torch.device(device)
-        self.dtype = torch.float64
+        if plate_solver is None:
+            solver = 'fused_cuda' if self.device.type == 'cuda' else 'segment_lu'
+        else:
+            solver = str(plate_solver)
+        self.plate_solver = solver
+        self.cuda_graph = bool(cuda_graph)
+        self.cuda_graph_active = False
+        self.dtype = torch.float32 if solver == 'rom_hyper' else torch.float64
         self.task = task or V2ThesisTaskConfig()
         self.imu_cfg = imu_noise or V2ImuNoiseConfig()
         self.spec: V2RobotSpec = load_v2_robot_spec(self.task.elements_per_strip)
-        self.hw: HardwareConfig = make_v2_thesis_hardware(
-            self.spec, yaw_action_limit_deg=self.task.yaw_action_limit_deg
-        )
+        if self.task.wood_calibrated:
+            self.hw: HardwareConfig = replace(
+                make_v2_wood_calibrated_hardware(self.spec),
+                yaw_action_limit_deg=float(self.task.yaw_action_limit_deg),
+            )
+        else:
+            self.hw = make_v2_thesis_hardware(
+                self.spec, yaw_action_limit_deg=self.task.yaw_action_limit_deg
+            )
 
         self.policy_dt = float(self.task.policy_dt_s)
         self.sensor_dt = float(self.task.sensor_dt_s)
@@ -105,31 +123,57 @@ class V2ThesisEnv:
         self.forced_regime_id: int | None = self._parse_regime(forced_regime)
         self.forced_terrain_id: int | None = self._parse_terrain(forced_terrain)
         self.spatial_zone_bounds: tuple[float, ...] | None = None
+        self.three_zone_cfg: dict[str, Any] | None = None
         self._external_path_feats: torch.Tensor | None = None
 
-        if plate_solver is None:
-            solver = 'fused_cuda' if self.device.type == 'cuda' else 'segment_lu'
+        if solver == 'rom_hyper':
+            self.core: Any = RomHyperCore(
+                count=6,
+                batch=self.n,
+                dt=self.physics_dt,
+                device=self.device,
+                dtype=torch.float32,
+                ground_contact=True,
+                inputs_dir=V2_MESH_DIR,
+                hardware=self.hw,
+                tangent_interval=4,
+            )
         else:
-            solver = str(plate_solver)
-
-        self.core = GPUCore(
-            count=6,
-            batch=self.n,
-            dt=self.physics_dt,
-            device=self.device,
-            dtype=self.dtype,
-            ground_contact=True,
-            plate_solver=solver,
-            inputs_dir=V2_MESH_DIR,
-            hardware=self.hw,
-            elements_per_strip=self.task.elements_per_strip,
-        )
+            self.core = GPUCore(
+                count=6,
+                batch=self.n,
+                dt=self.physics_dt,
+                device=self.device,
+                dtype=self.dtype,
+                ground_contact=True,
+                plate_solver=solver,
+                inputs_dir=V2_MESH_DIR,
+                hardware=self.hw,
+                elements_per_strip=self.task.elements_per_strip,
+            )
         self._align_cad_mounts_and_rest()
         self.rng = torch.Generator(device=self.device).manual_seed(int(seed))
 
         self.terrain_names = V2_THESIS_TERRAIN_NAMES
         self.n_terrains = len(self.terrain_names)
         self.terrain_table = build_v2_terrain_table(self.device, self.dtype)  # [5, 9]
+        if self.task.wood_calibrated:
+            self.terrain_table[0] = torch.tensor(
+                (
+                    float(self.hw.wheel_rolling),
+                    1.6e5,
+                    1.0,
+                    0.0,
+                    float(self.hw.wheel_mu_lat_ratio),
+                    float(self.hw.wheel_mu),
+                    0.0,
+                    6.0,
+                    6.0,
+                ),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            self.core.wheel_pivot_mu = float(self.hw.wheel_mu)
         self.hard_profile = self.terrain_table[0]
         self._pipe_type_tbl, self._pipe_lo_tbl, self._pipe_span_tbl = build_v2_pipe_tables(
             self.device,
@@ -163,7 +207,11 @@ class V2ThesisEnv:
         self._nom_slack = float(self.hw.tendon_slack_m)
         self._nom_yaw_sf = float(self.hw.yaw_static_friction_nm)
         self._nom_yaw_kp = float(self.hw.yaw_kp_nm_rad)
-        self._nom_weight_n = float(-self.core.mass_action(self.core.gravity)[0, :, 2].sum().item())
+        self._nom_weight_n = (
+            float(-self.core.mass_action(self.core.gravity)[0, :, 2].sum().item())
+            if hasattr(self.core, 'mass_action')
+            else float(self.spec.nominal_weight_n)
+        )
 
         self._init_buffers()
         self.reset()
@@ -211,31 +259,39 @@ class V2ThesisEnv:
                 new_mounts[p, 0] = c.tensor([0.0, +y_half, 0.50])
                 new_mounts[p, 1] = c.tensor([0.0, -y_half, 0.50])
         caster_r = float(spec.manifest.get('front_caster_radius_m', V2_CASTER_RADIUS_M))
-        z_front = spec.front_caster_bot_z_rel_plate_m + caster_r
+        use_per_plate_overrides = (
+            self.plate_solver != 'rom_hyper'
+            and hasattr(c, 'caster_plate_mask')
+        )
+        if use_per_plate_overrides:
+            z_front = spec.front_caster_bot_z_rel_plate_m + caster_r
+            # Canonical 6-segment integrated_head_v2 overrides matching v2_rl_terrain_env & dynamics_v2:
+            c.caster_plate_mask.zero_()
+            c.caster_plate_mask[11] = True
+            c.caster_radius = caster_r
+            radii = torch.full((12,), wheel_r, device=self.device, dtype=self.dtype)
+            radii[11] = caster_r
+            c.plate_wheel_radii = radii
+            c.plate_inertia_per_plate = compute_v2_plate_inertia_diag(
+                c.plate_masses_base[None], c.plate_inertia_diag
+            )[0]
+            com_off = torch.zeros((12, 3), device=self.device, dtype=self.dtype)
+            com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
+            com_off[11, 0] = V2_OVERHANG_COM_X_M[1]
+            c.plate_com_offsets = com_off
+            has_wh = torch.zeros((12,), device=self.device, dtype=torch.bool)
+            has_wh[[0, 2, 4, 6, 8, 10, 11]] = True
+            c.plate_has_wheel = has_wh
+        else:
+            z_front = spec.front_caster_bot_z_rel_plate_m + wheel_r
         casters = spec.front_casters_rel_p11_m
         new_mounts[11, 0] = c.tensor([casters[0][0], casters[0][1], z_front])
         new_mounts[11, 1] = c.tensor([casters[1][0], casters[1][1], z_front])
         c.mounts.copy_(new_mounts)
-        # Canonical 6-segment integrated_head_v2 overrides matching v2_rl_terrain_env & dynamics_v2:
-        c.caster_plate_mask.zero_()
-        c.caster_plate_mask[11] = True
-        c.caster_radius = caster_r
-        radii = torch.full((12,), wheel_r, device=self.device, dtype=self.dtype)
-        radii[11] = caster_r
-        c.plate_wheel_radii = radii
-        c.plate_inertia_per_plate = compute_v2_plate_inertia_diag(
-            c.plate_masses_base[None], c.plate_inertia_diag
-        )[0]
-        com_off = torch.zeros((12, 3), device=self.device, dtype=self.dtype)
-        com_off[0, 0] = V2_OVERHANG_COM_X_M[0]
-        com_off[11, 0] = V2_OVERHANG_COM_X_M[1]
-        c.plate_com_offsets = com_off
-        has_wh = torch.zeros((12,), device=self.device, dtype=torch.bool)
-        has_wh[[0, 2, 4, 6, 8, 10, 11]] = True
-        c.plate_has_wheel = has_wh
-        c._mounts_c = c.mounts.contiguous()
-        c._anchors_c = c.anchors.contiguous()
-        c._guides_c = c.guides.contiguous()
+        if hasattr(c, '_mounts_c'):
+            c._mounts_c = c.mounts.contiguous()
+            c._anchors_c = c.anchors.contiguous()
+            c._guides_c = c.guides.contiguous()
         if hasattr(c, 'refresh_static_consts'):
             c.refresh_static_consts()
 
@@ -244,19 +300,31 @@ class V2ThesisEnv:
         c.rest[..., 2].add_(-rest_bot_z)
         c.x.copy_(c.rest)
 
-        # Settle on canonical hard floor profile so reset onto hard ground has zero drop/pop shock
-        c.env_terrain[:, 0] = 0.030
-        c.env_terrain[:, 1] = 1.6e5
-        c.env_terrain[:, 2] = 1.00
-        c.env_terrain[:, 3] = 0.0
-        c.env_terrain[:, 4] = 1.00
-        c.wheel_mu[:, 0, 0] = 0.85
+        # Settle on canonical hard floor profile (or calibrated wood floor) so reset has zero drop/pop shock
+        if self.task.wood_calibrated:
+            c.env_terrain[:, 0] = float(self.hw.wheel_rolling)
+            c.env_terrain[:, 1] = 1.6e5
+            c.env_terrain[:, 2] = 1.00
+            c.env_terrain[:, 3] = 0.0
+            c.env_terrain[:, 4] = float(self.hw.wheel_mu_lat_ratio)
+            c.wheel_mu[:, 0, 0] = float(self.hw.wheel_mu)
+            c.wheel_pivot_mu = float(self.hw.wheel_mu)
+        else:
+            c.env_terrain[:, 0] = 0.030
+            c.env_terrain[:, 1] = 1.6e5
+            c.env_terrain[:, 2] = 1.00
+            c.env_terrain[:, 3] = 0.0
+            c.env_terrain[:, 4] = 1.00
+            c.wheel_mu[:, 0, 0] = 0.85
         c.ground_geom.zero_()
 
         c.target.fill_(math.radians(float(self.hw.servo_neutral_deg)))
         c.servo.copy_(c.target)
         for _ in range(80):
-            c.advance_steps(self.steps_per_tick)
+            if self.plate_solver == 'rom_hyper':
+                c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
+            else:
+                c.advance_steps(self.steps_per_tick)
             _apply_overhang_gravity_torques(c, self.sensor_dt)
         c.v.zero_()
         c.spin.zero_()
@@ -267,6 +335,13 @@ class V2ThesisEnv:
         self._settled_x0 = c.x[0].clone()
         self._settled_ten0 = c.tension[0].clone()
         self._head_x0 = float(self._settled_x0[11, 0].item())
+        if self.cuda_graph and self.device.type == 'cuda' and self.plate_solver == 'fused_cuda':
+            try:
+                c.capture(self.steps_per_tick)
+                self.cuda_graph_active = True
+            except Exception as exc:
+                self.cuda_graph_active = False
+                self._cuda_graph_error = f'{type(exc).__name__}: {exc}'
 
     def _init_buffers(self) -> None:
         dev, dt = self.device, self.dtype
@@ -336,9 +411,86 @@ class V2ThesisEnv:
     def set_forced_terrain(self, terrain: int | str | None) -> None:
         self.forced_terrain_id = self._parse_terrain(terrain)
 
+    def set_stage(self, stage: int, *, dr_scale: float | None = None) -> None:
+        self.stage = int(stage)
+        if dr_scale is not None:
+            self.set_dr_scale(dr_scale)
+
+    def set_dr_scale(self, dr_scale: float) -> None:
+        self.dr_scale = max(0.0, min(1.0, float(dr_scale))) if self.domain_rand else 0.0
+
     def set_spatial_zones(self, zone_bounds_x: tuple[float, float, float] | None) -> None:
         """Enable deterministic 4-terrain X-axis zones (sand | soil | gravel | grass)."""
         self.spatial_zone_bounds = zone_bounds_x
+        if zone_bounds_x is not None:
+            self.three_zone_cfg = None
+
+    def set_three_zone_pipe_soil(
+        self,
+        *,
+        x_pipe_entry: float | None = None,
+        pipe_len: float | None = 1.15,
+        r_in: float = 0.118,
+        x_soil_gap: float = 0.08,
+        k_wall: float = 3400.0,
+        soil_terrain: str = 'soil',
+    ) -> dict[str, float]:
+        """Configure continuous 3-zone traversal: hard floor -> straight pipe -> deformable soil."""
+        if pipe_len is None:
+            self.three_zone_cfg = None
+            return {}
+        if soil_terrain not in V2_THESIS_TERRAIN_NAMES:
+            raise ValueError(f'Unknown soil_terrain {soil_terrain!r}; expected one of {V2_THESIS_TERRAIN_NAMES}')
+        self.spatial_zone_bounds = None
+        x_entry = float(self._head_x0 - 0.45 if x_pipe_entry is None else x_pipe_entry)
+        x_exit = float(x_entry - float(pipe_len))
+        x_soil_start = float(x_exit - float(x_soil_gap))
+        pipe_row = make_straight_pipe(
+            x_entry=x_entry,
+            x_exit=x_exit,
+            r_in=float(r_in),
+            y0=0.0,
+            z_center=float(self.task.pipe_z_center_m),
+            k_wall=float(k_wall),
+        )
+        pipe_t = torch.tensor(pipe_row, device=self.device, dtype=self.dtype)
+        soil_tid = V2_THESIS_TERRAIN_NAMES.index(soil_terrain)
+        self.three_zone_cfg = {
+            'x_pipe_entry': x_entry,
+            'x_pipe_exit': x_exit,
+            'x_soil_start': x_soil_start,
+            'r_in': float(r_in),
+            'k_wall': float(k_wall),
+            'soil_terrain': soil_terrain,
+            'soil_tid': soil_tid,
+            'pipe_row': pipe_t,
+        }
+        self.core.pipe_cfg[:] = pipe_t[None, :]
+        self.core.wall_cfg[:, 4] = 0.0
+        self.core.wall_cfg[:, 1] = 1e6
+        self._pipe_cfg_sig = (-1, -1, -1)
+        self._update_three_zone_weights()
+        return {
+            'x_pipe_entry': x_entry,
+            'x_pipe_exit': x_exit,
+            'x_soil_start': x_soil_start,
+            'r_in': float(r_in),
+            'k_wall': float(k_wall),
+        }
+
+    def _update_three_zone_weights(self) -> None:
+        assert self.three_zone_cfg is not None
+        xs = float(self.three_zone_cfg['x_soil_start'])
+        soil_tid = int(self.three_zone_cfg['soil_tid'])
+        px = self.core.x[:, :12, 0]
+        hw_b = 0.06
+        w_soil_p = torch.clamp(((xs + hw_b) - px) / (2.0 * hw_b), 0.0, 1.0)
+        w_soil = w_soil_p.mean(dim=1)
+        weights = torch.zeros((self.n, self.n_terrains), device=self.device, dtype=self.dtype)
+        weights[:, 0] = 1.0 - w_soil
+        weights[:, soil_tid] = w_soil
+        self._apply_terrain_profile(weights)
+        self.terrain_id.copy_(weights.argmax(dim=-1))
 
     def set_external_path_features(self, path_feats: torch.Tensor | None) -> None:
         """Override 4D ego-frame path lookahead tensor ``[B, 4]`` for closed-loop PathTracker."""
@@ -385,8 +537,23 @@ class V2ThesisEnv:
             return
         if self.forced_regime_id is not None:
             reg = torch.full((m,), self.forced_regime_id, device=self.device, dtype=torch.long)
-        elif self.stage < 3:
+        elif self.stage <= 1:
             reg = torch.zeros((m,), device=self.device, dtype=torch.long)
+        elif self.stage == 2:
+            u = self._rand(m)
+            reg = torch.where(
+                u < 0.50,
+                torch.zeros((m,), device=self.device, dtype=torch.long),
+                torch.where(
+                    u < 0.75,
+                    torch.full((m,), 9, device=self.device, dtype=torch.long),
+                    torch.where(
+                        u < 0.90,
+                        torch.full((m,), 1, device=self.device, dtype=torch.long),
+                        torch.full((m,), 6, device=self.device, dtype=torch.long),
+                    ),
+                ),
+            )
         else:
             u = self._rand(m)
             reg = torch.searchsorted(self.regime_cdf, u).clamp(0, len(V2_REGIME_NAMES) - 1)
@@ -522,6 +689,9 @@ class V2ThesisEnv:
             wz_rand = (2.0 * self._rand(m) - 1.0) * wz_max
             wz = torch.where(straight, torch.zeros_like(vx), wz_rand)
         stop = self._rand(m) < float(self.task.stop_fraction)
+        is_pipe = (self.regime_id[idx] >= 1) & (self.regime_id[idx] <= 8)
+        stop = torch.where(is_pipe, torch.zeros_like(stop), stop)
+        wz = torch.where(is_pipe, torch.zeros_like(wz), wz)
         vx = torch.where(stop, torch.zeros_like(vx), vx)
         wz = torch.where(stop, torch.zeros_like(wz), wz)
         self.cmd[idx, 0] = vx
@@ -549,12 +719,21 @@ class V2ThesisEnv:
         c.failed.fill_(False)
 
         self._apply_domain_rand(mask)
-        self._sample_regimes_and_pipes(mask)
-        if self.spatial_zone_bounds is not None:
-            self._update_spatial_zone_weights()
+        if self.three_zone_cfg is not None:
+            pipe_t = self.three_zone_cfg['pipe_row']
+            self.core.pipe_cfg[mask] = pipe_t[None, :]
+            self.core.wall_cfg[mask, 4] = 0.0
+            self.core.wall_cfg[mask, 1] = 1e6
+            self.regime_id[mask] = 1
+            self._pipe_cfg_sig = (-1, -1, -1)
+            self._update_three_zone_weights()
         else:
-            w = F.one_hot(self.terrain_id, num_classes=self.n_terrains).to(dtype=self.dtype)
-            self._apply_terrain_profile(w)
+            self._sample_regimes_and_pipes(mask)
+            if self.spatial_zone_bounds is not None:
+                self._update_spatial_zone_weights()
+            else:
+                w = F.one_hot(self.terrain_id, num_classes=self.n_terrains).to(dtype=self.dtype)
+                self._apply_terrain_profile(w)
         self._sample_commands(mask)
 
         self.step_count.masked_fill_(mask, 0)
@@ -748,8 +927,13 @@ class V2ThesisEnv:
         for _ in range(self.ticks_per_action):
             if self.spatial_zone_bounds is not None:
                 self._update_spatial_zone_weights()
+            elif self.three_zone_cfg is not None:
+                self._update_three_zone_weights()
             self._step_actuator_tick(ten_des, yaw_des)
-            c.advance_steps(self.steps_per_tick)
+            if self.plate_solver == 'rom_hyper':
+                c.advance_steps(self.steps_per_tick, flat_no_pipe=False)
+            else:
+                c.advance_steps(self.steps_per_tick)
             _apply_overhang_gravity_torques(c, self.sensor_dt)
 
             if self.collect_imu_6seg:
@@ -836,13 +1020,19 @@ class V2ThesisEnv:
         vx_eff = torch.where(in_pipe_now, v_arc, vx_fwd)
         vx_err = (vx_eff - self.cmd[:, 0]).abs()
         wz_err = (wz_head - self.cmd[:, 1]).abs()
-        r_vx = torch.exp(-(vx_err / 0.06).square()) + 4.0 * vx_eff.clamp(-0.05, self.task.vx_max_mm_s * 1e-3)
-        r_wz = 0.8 * torch.exp(-(wz_err / 0.14).square())
-        r_vy = -1.2 * vy_lat.abs().clamp(0.0, 0.20)
+        vx_prog = torch.minimum(vx_eff, self.cmd[:, 0]).clamp(-0.05, self.task.vx_max_mm_s * 1e-3)
+        r_vx = 1.4 * torch.exp(-(vx_err / 0.045).square()) + 3.0 * vx_prog
+        r_wz = torch.where(in_pipe_now, torch.zeros_like(wz_err), 0.9 * torch.exp(-(wz_err / 0.12).square()))
+        r_vy = torch.where(in_pipe_now, torch.zeros_like(vy_lat), -1.2 * vy_lat.abs().clamp(0.0, 0.20))
+        r_pipe_prog = torch.where(in_pipe_now & (~stop_m), 1.2 * v_arc.clamp(0.0, self.task.vx_max_mm_s * 1e-3), torch.zeros_like(v_arc))
         r_stop = -(4.0 * vx_fwd.abs() + 2.0 * wz_head.abs())
-        r_task = torch.where(stop_m, r_stop, r_vx + r_wz + r_vy)
+        r_task = torch.where(stop_m, r_stop, r_vx + r_wz + r_vy + r_pipe_prog)
 
-        r_wall = -(0.75 * (wall_max_acc / 2.5).square() + 0.12 * wall_mean / 2.5 + 0.10 * strip_wall_mean / 2.5)
+        r_wall = -(
+            0.45 * (wall_max_acc / 4.0).clamp(0.0, 2.5).square()
+            + 0.18 * (wall_mean / 2.5).clamp(0.0, 3.0)
+            + 0.12 * (strip_wall_mean / 2.5).clamp(0.0, 3.0)
+        )
         r_slip = -0.35 * mean_slip / 0.08
         up_z = last_R[:, :, 2, 2].mean(dim=-1)
         r_posture = -1.5 * (1.0 - up_z).clamp_min(0.0)
