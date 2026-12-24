@@ -219,7 +219,7 @@ def pack_beam_matrix(mat:torch.Tensor)->torch.Tensor:
     ),dim=-1).contiguous()
 
 class GPUCore:
-    def __init__(self,count=1,batch=1,dt=.00025,device='cuda',dtype=torch.float64,sofa_mass_compat=False,legacy_rolling=False,yaw_motor_speed=None,ground_contact=True,budget=False,strain_jacobian=False,plate_solver='legacy',inputs_dir=None,hardware=None,elements_per_strip=None,tangent_interval=1,world_fixed_inertia=False):
+    def __init__(self,count=1,batch=1,dt=.00025,device='cuda',dtype=torch.float64,sofa_mass_compat=False,yaw_motor_speed=None,ground_contact=True,budget=False,strain_jacobian=False,plate_solver='legacy',inputs_dir=None,hardware=None,elements_per_strip=None,tangent_interval=1,world_fixed_inertia=False):
         if count<1 or batch<1 or not 0<dt<=.002:raise ValueError('Invalid topology/time step')
         if plate_solver not in ('legacy','segment_lu','fused_cuda'):raise ValueError('Invalid plate solver')
         if int(tangent_interval)<1:raise ValueError('tangent_interval must be >= 1')
@@ -227,7 +227,6 @@ class GPUCore:
         self.plate_solver=plate_solver
         self.tangent_interval=int(tangent_interval)
         self.sofa_mass_compat=sofa_mass_compat
-        self.legacy_rolling=legacy_rolling or sofa_mass_compat
         self.ground_contact=bool(ground_contact)
         self.world_fixed_inertia=bool(world_fixed_inertia)
         self.budget_enabled=bool(budget)
@@ -477,7 +476,7 @@ class GPUCore:
         if plate_solver=='fused_cuda':
             if self.device.type!='cuda' or self.dtype!=torch.float64:
                 raise ValueError('fused_cuda requires CUDA float64')
-            if self.strain_jacobian or self.legacy_rolling or self.sofa_mass_compat or self.budget_enabled or self.world_fixed_inertia:
+            if self.strain_jacobian or self.sofa_mass_compat or self.budget_enabled or self.world_fixed_inertia:
                 raise ValueError('fused_cuda supports standard implicit-stiction rotating-inertia non-budget physics')
             from serpworm.physics.fused_cuda import get_extension
             self._fused_ext=get_extension()
@@ -818,46 +817,33 @@ class GPUCore:
             if hw_mask is not None:
                 active=active&hw_mask
             normal=torch.where(active,(self.ground_kn*penetration-self.ground_cn*vn).clamp_min(0),0.)
-            if self.legacy_rolling:
-                mem=original_mem;gain=2000*h+8;wrad=self.wheel_radius
-                resistance=torch.minimum(w_roll*normal*wrad+2e-6*self.spin,inertia*self.spin/h)
-                base=-2000*mem-gain*tangent_v
-                omega=((self.spin-h*(wrad*base[...,0]+resistance)/inertia)/(1+h*(wrad**2)*gain/inertia)).clamp_min(0)
-                tang=base.clone();tang[...,0]+=gain*wrad*omega
-                mag=norm(tang);cap=mu_eff*normal;sliding=mag[...,0]>cap
-                tang=tang*torch.minimum(torch.ones_like(mag),cap[...,None]/mag.clamp_min(1e-15))
-                free=self.spin-h*(wrad*tang[...,0]+resistance)/inertia;omega=free.clamp_min(0)
-                reaction=inertia*(omega-free)/h-resistance
-                slip=tangent_v.clone();slip[...,0]-=wrad*omega
-                mem=torch.where(sliding[...,None],-(tang+8*slip)/2000,mem+h*slip)
-            else:
-                tang,omega,mem,reaction,slip=implicit_wheel_contact(tangent_v,self.spin,original_mem,normal,h,radius=wrad_w,mu=mu_eff,rolling=w_roll,wheel_mass=self.wheel_mass_kg)
-                if has_caster:
-                    # Omni caster explicit Kelvin: bidirectional free spin, rolling (0.005) < mu (0.015), sign-aware deadzone (no self-spin)
-                    wr_c=wrad_w if isinstance(wrad_w,torch.Tensor) else torch.full_like(normal,wrad_w)
-                    I_c=inertia if isinstance(inertia,torch.Tensor) else torch.full_like(normal,inertia)
-                    stiff_c=2000.0;damp_c=8.0;visc_c=2e-6;gain_c=stiff_c*h+damp_c
-                    inv_dt_Ic=I_c/h;den_coup_c=inv_dt_Ic+(wr_c*wr_c)*gain_c+visc_c;den_sat_c=inv_dt_Ic+visc_c
-                    base_c=-stiff_c*original_mem-gain_c*tangent_v
-                    lim_c=self.caster_rolling*normal*wr_c
-                    nd_c=inv_dt_Ic*self.spin-wr_c*base_c[...,0]
-                    om_c=torch.sign(nd_c)*(nd_c.abs()-lim_c).clamp_min(0.0)/den_coup_c
-                    f0_c=base_c[...,0]+gain_c*wr_c*om_c;f1_c=base_c[...,1]
-                    mag_c=torch.hypot(f0_c,f1_c);cap_c=self.caster_mu*normal
-                    sl_c=mag_c>cap_c
-                    sc_c=torch.minimum(torch.ones_like(mag_c),cap_c/mag_c.clamp_min(1e-15))
-                    f0_c=f0_c*sc_c;f1_c=f1_c*sc_c
-                    nds_c=inv_dt_Ic*self.spin-wr_c*f0_c
-                    om_c=torch.sign(nds_c)*(nds_c.abs()-lim_c).clamp_min(0.0)/den_sat_c
-                    rx_c=inv_dt_Ic*(om_c-self.spin)+wr_c*f0_c
-                    sp0_c=tangent_v[...,0]-wr_c*om_c;sp1_c=tangent_v[...,1]
-                    m0_c=torch.where(sl_c,-(f0_c+damp_c*sp0_c)/stiff_c,original_mem[...,0]+h*sp0_c)
-                    m1_c=torch.where(sl_c,-(f1_c+damp_c*sp1_c)/stiff_c,original_mem[...,1]+h*sp1_c)
-                    tang=torch.where(cm[...,None],torch.stack((f0_c,f1_c),dim=-1),tang)
-                    omega=torch.where(cm,om_c,omega)
-                    mem=torch.where(cm[...,None],torch.stack((m0_c,m1_c),dim=-1),mem)
-                    reaction=torch.where(cm,rx_c,reaction)
-                    slip=torch.where(cm[...,None],torch.stack((sp0_c,sp1_c),dim=-1),slip)
+            tang,omega,mem,reaction,slip=implicit_wheel_contact(tangent_v,self.spin,original_mem,normal,h,radius=wrad_w,mu=mu_eff,rolling=w_roll,wheel_mass=self.wheel_mass_kg)
+            if has_caster:
+                # Omni caster explicit Kelvin: bidirectional free spin, rolling (0.005) < mu (0.015), sign-aware deadzone (no self-spin)
+                wr_c=wrad_w if isinstance(wrad_w,torch.Tensor) else torch.full_like(normal,wrad_w)
+                I_c=inertia if isinstance(inertia,torch.Tensor) else torch.full_like(normal,inertia)
+                stiff_c=2000.0;damp_c=8.0;visc_c=2e-6;gain_c=stiff_c*h+damp_c
+                inv_dt_Ic=I_c/h;den_coup_c=inv_dt_Ic+(wr_c*wr_c)*gain_c+visc_c;den_sat_c=inv_dt_Ic+visc_c
+                base_c=-stiff_c*original_mem-gain_c*tangent_v
+                lim_c=self.caster_rolling*normal*wr_c
+                nd_c=inv_dt_Ic*self.spin-wr_c*base_c[...,0]
+                om_c=torch.sign(nd_c)*(nd_c.abs()-lim_c).clamp_min(0.0)/den_coup_c
+                f0_c=base_c[...,0]+gain_c*wr_c*om_c;f1_c=base_c[...,1]
+                mag_c=torch.hypot(f0_c,f1_c);cap_c=self.caster_mu*normal
+                sl_c=mag_c>cap_c
+                sc_c=torch.minimum(torch.ones_like(mag_c),cap_c/mag_c.clamp_min(1e-15))
+                f0_c=f0_c*sc_c;f1_c=f1_c*sc_c
+                nds_c=inv_dt_Ic*self.spin-wr_c*f0_c
+                om_c=torch.sign(nds_c)*(nds_c.abs()-lim_c).clamp_min(0.0)/den_sat_c
+                rx_c=inv_dt_Ic*(om_c-self.spin)+wr_c*f0_c
+                sp0_c=tangent_v[...,0]-wr_c*om_c;sp1_c=tangent_v[...,1]
+                m0_c=torch.where(sl_c,-(f0_c+damp_c*sp0_c)/stiff_c,original_mem[...,0]+h*sp0_c)
+                m1_c=torch.where(sl_c,-(f1_c+damp_c*sp1_c)/stiff_c,original_mem[...,1]+h*sp1_c)
+                tang=torch.where(cm[...,None],torch.stack((f0_c,f1_c),dim=-1),tang)
+                omega=torch.where(cm,om_c,omega)
+                mem=torch.where(cm[...,None],torch.stack((m0_c,m1_c),dim=-1),mem)
+                reaction=torch.where(cm,rx_c,reaction)
+                slip=torch.where(cm[...,None],torch.stack((sp0_c,sp1_c),dim=-1),slip)
             self.last_slip=slip
             self.memory.copy_(torch.where(active[...,None],torch.einsum('bpsk,bpskc->bpsc',mem,basis),0.))
             air_decay_k=(1.0-h*2e-6/inertia).clamp_min(0.0) if isinstance(inertia,torch.Tensor) else max(0.0,1.0-h*2e-6/inertia)

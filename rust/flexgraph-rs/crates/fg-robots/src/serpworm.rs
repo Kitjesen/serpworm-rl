@@ -1,5 +1,11 @@
-//! Exact `SerpWorm-N` (`N >= 1`) parametric robot builder matching `assets/inputs/parameters.json`,
-//! `src/serpworm/physics/topology.py`, and `src/serpworm/physics/gpu_core.py` to FP64 machine precision.
+//! **[Robot V1 · 5-Segment Prototype]** Exact `SerpWorm-N` (`N >= 1`) parametric robot builder
+//! matching `assets/inputs/parameters.json`, `src/serpworm/physics/topology.py`, and
+//! `src/serpworm/physics/gpu_core.py` to FP64 machine precision.
+//!
+//! Hardware summary (nominal V1 5-seg): 10 plates, 40 strips, 14 DoF, **20 under-plate ratchet
+//! wheels** (`r = 18.0 mm`, track `123.52 mm`), **no omni casters**, `~2.76 kg`. For the canonical
+//! 6-segment integrated-head LiDAR robot (`12` mid-span ratchet wheels `r = 11.5 mm` + `2` front
+//! CY-15A omni casters, `17` DoF, `36.76 N`), use `serpworm_v2.rs`.
 
 use fg_ir::{
     BeamEdgeSpec, BeamFormulation, ContactAttachment, ContactMode, ContactSiteSpec, JointEdgeSpec,

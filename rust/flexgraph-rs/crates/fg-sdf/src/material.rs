@@ -178,7 +178,8 @@ impl SurfaceMaterial {
         }
     }
 
-    /// Legacy Kelvin-Voigt floor matching `HardwareConfig::with_terrain("kelvin")`.
+    /// Deprecated ablation-only Kelvin-Voigt floor matching `HardwareConfig::with_terrain("kelvin")`.
+    /// Production terrains use ARPC / Hunt-Crossley normal contact models.
     pub fn kelvin_floor() -> Self {
         Self {
             id: MAT_HARD_FLOOR,

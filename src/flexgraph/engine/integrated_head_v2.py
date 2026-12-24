@@ -1,4 +1,9 @@
-"""6-Segment Integrated-Head CAD Assembly 4-Terrain Rigid-Flex Simulation Suite.
+"""[Robot V2 · 6-Segment Integrated-Head CAD Assembly] 4-Terrain Rigid-Flex Simulation Suite.
+
+Differs from V1 (5-seg, 14 DoF, 20 under-plate ratchet wheels r=18.0 mm, no casters, ~27.0 N):
+V2 has 6 segments, 12 plates, 48 ribbons, 17 DoF (12 tendon + 5 yaw), 12 mid-span passive
+ratchet wheels (r=11.5 mm, 50/50 load transfer) + 2 front CY-15A omni casters (r=7.9375 mm),
+and total weight 36.76 N (see ``docs/ROBOT_VERSIONS.zh-CN.md``).
 
 Couples the authentic 6-segment, 12-plate, 48-spring-steel-ribbon, 12-wheel
 ``整机总装_首尾电池_一体头部支架`` robot (``GPUCore(..., count=6, ground_contact=False)``)
@@ -176,6 +181,7 @@ def _make_v2_hardware(manifest: dict[str, Any]) -> HardwareConfig:
     return replace(
         base,
         name='integrated_head_v2',
+        robot_version='v2_6seg_integrated_head',
         tendon_pairing='independent_12d',
         strip_width_m=0.020,
         strip_thickness_m=0.00022,

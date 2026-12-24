@@ -30,7 +30,7 @@ pub struct ArpcSiteState {
     pub soil_sinkage: f64,
 }
 
-/// Output of [`implicit_wheel_contact`] / [`legacy_wheel_contact`] (exact `wheel_stiction.py` parity).
+/// Output of [`implicit_wheel_contact`] (Kelvin-Voigt parity helper; `wheel_stiction.py`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct WheelContactEval {
     pub force: [f64; 2],
@@ -40,7 +40,8 @@ pub struct WheelContactEval {
     pub slip: [f64; 2],
 }
 
-/// Exact FP64 port of `serpworm.physics.wheel_stiction.contact` (coupled spin + zero-speed stiction).
+/// Exact FP64 port of `serpworm.physics.wheel_stiction.contact` (legacy explicit-Kelvin parity/ablation helper).
+/// Production wheel dynamics use [`arpc_normal_and_rut`] + [`arpc_tangential_contact_with_clutch`] / [`eval_arpc_site`].
 #[allow(clippy::too_many_arguments)]
 pub fn implicit_wheel_contact(
     velocity: [f64; 2],
@@ -83,56 +84,6 @@ pub fn implicit_wheel_contact(
             -(f0 + damping * slip[0]) / stiffness,
             -(f1 + damping * slip[1]) / stiffness,
         ]
-    } else {
-        [memory[0] + dt * slip[0], memory[1] + dt * slip[1]]
-    };
-
-    WheelContactEval {
-        force: [f0, f1],
-        omega,
-        memory: new_mem,
-        reaction,
-        slip,
-    }
-}
-
-/// Exact FP64 port of `serpworm.physics.wheel_stiction.old_contact` (legacy parity option).
-#[allow(clippy::too_many_arguments)]
-pub fn legacy_wheel_contact(
-    velocity: [f64; 2],
-    spin: f64,
-    memory: [f64; 2],
-    normal: f64,
-    dt: f64,
-    radius: f64,
-    mu: f64,
-    rolling: f64,
-) -> WheelContactEval {
-    let inertia = 0.5 * 0.009 * radius * radius;
-    let gain = 2000.0 * dt + 8.0;
-    let resistance = (rolling * normal * radius + 2.0e-6 * spin).min(inertia * spin / dt);
-    let base = [
-        -2000.0 * memory[0] - gain * velocity[0],
-        -2000.0 * memory[1] - gain * velocity[1],
-    ];
-    let omega_unc = ((spin - dt * (radius * base[0] + resistance) / inertia)
-        / (1.0 + dt * radius * radius * gain / inertia))
-        .max(0.0);
-    let mut f0 = base[0] + gain * radius * omega_unc;
-    let mut f1 = base[1];
-    let mag = f0.hypot(f1);
-    let cap = mu * normal;
-    let sliding = mag > cap;
-    let scale = (cap / mag.max(1e-15)).min(1.0);
-    f0 *= scale;
-    f1 *= scale;
-
-    let free = spin - dt * (radius * f0 + resistance) / inertia;
-    let omega = free.max(0.0);
-    let reaction = inertia * (omega - free) / dt - resistance;
-    let slip = [velocity[0] - radius * omega, velocity[1]];
-    let new_mem = if sliding {
-        [-(f0 + 8.0 * slip[0]) / 2000.0, -(f1 + 8.0 * slip[1]) / 2000.0]
     } else {
         [memory[0] + dt * slip[0], memory[1] + dt * slip[1]]
     };

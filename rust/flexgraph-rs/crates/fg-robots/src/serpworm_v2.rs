@@ -1,5 +1,11 @@
-//! Exact 6-segment PA12 v2 integrated-head robot topology and coupling rig
-//! (`assets/cad/meshes/integrated_head_v2/` + `flexgraph.engine.integrated_head_v2`).
+//! **[Robot V2 · Canonical 6-Segment Integrated-Head LiDAR (`integrated_head_v2`, 2026-12-04)]**
+//! Exact topology and coupling rig (`assets/cad/meshes/integrated_head_v2/` +
+//! `flexgraph.engine.integrated_head_v2`).
+//!
+//! Hardware summary vs V1 (`serpworm.rs`): 6 segments, 12 plates, 48 strips, **17 DoF**
+//! (`12` tendon + `5` yaw), **12 mid-span passive ratchet wheels** (`r = 11.5 mm`, 50/50 transfer)
+//! + **2 front CY-15A omni ball casters** (`r = 7.9375 mm`, isotropic low friction), `36.76 N`
+//! (heavy tail `0.48 kg` + PA12/MID-360/RDK-X5 head `0.68 kg`).
 //!
 //! Produces exact FP64 machine-precision parity with `GPUCore(count=6, elements_per_strip=8, ...)`
 //! and `_init_v2_rig(...)` in Python with zero Python runtime dependency.

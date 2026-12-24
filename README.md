@@ -316,7 +316,7 @@ serpworm-rl/
 ├── scripts/           # Flagship RL training, zero-shot MuJoCo Sim2Sim & deployment scripts
 ├── tests/             # GPU/CPU physics, vision, OpenUSD, CLI, Sim2Sim & regression test suites
 ├── assets/            # Robot URDF/MJCF models & geometry assets
-└── docs/              # Design notes & experimental records
+└── docs/              # Design notes, experimental records & V1/V2 robot specs (docs/ROBOT_VERSIONS.zh-CN.md)
 ```
 
 ---

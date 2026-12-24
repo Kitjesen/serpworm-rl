@@ -2,6 +2,7 @@
 import torch
 
 def contact(velocity,spin,memory,normal,dt,radius=.018,mu=.8,rolling=.06,wheel_mass=.009):
+    # Legacy explicit-Kelvin ablation helper only; production runs use arpc_normal_and_rut + arpc_tangential_contact.
     inertia=.5*wheel_mass*radius**2;stiffness=2000.;damping=8.;viscous=2e-6
     gain=stiffness*dt+damping;base=-stiffness*memory-gain*velocity
     limit=rolling*normal*radius
@@ -15,20 +16,6 @@ def contact(velocity,spin,memory,normal,dt,radius=.018,mu=.8,rolling=.06,wheel_m
     reaction=inertia*(omega-spin)/dt+radius*force[...,0]
     slip=velocity.clone();slip[...,0]-=radius*omega
     memory=torch.where(sliding[...,None],-(force+damping*slip)/stiffness,memory+dt*slip)
-    return force,omega,memory,reaction,slip
-
-def old_contact(velocity,spin,memory,normal,dt,radius=.018,mu=.8,rolling=.06):
-    inertia=.5*.009*radius**2;gain=2000*dt+8
-    resistance=torch.minimum(rolling*normal*radius+2e-6*spin,inertia*spin/dt)
-    base=-2000*memory-gain*velocity
-    omega=((spin-dt*(radius*base[...,0]+resistance)/inertia)/(1+dt*radius**2*gain/inertia)).clamp_min(0)
-    force=base.clone();force[...,0]+=gain*radius*omega
-    magnitude=torch.linalg.vector_norm(force,dim=-1);cap=mu*normal;sliding=magnitude>cap
-    force*=torch.minimum(torch.ones_like(magnitude),cap/magnitude.clamp_min(1e-15))[...,None]
-    free=spin-dt*(radius*force[...,0]+resistance)/inertia;omega=free.clamp_min(0)
-    reaction=inertia*(omega-free)/dt-resistance
-    slip=velocity.clone();slip[...,0]-=radius*omega
-    memory=torch.where(sliding[...,None],-(force+8*slip)/2000,memory+dt*slip)
     return force,omega,memory,reaction,slip
 
 
@@ -211,7 +198,7 @@ if __name__=='__main__':
     torch.set_num_threads(1);torch.set_default_dtype(torch.float64)
     report=[]
     for dt in (.0005,.00025,.000125):
-        for name,fn in [('legacy',old_contact),('implicit',contact)]:
+        for name,fn in [('implicit',contact)]:
             # Under rolling threshold; above threshold; opposing ratchet;
             # contact Coulomb overload; passive coasting.
             drive=torch.tensor([.04,.12,-.04,-2.,0.]);velocity=torch.tensor([0.,0.,0.,0.,.1]);position=torch.zeros(5)

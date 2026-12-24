@@ -6,6 +6,7 @@
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [ROBOT_VERSIONS.zh-CN.md](ROBOT_VERSIONS.zh-CN.md) | V1（5 节 14 DoF 旧样机）与 V2（6 节 17 DoF 一体头）差异总表及轮子接触模型分层 |
 | [BENCHMARK_TABLES.md](paper/BENCHMARK_TABLES.md) | 已验证的物理标定、吞吐、跟踪与 5 轴域随机化基准表（Markdown + LaTeX） |
 | [FLEXGRAPH_RS_THEORY_AND_DESIGN.md](paper/FLEXGRAPH_RS_THEORY_AND_DESIGN.md) | FlexGraph-RS v2 理论基础、DER/协同旋转梁与求解器架构设计 |
 | [GENERIC_RIGIDFLEX_ARCHITECTURE_RFC.md](paper/GENERIC_RIGIDFLEX_ARCHITECTURE_RFC.md) | 通用刚柔耦合多形态框架架构 RFC |

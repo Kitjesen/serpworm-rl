@@ -62,7 +62,6 @@ class RomCore:
         self.plate_solver = 'rom_cuda'
         self.tangent_interval = int(tangent_interval)
         self.sofa_mass_compat = False
-        self.legacy_rolling = False
         self.ground_contact = bool(ground_contact)
         self.budget_enabled = False
         self.strain_jacobian = False

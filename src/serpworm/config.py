@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 __all__ = [
+    'RobotVersion',
+    'ROBOT_VERSION_SPECS',
     'ContactModel',
     'TendonPairing',
     'TendonModel',
@@ -25,9 +27,46 @@ __all__ = [
     'UnifiedTrainConfig',
 ]
 
+RobotVersion = Literal['v1_5seg', 'v2_6seg_integrated_head']
+# 'kelvin' is retained strictly as a deprecated paper-ablation baseline; production uses 'arpc_*'.
 ContactModel = Literal['kelvin', 'arpc_hard', 'arpc_carpet', 'arpc_soft_soil']
 TendonPairing = Literal['paired_5d', 'independent_10d', 'independent_12d']
 TendonModel = Literal['legacy_wrap', 'crank_calibrated']
+
+ROBOT_VERSION_SPECS: dict[str, dict[str, Any]] = {
+    'v1_5seg': {
+        'label': 'V1 5-Segment Prototype (81-trial real wood-board dataset / Co-Design baseline)',
+        'segments': 5,
+        'plates': 10,
+        'dof': 14,
+        'strips': 40,
+        'ratchet_wheels': 20,
+        'wheel_placement': 'under_plate_lr',
+        'wheel_radius_m': 0.018,
+        'wheel_mass_kg': 0.0179,
+        'omni_casters': 0,
+        'nominal_mass_kg': 2.7565,
+        'assets_dir': 'assets/inputs',
+        'presets': ('ds3218_default', 'bench_exp128_calibrated', 'v5_realistic', 'v9_needle_clutch', 'v5_wood_calibrated', 'legacy_v5'),
+    },
+    'v2_6seg_integrated_head': {
+        'label': 'V2 6-Segment Integrated-Head LiDAR (integrated_head_v2, 2026-12-04 canonical)',
+        'segments': 6,
+        'plates': 12,
+        'dof': 17,
+        'strips': 48,
+        'ratchet_wheels': 12,
+        'wheel_placement': 'mid_span_50_50_transfer',
+        'wheel_radius_m': 0.0115,
+        'wheel_mass_kg': 0.0179,
+        'omni_casters': 2,
+        'caster_model': 'CY-15A',
+        'caster_radius_m': 0.0079375,
+        'nominal_weight_n': 36.761631,
+        'assets_dir': 'assets/cad/meshes/integrated_head_v2',
+        'presets': ('v2_wood_calibrated',),
+    },
+}
 
 
 @dataclass
@@ -40,6 +79,7 @@ class HardwareConfig:
     """
 
     name: str = 'bench_calibrated'
+    robot_version: RobotVersion = 'v1_5seg'
 
     # 4 inter-segment yaw servos (same 25 kg*cm = 2.45 Nm model as tendon servos)
     yaw_kp_nm_rad: float = 10.0
@@ -112,6 +152,7 @@ class HardwareConfig:
     # Nominal ground friction & ARPC (Anisotropic Ratchet-Patch Contact) parameters
     wheel_mu: float = 0.80
     wheel_static_mu_ratio: float = 1.0  # Stribeck static/kinetic ratio mu_s / mu_k (>= 1.0)
+    # Deprecated ablation-only default ('kelvin'); production terrains use 'arpc_hard'|'arpc_carpet'|'arpc_soft_soil'.
     contact_model: ContactModel = 'kelvin'
     implicit_contact: bool = False
     ground_kn_n_m: float = 5000.0
@@ -136,7 +177,10 @@ class HardwareConfig:
         terrain: Literal['kelvin', 'hard', 'carpet', 'soft_soil'],
         implicit_contact: bool | None = None,
     ) -> HardwareConfig:
-        """Return a copy configured with a ground-contact terrain preset."""
+        """Return a copy configured with a ground-contact terrain preset.
+
+        Note: ``terrain='kelvin'`` is retained strictly for explicit-Kelvin vs ARPC ablation/parity tests.
+        """
         if terrain == 'kelvin':
             use_imp = False if implicit_contact is None else bool(implicit_contact)
             return replace(
@@ -253,12 +297,12 @@ class HardwareConfig:
 
     @classmethod
     def ds3218_default(cls) -> HardwareConfig:
-        """Engineering-derated DS3218 5 V defaults (~68% stall torque, ~61% no-load speed)."""
+        """[V1 5-seg] Engineering-derated DS3218 5 V defaults (~68% stall torque, ~61% no-load speed)."""
         return cls()
 
     @classmethod
     def bench_exp128_calibrated(cls, tendon_pairing: TendonPairing = 'independent_10d') -> HardwareConfig:
-        """25 kg*cm bench preset jointly calibrated to UTM 5-cycle compression (RMSE=0.09 N)
+        """[V1 5-seg] 25 kg*cm bench preset jointly calibrated to UTM 5-cycle compression (RMSE=0.09 N)
         and Exp 126-128 dual-laser stretch & unilateral deflection.
 
         Full 0-180 deg crank sweep reproduces the measured smooth S-curve (36.8 mm bilateral,
@@ -290,7 +334,7 @@ class HardwareConfig:
         ratchet_backlash_deg: float = 10.0,
         wheel_rolling: float | None = None,
     ) -> HardwareConfig:
-        """Full v5 physical preset: UTM-calibrated steel (t=0.22 mm, bow=30 mm, 42.7 N),
+        """[V1 5-seg] Full v5 physical preset: UTM-calibrated steel (t=0.22 mm, bow=30 mm, 42.7 N),
         realistic assembly Rayleigh damping (beta=0.0005 s vs 4x overdamped 0.002 s),
         asymmetric 10-plate mass profile (front/rear yaw-servo + head-electronics bias, 2.76 kg total),
         Exp 126-128 eccentric crank-arm tendons with Capstan guide-hole friction (mu*theta=0.18),
@@ -334,7 +378,7 @@ class HardwareConfig:
         wheel_rolling: float | None = None,
         clutch_drag_nm: float | None = None,
     ) -> HardwareConfig:
-        """Option-1 metal drawn-cup one-way needle-roller clutch (INA HF/EWC) preset.
+        """[V1 5-seg] Option-1 metal drawn-cup one-way needle-roller clutch (INA HF/EWC) preset.
 
         Builds on ``v5_realistic`` (UTM-calibrated steel, Exp 126-128 crank tendons,
         asymmetric 2.76 kg mass profile, Capstan + gearbox stiction) and upgrades:
@@ -384,7 +428,7 @@ class HardwareConfig:
         tendon_pairing: TendonPairing = 'independent_10d',
         report_path: str | Path | None = None,
     ) -> HardwareConfig:
-        """Pure open-loop wood-board preset calibrated in v5.2 (FP64 FEM, uniform Coulomb-consistent mu)."""
+        """[V1 5-seg] Pure open-loop wood-board preset calibrated in v5.2 (FP64 FEM, uniform Coulomb-consistent mu)."""
         params: dict[str, Any] = {
             'wheel_mu': 0.514684,
             'wheel_mu_lat_ratio': 0.942254,
@@ -445,13 +489,13 @@ class HardwareConfig:
         cls,
         report_path: str | Path | None = None,
     ) -> HardwareConfig:
-        """Wood-board calibrated preset for the canonical 6-segment ``integrated_head_v2`` (2026-12-04)."""
+        """[V2 6-seg integrated_head_v2] Wood-board calibrated preset for the canonical 6-segment robot (2026-12-04)."""
         from serpworm.thesis_v2.spec import make_v2_wood_calibrated_hardware
         return make_v2_wood_calibrated_hardware(report_path=report_path)
 
     @classmethod
     def legacy_v5(cls) -> HardwareConfig:
-        """Exact v5 contract parameters for numerical parity tests."""
+        """[V1 5-seg] Exact v5 contract parameters for numerical parity tests."""
         return cls(
             name='legacy_v5',
             yaw_kp_nm_rad=2.0,

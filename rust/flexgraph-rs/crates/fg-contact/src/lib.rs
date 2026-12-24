@@ -41,7 +41,7 @@ pub mod tight_inclusion;
 pub use arpc::{
     arpc_normal_and_rut, arpc_tangential_contact, arpc_tangential_contact_with_clutch,
     eval_arpc_site, eval_arpc_site_with_mass, eval_sdf_surface_contact, implicit_wheel_contact,
-    legacy_wheel_contact, ArpcNormalEval, ArpcSiteEval, ArpcSiteState, ArpcTangentialEval,
+    ArpcNormalEval, ArpcSiteEval, ArpcSiteState, ArpcTangentialEval,
     SdfSurfaceContactEval, WheelContactEval,
 };
 pub use broadphase::SpatialHashGrid;
