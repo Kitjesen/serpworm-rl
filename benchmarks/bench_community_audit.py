@@ -54,7 +54,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 DEFAULT_OUT_DIR = REPO_ROOT / 'benchmarks' / 'results'
-DEFAULT_ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\f73cac4e-e020-45f8-8260-4ef35ac584ad')
+DEFAULT_ARTIFACT_DIR = Path(os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts')))
 GO2_CKPT_PATH = REPO_ROOT / 'runs' / 'go2_fast' / 'go2_fast_policy.pt'
 
 

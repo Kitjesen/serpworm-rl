@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -82,7 +83,7 @@ V2_MANIFEST_PATH = REPO_ROOT / 'assets' / 'cad' / 'meshes' / 'integrated_head_v2
 DEFAULT_TRAJ_DIR = REPO_ROOT / 'runs' / 'demos' / 'four_terrains_v2'
 _V2_STL_CACHE: dict[tuple[str, float], TriangleMeshAsset] = {}
 DEFAULT_ARTIFACT_DIR = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201'
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts'))
 )
 
 

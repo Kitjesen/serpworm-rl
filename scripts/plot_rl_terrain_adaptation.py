@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import shutil
 from typing import Any
@@ -28,7 +29,7 @@ from flexgraph.engine.v2_rl_terrain_env import compute_gait_metrics
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ARTIFACT_DIR = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\af2331aa-fed3-417b-91eb-a819ea61cc1e'
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts'))
 )
 
 TERRAIN_ORDER = ('sand', 'soil', 'gravel', 'grass')

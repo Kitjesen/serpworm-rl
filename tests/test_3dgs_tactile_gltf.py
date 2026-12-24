@@ -27,6 +27,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -105,9 +106,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 SHOWCASE_PATH = Path(
-    'C:/Users/99563/.gemini/antigravity/brain/f73cac4e-e020-45f8-8260-4ef35ac584ad/'
-    'phase8_multiphysics_3dgs_tactile_showcase.png'
-)
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(Path(__file__).resolve().parents[1] / 'runs' / 'test_artifacts'))
+) / 'phase8_multiphysics_3dgs_tactile_showcase.png'
 
 
 def _flat_world(material_id: int = 0, z0: float = 0.0) -> ComposableSDFWorld:

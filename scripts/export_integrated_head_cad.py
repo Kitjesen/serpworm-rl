@@ -9,19 +9,18 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import struct
 from typing import Any
 
 import numpy as np
 
-HIERARCHY_JSON = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\af2331aa-fed3-417b-91eb-a819ea61cc1e\scratch\new_cad_probe\_previews\cad_hierarchy.json'
-)
-CAD_SRC_DIR = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\af2331aa-fed3-417b-91eb-a819ea61cc1e\scratch\new_cad_probe\整机装配包_一体头部支架'
-)
-OUT_DIR = Path(r'd:\research\paper\snake\rl\serpworm-rl\assets\cad\meshes\integrated_head_v2')
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_CAD_PROBE_DIR = Path(os.environ.get('SERPWORM_CAD_PROBE_DIR', str(REPO_ROOT / 'data' / 'cad_probe')))
+HIERARCHY_JSON = _CAD_PROBE_DIR / '_previews' / 'cad_hierarchy.json'
+CAD_SRC_DIR = _CAD_PROBE_DIR / '整机装配包_一体头部支架'
+OUT_DIR = REPO_ROOT / 'assets' / 'cad' / 'meshes' / 'integrated_head_v2'
 
 # Exact proper rotation (det = +1) mapping SolidWorks global assembly coords to SerpWorm world frame:
 #   +Z_sw -> -X_w (forward), +X_sw -> -Y_w (left), +Y_sw -> +Z_w (up)

@@ -11,11 +11,12 @@ Verifies live on NVIDIA RTX 5060 (``sm_120``, zero ``nvcc``) + independent MuJoC
   4. Task 3 — Franka Panda contact-rich dynamic cube grasp & lift (``condim=4``, ``torsional_mu=0.02``,
      persistent warm-start, ``<mimic>`` jaws) + zero-shot independent MuJoCo verification.
   5. Clean 3-panel native FlexGraph PBR showcase render (zero MuJoCo, zero black HUD banners):
-     ``C:/Users/99563/.gemini/antigravity/brain/f73cac4e-e020-45f8-8260-4ef35ac584ad/phase6_multitask_pbr_showcase.png``.
+     ``runs/test_artifacts/phase6_multitask_pbr_showcase.png`` (or ``SERPWORM_ARTIFACT_DIR``).
 """
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -84,8 +85,8 @@ from train_go2_stairs_bvh import (  # noqa: E402
 )
 
 SHOWCASE_PATH = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\f73cac4e-e020-45f8-8260-4ef35ac584ad\phase6_multitask_pbr_showcase.png'
-)
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(ROOT / 'runs' / 'test_artifacts'))
+) / 'phase6_multitask_pbr_showcase.png'
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_pbr_renderer_available() and is_unified_engine_available()),

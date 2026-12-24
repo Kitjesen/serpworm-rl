@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -37,7 +38,7 @@ import record_4terrain_interaction as r4
 from record_terrain_physics_validation_videos import _FastPlotStrip
 
 OUT_DIR = REPO_ROOT / 'benchmarks' / 'results'
-ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201')
+ARTIFACT_DIR = Path(os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts')))
 TRAJ_DIR = REPO_ROOT / 'runs' / 'demos' / 'four_terrains_v2'
 
 

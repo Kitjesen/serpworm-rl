@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -36,9 +37,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MESH_DIR = ROOT / "assets" / "cad" / "meshes" / "integrated_head_v2"
 MANIFEST_PATH = MESH_DIR / "manifest.json"
 DEFAULT_STEP = Path(
-    r"C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201"
-    r"\scratch\pa12_20261204\六节机器人_PA12一体打印头架\STEP"
-    r"\头部总成_一体打印头架_含地瓜派X5与MID360.STEP"
+    os.environ.get(
+        'SERPWORM_PA12_STEP',
+        str(ROOT / 'data' / 'pa12_20261204' / '头部总成_一体打印头架_含地瓜派X5与MID360.STEP'),
+    )
 )
 
 SPACER_SHIFT_Z_M = 0.0095  # Remove 9.50 mm spacer -> shift lower stack +9.50 mm up

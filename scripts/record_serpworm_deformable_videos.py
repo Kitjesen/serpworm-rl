@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -66,7 +67,7 @@ from serpworm.paths import ASSETS_DIR
 
 MESH_DIR = ASSETS_DIR / 'cad' / 'meshes' / 'longworm2'
 DEFAULT_ARTIFACT_DIR = Path(
-    'C:/Users/99563/.gemini/antigravity/brain/f73cac4e-e020-45f8-8260-4ef35ac584ad'
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts'))
 )
 
 

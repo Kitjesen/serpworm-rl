@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import time
@@ -56,7 +57,7 @@ DEFAULT_JSON = REPO_ROOT / 'benchmarks' / 'results' / 'four_terrain_physics_proo
 DEFAULT_FIG = REPO_ROOT / 'benchmarks' / 'results' / 'fig_four_terrain_physics_proof.png'
 DEFAULT_TRAJ_DIR = REPO_ROOT / 'runs' / 'demos' / 'four_terrains'
 DEFAULT_ARTIFACT_DIR = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201'
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts'))
 )
 
 

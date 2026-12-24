@@ -27,6 +27,7 @@ from __future__ import annotations
 import importlib.metadata as md
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -53,7 +54,7 @@ from prove_4terrain_terramechanics import _solve_elastica_horizontal_load
 
 OUT_JSON = REPO_ROOT / 'benchmarks' / 'results' / 'cross_engine_terrain_vv_results.json'
 OUT_FIG = REPO_ROOT / 'benchmarks' / 'results' / 'fig_cross_engine_terrain_vv.png'
-ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201')
+ARTIFACT_DIR = Path(os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts')))
 
 
 # ---------------------------------------------------------------------------

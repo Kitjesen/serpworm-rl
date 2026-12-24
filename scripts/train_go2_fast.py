@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -21,7 +22,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import torch
 
-_SKILL_SCRIPTS_DIR = Path(r'C:\Users\99563\.gemini\config\skills\mujoco-studio-video\scripts')
+_SKILL_SCRIPTS_DIR = Path(
+    os.environ.get(
+        'MUJOCO_STUDIO_VIDEO_SCRIPTS',
+        str(Path.home() / '.gemini' / 'config' / 'skills' / 'mujoco-studio-video' / 'scripts'),
+    )
+)
 if _SKILL_SCRIPTS_DIR.is_dir() and str(_SKILL_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SKILL_SCRIPTS_DIR))
 
@@ -30,7 +36,9 @@ from scene_builder import (  # type: ignore[import-not-found]
     inject_studio_lighting_and_assets,
 )
 
-DEFAULT_ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\f73cac4e-e020-45f8-8260-4ef35ac584ad')
+DEFAULT_ARTIFACT_DIR = Path(
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(Path(__file__).resolve().parents[1] / 'runs' / 'artifacts'))
+)
 DEFAULT_CKPT_PATH = Path('runs/go2_fast/go2_fast_policy.pt')
 
 # Exact Go2 dimensions matching flexgraph.featherstone.tree.build_go2_rigid_quadruped_graph()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -37,7 +38,7 @@ from flexgraph.sdf_world import BoxObstacleSDF, ComposableSDFWorld, HeightFieldS
 
 OUT_JSON = REPO_ROOT / 'benchmarks' / 'results' / 'rust_gpu_speedup_results.json'
 OUT_FIG = REPO_ROOT / 'benchmarks' / 'results' / 'fig_rust_gpu_speedup.png'
-ARTIFACT_DIR = Path(r'C:\Users\99563\.gemini\antigravity\brain\3a346e3c-5493-4b39-9b37-61c8a3028201')
+ARTIFACT_DIR = Path(os.environ.get('SERPWORM_ARTIFACT_DIR', str(REPO_ROOT / 'runs' / 'artifacts')))
 
 
 def _sync_ms(fn) -> float:

@@ -45,8 +45,8 @@ from flexgraph.sensors.bvh import GpuTriangleBVH, make_stairs_mesh  # noqa: E402
 from flexgraph.sensors.raycaster import GpuDepthCamera  # noqa: E402
 
 SHOWCASE_PATH = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\f73cac4e-e020-45f8-8260-4ef35ac584ad\flexgraph_native_pbr_showcase.png'
-)
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(ROOT / 'runs' / 'test_artifacts'))
+) / 'flexgraph_native_pbr_showcase.png'
 DEV = torch.device('cuda')
 FLAT = lambda: ComposableSDFWorld(primitives=[HeightFieldSDF()])  # noqa: E731
 

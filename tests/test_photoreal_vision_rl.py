@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -68,8 +69,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 SHOWCASE_PATH = Path(
-    r'C:\Users\99563\.gemini\antigravity\brain\f73cac4e-e020-45f8-8260-4ef35ac584ad\phase7_photoreal_mesh_pbr.png'
-)
+    os.environ.get('SERPWORM_ARTIFACT_DIR', str(ROOT / 'runs' / 'test_artifacts'))
+) / 'phase7_photoreal_mesh_pbr.png'
 
 
 def _flat_world(mat_id: int = 0) -> ComposableSDFWorld:
