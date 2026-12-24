@@ -20,6 +20,8 @@
 //! - `fg-cli newton-gpu-bench [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]`
 //! - `fg-cli newton-gpu-full-bench [--n-worlds N] [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]`
 //! - `fg-cli newton-v4-check [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]`
+//! - `fg-cli rl-check [--gpu] [--json]`
+//! - `fg-cli rl-train --env toy|go2|v2_6seg --arch mlp|estnet --envs N --horizon H --rollouts R --out <path.swb> [--seed S] [--json]`
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -37,6 +39,12 @@ use fg_contact::{
     PipelineSdfCollider, PipelineSdfSpec,
 };
 use fg_math::{Mat3, Quat, Se3, Vec3};
+use fg_rl::{
+    run_rl_selftest, train_estnet_ppo, train_mlp_ppo, v2_71d_mirror_tables, write_estnet_swb,
+    write_mlp_swb, Activation, EstNetActorCritic, EstNetSwbExportConfig, Go2VecRlEnv,
+    MlpActorCritic, MlpSwbExportConfig, NewtonV2VecRlEnv, PpoConfig, PpoTrainReport,
+    SwbWriteStats, TargetReachVecEnv, VecRlEnv,
+};
 use fg_robots::{
     gltf_to_rigid_flex_graph, load_gltf_file, load_graph_from_path, load_usda_file,
     usda_to_rigid_flex_graph, GltfGraphOptions, SerpWormV2Topology, UsdaGraphOptions,
@@ -97,7 +105,9 @@ fn usage() -> ! {
            fg-cli newton-v3-check [--json]\n\
            fg-cli newton-gpu-bench [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n\
            fg-cli newton-gpu-full-bench [--n-worlds N] [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n\
-           fg-cli newton-v4-check [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n"
+           fg-cli newton-v4-check [--n-particles N] [--n-cables N] [--iters N] [--fp64|--fp32] [--json]\n\
+           fg-cli rl-check     [--gpu] [--json]\n\
+           fg-cli rl-train     --env toy|go2|v2_6seg --arch mlp|estnet --envs N --horizon H --rollouts R --out <path.swb> [--seed S] [--json]\n"
     );
     process::exit(2);
 }
@@ -2706,10 +2716,12 @@ fn check_kamino() -> Result<(bool, f64, f64, f64, f64), String> {
     ))
 }
 
+type ImplicitMpmCheckOut = (bool, f64, f64, f64, &'static str, Option<String>);
+
 fn check_implicit_mpm(
     cuda_rt: Option<&Arc<NvrtcCudaRuntime>>,
     fp64: bool,
-) -> Result<(bool, f64, f64, f64, &'static str, Option<String>), String> {
+) -> Result<ImplicitMpmCheckOut, String> {
     // 1. Stiff column CFL > 4 stability (20 steps)
     let e = 5.0e5_f64;
     let nu = 0.25_f64;
@@ -3722,7 +3734,7 @@ fn cmd_newton_v2_check(args: &[String]) -> Result<(), String> {
 
     let all_ok = neutral_check.ok
         && terrain_checks.iter().all(|c| c.ok)
-        && hetero_batch.as_ref().map_or(true, |h| h.ok);
+        && hetero_batch.as_ref().is_none_or(|h| h.ok);
 
     let report = NewtonV2CheckReport {
         zero_python: true,
@@ -5389,10 +5401,13 @@ fn check_v3_adjoint_vjp() -> Result<V3AdjointVjpCheck, String> {
     )?;
     ok &= vjp_hinge.active_motors_last_step == 1
         && (vjp_hinge.loss - ift_hinge.loss).abs() < 1e-10;
-    for i in 0..hinge_params.len() {
-        let g_vjp = vjp_hinge.d_params[i];
-        let g_ift = ift_hinge.grads[i];
-        let g_fd = fd_hinge_grads[i];
+    for ((&g_vjp, &g_ift), &g_fd) in vjp_hinge
+        .d_params
+        .iter()
+        .zip(ift_hinge.grads.iter())
+        .zip(fd_hinge_grads.iter())
+        .take(hinge_params.len())
+    {
         if !g_vjp.is_finite() || !g_ift.is_finite() || !g_fd.is_finite() || g_fd.abs() <= 1e-6 {
             ok = false;
             continue;
@@ -5448,9 +5463,12 @@ fn check_v3_adjoint_vjp() -> Result<V3AdjointVjpCheck, String> {
         3,
         1e-4,
     )?;
-    for i in 0..hinge_params.len() {
-        let g_vjp = vjp_3.d_params[i];
-        let g_fd = fd_3_params[i];
+    for (&g_vjp, &g_fd) in vjp_3
+        .d_params
+        .iter()
+        .zip(fd_3_params.iter())
+        .take(hinge_params.len())
+    {
         if !g_vjp.is_finite() || !g_fd.is_finite() || g_fd.abs() <= 1e-6 {
             ok = false;
         } else {
@@ -5986,6 +6004,271 @@ fn cmd_newton_v4_check(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+struct RlTrainCliReport {
+    zero_python: bool,
+    env: String,
+    arch: String,
+    out_path: String,
+    swb_verified: bool,
+    swb_stats: SwbWriteStats,
+    train_report: PpoTrainReport,
+}
+
+fn cmd_rl_check(args: &[String]) -> Result<(), String> {
+    let mut check_gpu = false;
+    let mut json_out = false;
+    for a in args {
+        match a.as_str() {
+            "--gpu" => check_gpu = true,
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+    }
+    let report = run_rl_selftest(check_gpu)?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "  [fd]     lin={:.3e} ln={:.3e} conv1d={:.3e} estnet={:.3e}",
+            report.linear_fd_max_rel_err,
+            report.layernorm_fd_max_rel_err,
+            report.conv1d_fd_max_rel_err,
+            report.estnet_fd_max_rel_err
+        );
+        println!(
+            "  [swb]    mlp={:.3e} estnet={:.3e}",
+            report.mlp_swb_max_abs_err, report.estnet_swb_max_abs_err
+        );
+        println!(
+            "  [ppo]    toy_reward {:.4} -> {:.4} (improved={})",
+            report.ppo_toy_first_reward, report.ppo_toy_last_reward, report.ppo_toy_improved
+        );
+        if let Some(ref g) = report.gpu_parity {
+            let lin_err = g
+                .linear_fwd_max_err
+                .max(g.linear_bwd_dx_max_err)
+                .max(g.linear_bwd_dw_max_err)
+                .max(g.linear_bwd_db_max_err);
+            let silu_err = g.silu_fwd_max_err.max(g.silu_bwd_max_err);
+            let ln_err = g
+                .layernorm_fwd_max_err
+                .max(g.layernorm_bwd_dx_max_err)
+                .max(g.layernorm_bwd_dg_max_err)
+                .max(g.layernorm_bwd_db_max_err);
+            println!(
+                "  [gpu]    ok={} device={} sm={} linear_err={:.3e} silu_err={:.3e} ln_err={:.3e} adamw_err={:.3e}",
+                g.all_ok, g.gpu_name, g.arch_sm, lin_err, silu_err, ln_err, g.adamw_max_err
+            );
+        }
+        println!("fg-cli rl-check | all_ok={}", report.all_ok);
+    }
+    if !report.all_ok {
+        return Err("one or more rl-check validations failed".to_string());
+    }
+    Ok(())
+}
+
+fn cmd_rl_train(args: &[String]) -> Result<(), String> {
+    let mut env_name = "toy".to_string();
+    let mut arch_name = "mlp".to_string();
+    let mut n_envs: usize = 16;
+    let mut horizon: usize = 16;
+    let mut rollouts: usize = 5;
+    let mut seed: u64 = 42;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--env" => {
+                i += 1;
+                env_name = args.get(i).ok_or("missing --env value")?.clone();
+            }
+            "--arch" => {
+                i += 1;
+                arch_name = args.get(i).ok_or("missing --arch value")?.clone();
+            }
+            "--envs" => {
+                i += 1;
+                n_envs = args
+                    .get(i)
+                    .ok_or("missing --envs value")?
+                    .parse()
+                    .map_err(|_| "invalid --envs")?;
+            }
+            "--horizon" => {
+                i += 1;
+                horizon = args
+                    .get(i)
+                    .ok_or("missing --horizon value")?
+                    .parse()
+                    .map_err(|_| "invalid --horizon")?;
+            }
+            "--rollouts" => {
+                i += 1;
+                rollouts = args
+                    .get(i)
+                    .ok_or("missing --rollouts value")?
+                    .parse()
+                    .map_err(|_| "invalid --rollouts")?;
+            }
+            "--seed" => {
+                i += 1;
+                seed = args
+                    .get(i)
+                    .ok_or("missing --seed value")?
+                    .parse()
+                    .map_err(|_| "invalid --seed")?;
+            }
+            "--out" => {
+                i += 1;
+                out_path = Some(PathBuf::from(args.get(i).ok_or("missing --out value")?));
+            }
+            "--json" => json_out = true,
+            other => return Err(format!("unknown flag '{other}'")),
+        }
+        i += 1;
+    }
+    if n_envs == 0 || horizon == 0 || rollouts == 0 {
+        return Err("--envs, --horizon, and --rollouts must all be >= 1".to_string());
+    }
+    let out_file = out_path.ok_or("missing required --out <path.swb>")?;
+    let total_batch = n_envs * horizon;
+    let minibatch_size = total_batch.clamp(4, 128);
+    let ppo_cfg = PpoConfig {
+        horizon,
+        rollouts,
+        epochs: 2,
+        minibatch_size,
+        seed,
+        ..Default::default()
+    };
+
+    let (train_report, swb_stats) = match (env_name.as_str(), arch_name.as_str()) {
+        ("toy", "mlp") => {
+            let mut env = TargetReachVecEnv::new(n_envs, 4, 40, seed);
+            let mut model = MlpActorCritic::new(
+                env.obs_dim(),
+                env.critic_obs_dim(),
+                env.act_dim(),
+                vec![32, 32],
+                Activation::Tanh,
+                true,
+                0.6,
+                seed,
+            );
+            let rep = train_mlp_ppo(&mut env, &mut model, &ppo_cfg)?;
+            let swb = write_mlp_swb(
+                &model,
+                &MlpSwbExportConfig::for_generic("target_reach_toy", env.act_dim()),
+                &out_file,
+            )?;
+            (rep, swb)
+        }
+        ("go2", "mlp") => {
+            let mut env = Go2VecRlEnv::new(n_envs, 100)?;
+            let mut model = MlpActorCritic::new(
+                env.obs_dim(),
+                env.critic_obs_dim(),
+                env.act_dim(),
+                vec![64, 64],
+                Activation::Elu(1.0),
+                false,
+                0.5,
+                seed,
+            );
+            let rep = train_mlp_ppo(&mut env, &mut model, &ppo_cfg)?;
+            let mut exp = MlpSwbExportConfig::for_go2(env.act_dim());
+            exp.q_default = env.q_default();
+            let swb = write_mlp_swb(&model, &exp, &out_file)?;
+            (rep, swb)
+        }
+        ("v2_6seg", "mlp") => {
+            let mut env =
+                NewtonV2VecRlEnv::new(n_envs, NewtonV2TerrainPreset::RigidFloor, 0.02, 100)?;
+            let mut model = MlpActorCritic::new(
+                env.obs_dim(),
+                env.critic_obs_dim(),
+                env.act_dim(),
+                vec![128, 128],
+                Activation::Elu(1.0),
+                true,
+                0.5,
+                seed,
+            );
+            let rep = train_mlp_ppo(&mut env, &mut model, &ppo_cfg)?;
+            let swb = write_mlp_swb(
+                &model,
+                &MlpSwbExportConfig::for_generic("serpworm_v2_6seg", env.act_dim()),
+                &out_file,
+            )?;
+            (rep, swb)
+        }
+        ("v2_6seg", "estnet") => {
+            let mut env =
+                NewtonV2VecRlEnv::new(n_envs, NewtonV2TerrainPreset::RigidFloor, 0.02, 100)?;
+            let mut model = EstNetActorCritic::default_v2(
+                env.obs_dim(),
+                24,
+                env.act_dim(),
+                env.est_dim(),
+                env.critic_obs_dim(),
+                seed,
+            );
+            let (op, os, ap, asgn) = v2_71d_mirror_tables();
+            let rep =
+                train_estnet_ppo(&mut env, &mut model, &ppo_cfg, Some((&op, &os)), Some((&ap, &asgn)))?;
+            let swb = write_estnet_swb(&model, &EstNetSwbExportConfig::default(), &out_file)?;
+            (rep, swb)
+        }
+        (e, a) => {
+            return Err(format!(
+                "unsupported (--env '{e}', --arch '{a}'); supported: (toy, mlp), (go2, mlp), (v2_6seg, mlp|estnet)"
+            ));
+        }
+    };
+
+    let _arc = SwbArchive::from_file(&out_file)?;
+    let report = RlTrainCliReport {
+        zero_python: true,
+        env: env_name,
+        arch: arch_name,
+        out_path: out_file.display().to_string(),
+        swb_verified: true,
+        swb_stats,
+        train_report,
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "fg-cli rl-train | env={} arch={} envs={} horizon={} rollouts={} steps={} params={} reward {:.4}->{:.4} ({:.1} steps/s) out={} ({} bytes, crc=0x{:08x})",
+            report.env,
+            report.arch,
+            report.train_report.n_envs,
+            report.train_report.horizon,
+            report.train_report.rollouts,
+            report.train_report.total_env_steps,
+            report.train_report.total_params,
+            report.train_report.first_reward,
+            report.train_report.last_reward,
+            report.train_report.env_steps_per_s,
+            report.out_path,
+            report.swb_stats.file_bytes,
+            report.swb_stats.crc32,
+        );
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -6011,6 +6294,8 @@ fn main() {
         "newton-gpu-bench" => cmd_newton_gpu_bench(&args[1..]),
         "newton-gpu-full-bench" => cmd_newton_gpu_full_bench(&args[1..]),
         "newton-v4-check" => cmd_newton_v4_check(&args[1..]),
+        "rl-check" => cmd_rl_check(&args[1..]),
+        "rl-train" => cmd_rl_train(&args[1..]),
         _ => usage(),
     };
     if let Err(e) = res {

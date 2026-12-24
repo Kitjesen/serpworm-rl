@@ -2,7 +2,7 @@
 
 **Zero-`nvcc` Multi-Physics GPU Robotics Simulator, Differentiable Physics/Rendering, Pure-Rust Core, and Sim2Sim RL Platform.**
 
-FlexGraph unifies articulated rigid-body dynamics (Featherstone ABA/CRBA + closed-loop constraints + `<mimic>` couplings), dynamic non-convex compound & triangle-BVH contacts, corotational FEM / reduced-order rigid-flexible beams (SerpWorm), coupled two-way deformable robotics (Neo-Hookean `SoftTet`, `ClothShell`, Drucker-Prager `MlsMpmSoil`, `GranularDem`, `SphFluid`), photorealistic GPU PBR raytracing (`TriangleMesh` + `TextureAtlas` + HDRI IBL + 2-bounce GI + native GPU 3D Gaussian Splatting + optical visuo-tactile `GpuGelSightSensor` + browser `FlexGraphWebViewer`), exact implicit-differentiation (IFT) physics & differentiable vision gradients (SHAC + Joint Visual-Force SysID), a standalone zero-Python pure-Rust FP64 physics workspace (`rust/flexgraph-rs`: `fg-solver` / `fg-ffi` / `fg-bench` / `fg-cli`) bound via zero-dependency `ctypes` C-ABI, and zero-dependency `.swb` + real-time UDP HIL Rust policy deployment (`rust/serpworm-deploy-rs`) — all compiled directly to GPU machine code via NVRTC with **no CUDA Toolkit (`nvcc`), no Omniverse, and no OpenGL required**.
+FlexGraph unifies articulated rigid-body dynamics (Featherstone ABA/CRBA + closed-loop constraints + `<mimic>` couplings), dynamic non-convex compound & triangle-BVH contacts, corotational FEM / reduced-order rigid-flexible beams (SerpWorm), coupled two-way deformable robotics (Neo-Hookean `SoftTet`, `ClothShell`, Drucker-Prager `MlsMpmSoil`, `GranularDem`, `SphFluid`), photorealistic GPU PBR raytracing (`TriangleMesh` + `TextureAtlas` + HDRI IBL + 2-bounce GI + native GPU 3D Gaussian Splatting + optical visuo-tactile `GpuGelSightSensor` + browser `FlexGraphWebViewer`), exact implicit-differentiation (IFT) physics & differentiable vision gradients (SHAC + Joint Visual-Force SysID), a standalone zero-Python pure-Rust FP64 physics workspace (`rust/flexgraph-rs`: `fg-solver` / `fg-ffi` / `fg-rl` / `fg-bench` / `fg-cli`) bound via zero-dependency `ctypes` C-ABI, and zero-dependency `.swb` + real-time UDP HIL Rust policy deployment (`rust/serpworm-deploy-rs`) — all compiled directly to GPU machine code via NVRTC with **no CUDA Toolkit (`nvcc`), no Omniverse, and no OpenGL required**.
 
 ---
 
@@ -266,9 +266,11 @@ python scripts/train_franka_vision_rl.py --num-envs 256 --updates 220
 python -m flexgraph export-rust runs/go2_fast/go2_fast_policy.pt --out runs/go2_fast/go2.swb
 python -m flexgraph sim2sim runs/go2_fast/go2_fast_policy.pt --robot unitree_go2 --seconds 6.0
 
-# Run standalone zero-Python Rust CLI (info, multi-body bench, NVRTC probe, .swb deploy bench)
+# Run standalone zero-Python Rust CLI (info, multi-body bench, NVRTC probe, RL self-check/train, .swb deploy bench)
 ./rust/flexgraph-rs/target/release/fg-cli info
 ./rust/flexgraph-rs/target/release/fg-cli bench --mode all --batch 16 --steps 60
+./rust/flexgraph-rs/target/release/fg-cli rl-check --gpu
+./rust/flexgraph-rs/target/release/fg-cli rl-train --env go2 --arch mlp --envs 8 --horizon 16 --rollouts 3 --out rust/flexgraph-rs/target/go2.swb
 
 # Reproduce the complete community benchmark & physics fidelity audit (Sections A-E + 7 LaTeX tables)
 python -m flexgraph audit --sections A,B,C,D,E --mode full --out-dir benchmarks/results
@@ -311,7 +313,7 @@ python -m serpworm.rl.eval_path_tracking --ckpt runs/serpworm_train/latest.pt --
 serpworm-rl/
 ├── src/flexgraph/     # Unified GPU multi-physics, non-convex collision, PBR/Diff-PBR, OpenUSD, task suite & CLI
 ├── src/serpworm/      # 5-segment rigid-flexible worm FEM/ROM solvers, FlexWM RL & evaluation
-├── rust/              # Standalone pure-Rust FP64 physics (flexgraph-rs: fg-solver/fg-ffi/fg-bench/fg-cli, ctypes C-ABI) & .swb + UDP HIL runtime (serpworm-deploy-rs)
+├── rust/              # Standalone pure-Rust FP64 physics (flexgraph-rs: fg-solver/fg-ffi/fg-rl/fg-bench/fg-cli, ctypes C-ABI) & .swb + UDP HIL runtime (serpworm-deploy-rs)
 ├── benchmarks/        # Reproducible community audit suite, figure generator & LaTeX tables
 ├── scripts/           # Flagship RL training, zero-shot MuJoCo Sim2Sim & deployment scripts
 ├── tests/             # GPU/CPU physics, vision, OpenUSD, CLI, Sim2Sim & regression test suites

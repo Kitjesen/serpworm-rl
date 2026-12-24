@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 fg-contact = { workspace = true }
 fg-math = { workspace = true }
+fg-rl = { workspace = true }
 fg-robots = { workspace = true }
 fg-solver = { workspace = true }
 rayon = { workspace = true }

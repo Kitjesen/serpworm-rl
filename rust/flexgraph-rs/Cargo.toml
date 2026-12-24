@@ -7,6 +7,7 @@ members = [
     "crates/fg-contact",
     "crates/fg-solver",
     "crates/fg-robots",
+    "crates/fg-rl",
     "crates/fg-ffi",
     "crates/fg-bench",
     "crates/fg-cli",
@@ -39,6 +40,7 @@ fg-sdf = { path = "crates/fg-sdf" }
 fg-contact = { path = "crates/fg-contact" }
 fg-solver = { path = "crates/fg-solver" }
 fg-robots = { path = "crates/fg-robots" }
+fg-rl = { path = "crates/fg-rl" }
 fg-ffi = { path = "crates/fg-ffi" }
 
 [profile.release]
